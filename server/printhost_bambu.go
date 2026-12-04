@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -43,7 +44,7 @@ func sendBambu(ctx context.Context, u *upload) (string, error) {
 	}
 	tlsConfig := p.tlsConfig(p.Serial)
 	tlsConfig.ClientSessionCache = tls.NewLRUClientSessionCache(4)
-	host, err := p.resolvedHost(ctx)
+	host, err := p.resolvedHost(ctx, "990")
 	if err != nil {
 		return "", err
 	}
@@ -55,7 +56,7 @@ func sendBambu(ctx context.Context, u *upload) (string, error) {
 		return u.placed() + ".", nil
 	}
 	u.starting()
-	return mqttProjectFile(ctx, p, u, plate, strings.ToUpper(hex.EncodeToString(digest.Sum(nil))))
+	return mqttProjectFile(ctx, u, plate, strings.ToUpper(hex.EncodeToString(digest.Sum(nil))))
 }
 
 var plateEntry = regexp.MustCompile(`^Metadata/plate_[0-9]+\.gcode$`)
@@ -81,7 +82,17 @@ type connError struct{ stage, msg string }
 
 func (e *connError) Error() string { return e.msg }
 
-func dialTLS(ctx context.Context, host string, port int, config *tls.Config) (*tls.Conn, error) {
+type printerTLSConn struct {
+	*tls.Conn
+	stop func() bool
+}
+
+func (c *printerTLSConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
+func dialTLS(ctx context.Context, host string, port int, config *tls.Config) (*printerTLSConn, error) {
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
@@ -99,8 +110,8 @@ func dialTLS(ctx context.Context, host string, port int, config *tls.Config) (*t
 		}
 		return nil, handshakeError(err, port)
 	}
-	context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
-	return conn, nil
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	return &printerTLSConn{Conn: conn, stop: stop}, nil
 }
 
 func dialError(err error, host string, port int) error {
@@ -131,32 +142,33 @@ func handshakeError(err error, port int) error {
 }
 
 type ftpConn struct {
-	conn *tls.Conn
+	conn net.Conn
 	r    *bufio.Reader
 }
 
 func (c *ftpConn) reply(timeout time.Duration) (int, string, error) {
 	c.conn.SetReadDeadline(time.Now().Add(timeout))
-	line, err := c.r.ReadString('\n')
+	line, err := c.r.ReadSlice('\n')
 	if err != nil {
 		return 0, "", err
 	}
 	if len(line) < 4 {
 		return 0, "", errors.New("malformed FTP reply")
 	}
-	code, err := strconv.Atoi(line[:3])
+	code, err := strconv.Atoi(string(line[:3]))
 	if err != nil {
 		return 0, "", errors.New("malformed FTP reply")
 	}
-	text := strings.TrimSpace(line[4:])
+	text := strings.TrimSpace(string(line[4:]))
 	if line[3] == '-' {
+		prefix := string(line[:3]) + " "
 		for {
-			next, err := c.r.ReadString('\n')
+			next, err := c.r.ReadSlice('\n')
 			if err != nil {
 				return 0, "", err
 			}
-			if strings.HasPrefix(next, line[:3]+" ") {
-				text = strings.TrimSpace(next[4:])
+			if len(next) >= 4 && string(next[:4]) == prefix {
+				text = strings.TrimSpace(string(next[4:]))
 				break
 			}
 		}
@@ -173,7 +185,7 @@ func (c *ftpConn) cmd(want int, timeout time.Duration, format string, args ...an
 	if err != nil {
 		return "", err
 	}
-	if code/100 != want/100 && code != want {
+	if code != want && !(want == 150 && code == 125) {
 		return text, &ftpError{code, text}
 	}
 	return text, nil
@@ -232,12 +244,16 @@ func ftpFailure(ctx context.Context, err error, step string) error {
 	return netError(err, "the printer (FTPS port 990, "+step+")")
 }
 
-func ftpsUpload(ctx context.Context, host string, config *tls.Config, u *upload) (err error) {
+func ftpsUpload(ctx context.Context, host string, config *tls.Config, u *upload) error {
 	c, err := ftpsLogin(ctx, host, config, u.secret)
 	if err != nil {
 		return err
 	}
 	defer c.conn.Close()
+	return c.upload(ctx, host, config, u)
+}
+
+func (c *ftpConn) upload(ctx context.Context, host string, config *tls.Config, u *upload) (err error) {
 	step := "setup"
 	defer func() {
 		if err != nil {
@@ -265,10 +281,14 @@ func ftpsUpload(ctx context.Context, host string, config *tls.Config, u *upload)
 	if m == nil {
 		return errors.New("malformed PASV reply")
 	}
-	hi, _ := strconv.Atoi(m[5])
-	lo, _ := strconv.Atoi(m[6])
+	hi, hiErr := strconv.ParseUint(m[5], 10, 8)
+	lo, loErr := strconv.ParseUint(m[6], 10, 8)
+	port := uint16(hi<<8 | lo)
+	if hiErr != nil || loErr != nil || port == 0 || u.printer.hosts != nil && slices.Contains(u.printer.hosts.ports, port) {
+		return errHostRefused
+	}
 	step = "data connection"
-	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(hi<<8|lo)))
+	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
 		return err
 	}
@@ -321,8 +341,8 @@ func ftpsUpload(ctx context.Context, host string, config *tls.Config, u *upload)
 	return nil
 }
 
-func mqttSession(ctx context.Context, p *PrinterConfig, secret string) (*tls.Conn, *bufio.Reader, error) {
-	host, err := p.resolvedHost(ctx)
+func mqttSession(ctx context.Context, p *PrinterConfig, secret string) (*printerTLSConn, *bufio.Reader, error) {
+	host, err := p.resolvedHost(ctx, "8883")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -330,7 +350,7 @@ func mqttSession(ctx context.Context, p *PrinterConfig, secret string) (*tls.Con
 	if err != nil {
 		return nil, nil, err
 	}
-	fail := func(err error) (*tls.Conn, *bufio.Reader, error) {
+	fail := func(err error) (*printerTLSConn, *bufio.Reader, error) {
 		conn.Close()
 		return nil, nil, err
 	}
@@ -371,7 +391,7 @@ func mqttSession(ctx context.Context, p *PrinterConfig, secret string) (*tls.Con
 	return conn, r, nil
 }
 
-func mqttPublish(conn *tls.Conn, p *PrinterConfig, message any) error {
+func mqttPublish(conn *printerTLSConn, p *PrinterConfig, message any) error {
 	command, _ := json.Marshal(message)
 	return mqttWrite(conn, 0x30, append(mqttString("device/"+p.Serial+"/request"), command...))
 }
@@ -391,7 +411,32 @@ func refusedForAuth(result, reason string, code int) bool {
 	return !strings.EqualFold(result, "success") && (strings.Contains(strings.ToLower(reason), "verif") || code == 84033543)
 }
 
-func mqttProjectFile(ctx context.Context, p *PrinterConfig, u *upload, plate, md5sum string) (string, error) {
+func bambuProjectFileRequest(u *upload, sequence, name, plate, md5sum string) map[string]any {
+	model := strings.TrimPrefix(u.printer.model, "Bambu Lab ")
+	if (model == "" || model == "?") && len(u.printer.Serial) >= 3 {
+		model = bambuModel("", strings.ToUpper(u.printer.Serial[:3]))
+	}
+	file, startURI := u.filename, "file:///sdcard/"+u.filename
+	switch model {
+	case "H2D", "H2D Pro", "H2S", "H2C", "X2D", "P2S":
+		startURI = "ftp:///" + u.filename
+		file = startURI
+	}
+	legacyMapping, addresses := u.options.amsMapping, u.options.amsMapping2
+	if legacyMapping == nil {
+		legacyMapping, addresses = []int{}, []bambuTrayAddress{}
+	}
+	return map[string]any{"print": map[string]any{
+		"sequence_id": sequence, "command": "project_file", "param": plate,
+		"project_id": "0", "profile_id": "0", "task_id": "0", "subtask_id": "0", "subtask_name": name,
+		"file": file, "url": startURI, "md5": md5sum,
+		"timelapse": u.options.timelapse, "bed_type": "auto", "bed_leveling": u.options.bedLeveling, "flow_cali": u.options.flowCali,
+		"vibration_cali": u.options.vibrationCali, "layer_inspect": false, "use_ams": u.options.useAMS, "ams_mapping": legacyMapping, "ams_mapping2": addresses,
+	}}
+}
+
+func mqttProjectFile(ctx context.Context, u *upload, plate, md5sum string) (string, error) {
+	p := u.printer
 	fail := func(err error) (string, error) {
 		if cause := context.Cause(ctx); cause != nil {
 			err = cause
@@ -405,17 +450,7 @@ func mqttProjectFile(ctx context.Context, p *PrinterConfig, u *upload, plate, md
 	defer conn.Close()
 	sequence := strconv.FormatInt(time.Now().UnixMilli()%1_000_000_000, 10)
 	name := strings.TrimSuffix(u.filename, ".gcode.3mf")
-	legacyMapping, addresses := u.options.amsMapping, u.options.amsMapping2
-	if legacyMapping == nil {
-		legacyMapping, addresses = []int{}, []bambuTrayAddress{}
-	}
-	if err := mqttPublish(conn, p, map[string]any{"print": map[string]any{
-		"sequence_id": sequence, "command": "project_file", "param": plate,
-		"project_id": "0", "profile_id": "0", "task_id": "0", "subtask_id": "0", "subtask_name": name,
-		"file": u.filename, "url": "file:///sdcard/" + u.filename, "md5": md5sum,
-		"timelapse": u.options.timelapse, "bed_type": "auto", "bed_leveling": u.options.bedLeveling, "flow_cali": u.options.flowCali,
-		"vibration_cali": u.options.vibrationCali, "layer_inspect": false, "use_ams": u.options.useAMS, "ams_mapping": legacyMapping, "ams_mapping2": addresses,
-	}}); err != nil {
+	if err := mqttPublish(conn, p, bambuProjectFileRequest(u, sequence, name, plate, md5sum)); err != nil {
 		return fail(err)
 	}
 	start := &bambuStart{state: StartSending}
@@ -467,7 +502,7 @@ func mqttProjectFile(ctx context.Context, p *PrinterConfig, u *upload, plate, md
 		return u.placed() + " and started printing.", nil
 	case StartUnconfirmed:
 		u.outcome = "unconfirmed"
-		return u.placed() + ", but " + p.Name + " hasn't confirmed that the print started. Check its screen before sending again.", nil
+		return u.placed() + ", though " + p.Name + " hasn't said it started printing yet—check its screen before sending again.", nil
 	}
 	return fail(start.err)
 }
@@ -626,7 +661,7 @@ func testBambu(ctx context.Context, p *PrinterConfig, secret string) PrinterTest
 	if model == "" || model == "?" {
 		model = bambuModel("", p.Serial[:3])
 	}
-	host, err := p.resolvedHost(ctx)
+	host, err := p.resolvedHost(ctx, "990")
 	if err != nil {
 		return failed(err)
 	}
@@ -657,6 +692,7 @@ func bambuModel(product, code string) string {
 	return map[string]string{
 		"N1": "A1 mini", "N2S": "A1", "C11": "P1P", "C12": "P1S", "C13": "X1E", "BL-P001": "X1 Carbon", "BL-P002": "X1", "O1D": "H2D",
 		"030": "A1 mini", "039": "A1", "01S": "P1P", "01P": "P1S", "00M": "X1 Carbon", "00W": "X1", "03W": "X1E", "094": "H2D",
+		"N7": "P2S", "22E": "P2S", "O1E": "H2D Pro", "O1S": "H2S", "O1C": "H2C", "O1C2": "H2C", "N6": "X2D", "N9": "A2L",
 	}[code]
 }
 
@@ -759,6 +795,7 @@ func (b *bambuReport) trays() []AMSTray {
 		return ""
 	}
 	trays := []AMSTray{}
+	dual := b.dualNozzle()
 	if b.AMS != nil {
 		for _, unit := range b.AMS.AMS {
 			a, err := strconv.Atoi(unit.ID)
@@ -770,7 +807,7 @@ func (b *bambuReport) trays() []AMSTray {
 			var extruder *int
 			if infoErr == nil {
 				kind = map[uint64]string{1: "ams", 2: "ams-lite", 3: "ams-2-pro", 4: "ams-ht", 5: "ams-lite-mixed"}[info&15]
-				if binding := (info >> 8) & 15; binding < 2 {
+				if binding := (info >> 8) & 15; dual && binding < 2 {
 					extruder = ptr(1 - int(binding))
 				}
 			}
@@ -806,6 +843,13 @@ func (b *bambuReport) trays() []AMSTray {
 		trays = append(trays, AMSTray{ID: id, AMS: id, Slot: 0, Kind: "external", Active: b.activeTray(id, 0, true), Extruder: extruder, Remaining: e.Remaining, Type: e.Type, Color: color(e.Color), FilamentID: e.Idx, Spool: spoolID(e.UUID)})
 	}
 	return trays
+}
+
+func (b *bambuReport) dualNozzle() bool {
+	if b.Device != nil && b.Device.Extruder != nil && len(b.Device.Extruder.Info) > 1 {
+		return true
+	}
+	return slices.ContainsFunc(b.nozzles(), func(n NozzleStatus) bool { return n.Extruder > 0 })
 }
 
 func (b *bambuReport) status() PrinterStatus {
@@ -894,7 +938,7 @@ func amsBambu(ctx context.Context, p *PrinterConfig, secret string) ([]AMSTray, 
 		var message struct {
 			Print *bambuReport `json:"print"`
 		}
-		if json.Unmarshal(mqttPayload(kind, body), &message) != nil || message.Print == nil {
+		if bambuDecode(mqttPayload(kind, body), &message) != nil || message.Print == nil {
 			continue
 		}
 		if trays := message.Print.trays(); trays != nil {
@@ -917,6 +961,9 @@ func monitorBambu(ctx context.Context, p *PrinterConfig, secret string, publish 
 	last := time.Now()
 	for {
 		conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+		if time.Since(last) >= 65*time.Second {
+			return errors.New("lost touch with the printer—it stopped sending status updates")
+		}
 		kind, body, err := mqttRead(r)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -931,7 +978,6 @@ func monitorBambu(ctx context.Context, p *PrinterConfig, secret string, publish 
 			}
 			return netError(err, "the printer (MQTT port 8883)")
 		}
-		last = time.Now()
 		var message struct {
 			Print map[string]any `json:"print"`
 		}
@@ -942,7 +988,8 @@ func monitorBambu(ctx context.Context, p *PrinterConfig, secret string, publish 
 		raw, _ := json.Marshal(state)
 		var report bambuReport
 		r := bambuHeard{full: message.Print["msg"] == float64(0)}
-		if json.Unmarshal(raw, &report) == nil && report.State != "" {
+		if bambuDecode(raw, &report) == nil && report.State != "" {
+			last = time.Now()
 			st := report.status()
 			publish(st)
 			r.status = &st

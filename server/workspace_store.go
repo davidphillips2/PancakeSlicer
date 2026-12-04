@@ -202,7 +202,7 @@ func durableJSON(path string, value any) error {
 	return durableWrite(path, raw)
 }
 
-var durableWrites sync.Map
+var durableWrites [64]sync.Mutex
 
 func durableWrite(path string, raw []byte) error { return durableWriteVia(path, path+".tmp", raw) }
 
@@ -213,9 +213,13 @@ func writeBackup(path string, raw []byte) error {
 }
 
 func durableWriteVia(path, tmp string, raw []byte) error {
-	lock, _ := durableWrites.LoadOrStore(tmp, &sync.Mutex{})
-	lock.(*sync.Mutex).Lock()
-	defer lock.(*sync.Mutex).Unlock()
+	var hash uint32
+	for i := range len(tmp) {
+		hash = hash*31 + uint32(tmp[i])
+	}
+	lock := &durableWrites[hash%uint32(len(durableWrites))]
+	lock.Lock()
+	defer lock.Unlock()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -460,7 +464,7 @@ func (st *workspaceStore) locked(w http.ResponseWriter, fn func(*workspaceData))
 func storageCause(err error) string {
 	log.Printf("storage: %v", err)
 	switch {
-	case errors.Is(err, syscall.ENOSPC):
+	case storageFull(err):
 		return "the disk is full: no space left on device"
 	case errors.Is(err, syscall.EROFS):
 		return "the storage is read-only"
@@ -493,12 +497,19 @@ func workspaceReplay(w http.ResponseWriter, d *workspaceData, op, digest string)
 	}
 	return false
 }
+func storageStep(err error) string {
+	if storageFull(err) {
+		return "free_storage_and_retry"
+	}
+	return "retry_storage"
+}
+
 func (st *workspaceStore) commit(w http.ResponseWriter, d *workspaceData, op, digest string, response any) bool {
 	raw, _ := json.Marshal(response)
 	putReceipt(d.Operations, op, workspaceReceipt{Digest: digest, Response: raw}, func(r workspaceReceipt) uint64 { return r.Seq },
 		func(r workspaceReceipt, seq uint64) workspaceReceipt { r.Seq = seq; return r })
 	if err := st.save(d); err != nil {
-		workspaceFailure(w, 507, "workspace_write_failed", "Uh-oh, couldn't save your work ("+storageCause(err)+"). Keep your draft safe, free up a bit of storage, and retry!", "free_storage_and_retry", 0)
+		workspaceFailure(w, storageStatus(err), "workspace_write_failed", "Uh-oh, couldn't save your work ("+storageCause(err)+"). Keep your draft safe and retry!", storageStep(err), 0)
 		return false
 	}
 	writeJSON(w, 200, response)
@@ -845,7 +856,7 @@ func (st *workspaceStore) projectWrite(w http.ResponseWriter, r *http.Request, a
 		}
 		sha, err := st.keepRecord(id, next.Record)
 		if err != nil {
-			workspaceFailure(w, 507, "workspace_write_failed", "Uh-oh, couldn't save your work ("+storageCause(err)+"). Keep your draft safe, free up a bit of storage, and retry!", "free_storage_and_retry", p.Revision)
+			workspaceFailure(w, storageStatus(err), "workspace_write_failed", "Uh-oh, couldn't save your work ("+storageCause(err)+"). Keep your draft safe and retry!", storageStep(err), p.Revision)
 			return
 		}
 		change := map[string][]versionChange{"save": recordChange(in.Record), "rename": {{Key: "name", Label: "Renamed to " + in.Name}}, "duplicate": {{Label: "Copied"}}}[action]
@@ -926,7 +937,7 @@ func (st *workspaceStore) deleteDraft(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(d.Drafts, id)
 		if err := st.save(d); err != nil {
-			workspaceFailure(w, 507, "workspace_write_failed", "Oops! Couldn't remove the recovery draft.", "retry_storage", 0)
+			workspaceFailure(w, storageStatus(err), "workspace_write_failed", "Oops! Couldn't remove the recovery draft ("+storageCause(err)+").", "retry_storage", 0)
 			return
 		}
 		w.WriteHeader(204)
@@ -975,12 +986,12 @@ func (st *workspaceStore) putAsset(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := filepath.Join(st.root, "assets")
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		workspaceFailure(w, 507, "asset_write_failed", "Oops, asset storage is unavailable right now.", "free_storage_and_retry", 0)
+		workspaceFailure(w, storageStatus(err), "asset_write_failed", "Oops, asset storage is unavailable right now ("+storageCause(err)+").", "retry_storage", 0)
 		return
 	}
 	f, err := os.CreateTemp(dir, ".asset-*")
 	if err != nil {
-		workspaceFailure(w, 507, "asset_write_failed", "Oops, couldn't store that file ("+storageCause(err)+").", "free_storage_and_retry", 0)
+		workspaceFailure(w, storageStatus(err), "asset_write_failed", "Oops, couldn't store that file ("+storageCause(err)+").", "retry_storage", 0)
 		return
 	}
 	defer os.Remove(f.Name())
@@ -999,6 +1010,9 @@ func (st *workspaceStore) putAsset(w http.ResponseWriter, r *http.Request) {
 	case errors.As(err, &timeout) && timeout.Timeout():
 		w.Header().Set("Connection", "close")
 		workspaceFailure(w, 408, "asset_upload_timeout", "Oops, the model upload stalled out — give it another try!", "retry_same_asset", 0)
+		return
+	case storageFull(err):
+		workspaceFailure(w, 507, "asset_write_failed", "Oops, couldn't store that file ("+storageCause(err)+").", "free_storage_and_retry", 0)
 		return
 	case err != nil:
 		workspaceFailure(w, 400, "asset_upload_failed", "Oops, the model upload didn't finish — give it another try!", "retry_same_asset", 0)
@@ -1019,12 +1033,12 @@ func (st *workspaceStore) putAsset(w http.ResponseWriter, r *http.Request) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		workspaceFailure(w, 503, "asset_unavailable", "Oops! Couldn't check the existing asset.", "retry_storage", 0)
 		return
-	} else if err = os.Rename(f.Name(), path); err != nil {
-		workspaceFailure(w, 507, "asset_write_failed", "Uh-oh, couldn't save that asset.", "free_storage_and_retry", 0)
+	} else if err = renameRetry(f.Name(), path); err != nil {
+		workspaceFailure(w, storageStatus(err), "asset_write_failed", "Uh-oh, couldn't save that asset ("+storageCause(err)+").", "retry_storage", 0)
 		return
 	}
 	if err := syncWorkspaceDirectory(dir); err != nil {
-		workspaceFailure(w, 507, "asset_write_failed", "Uh-oh, couldn't sync the asset folder — retry with the exact same bytes!", "retry_same_asset", 0)
+		workspaceFailure(w, storageStatus(err), "asset_write_failed", "Uh-oh, couldn't sync the asset folder — retry with the exact same bytes!", "retry_same_asset", 0)
 		return
 	}
 	w.Header().Set("X-Content-SHA256", digest)

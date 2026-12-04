@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { arrangeAll, bedArea } from '../actions';
 import type { Config } from '../api/types';
 import { instanceBox, objectMatrix, outsideBed } from '../plater/geometry';
+import { nozzleLabel, outOfReach } from '../plater/nozzleReach';
 import { scaleToBuildVolume } from '../plater/objectOps';
 import { largestPlane, layOnFace, layOnFacePlanes, linearOf } from '../plater/transforms';
 import { undoable } from '../state/history';
@@ -12,14 +13,15 @@ import type { Doc } from '../state/history';
 import type { PreflightIn, PreflightOut } from './preflight.worker';
 import { threeReady } from '../three-runtime';
 
-export type IssueKind = 'bed' | 'overhang' | 'contact' | 'footprint';
+export type IssueKind = 'bed' | 'reach' | 'overhang' | 'contact' | 'footprint';
 export interface Issue {
   key: string;
   objectId: number;
   name: string;
   kind: IssueKind;
+  title?: string;
   tris: Uint32Array;
-  fix: { label: string; run(): void;  edit?: (s: State) => Partial<Doc> };
+  fix?: { label: string; run(): void;  edit?: (s: State) => Partial<Doc> };
 }
 
 const REACH_MM = 6, REGION_MM2 = 10, POINT_CONTACT_MM2 = 5, SMALL_FOOT_MM2 = 50, TALL_MM = 10;
@@ -57,11 +59,12 @@ function analysis(o: PlateObject, firstLayer: number, threshold: number, nozzle:
   return p;
 }
 
+type Fix = NonNullable<Issue['fix']>;
 const withSettings = (s: State, id: number, patch: Config) => ({ objects: s.objects.map((o) => (o.id === id ? { ...o, settings: { ...o.settings, ...patch } } : o)) });
-const settingsFix = (label: string, id: number, patch: Config): Issue['fix'] => ({
+const settingsFix = (label: string, id: number, patch: Config): Fix => ({
   label, edit: (s) => withSettings(s, id, patch), run: () => undoable(label, () => setState((s) => withSettings(s, id, patch))),
 });
-function layFlat(o: PlateObject): Issue['fix'] | null {
+function layFlat(o: PlateObject): Fix | null {
   const hull = (o.geometry.userData.hull as Float32Array | undefined) ?? (o.geometry.attributes.position.count <= 50_000 ? o.geometry.attributes.position.array : null);
   const inst = o.instances[0];
   if (!hull || !inst) return null;
@@ -86,16 +89,26 @@ async function check(s: State) {
   const machine = printer.values;
   const area = bedArea(), height = num(machine.printable_height, 0);
   const out = area.length ? outsideBed(s.objects, area, height) : new Set<number>();
+  const reach = outOfReach(s);
   const next: Issue[] = [];
   for (const o of s.objects) {
     if (o.project?.placeholder || !o.instances.length) continue;
     const cfg = objectValues(s, o.id).values;
-    const push = (kind: IssueKind, tris: Uint32Array, fix: Issue['fix'] | null) => fix && next.push({ key: `${o.id}:${kind}`, objectId: o.id, name: o.name, kind, tris, fix });
+    const push = (kind: IssueKind, tris: Uint32Array, fix: Fix | null) => fix && next.push({ key: `${o.id}:${kind}`, objectId: o.id, name: o.name, kind, tris, fix });
     if (o.instances.some((i) => out.has(i.id))) {
       const b = instanceBox(o, o.instances[0]), size = b.getSize(new THREE.Vector3());
       const xs = area.map((p) => p.x), ys = area.map((p) => p.y);
       const fits = size.x <= Math.max(...xs) - Math.min(...xs) && size.y <= Math.max(...ys) - Math.min(...ys) && size.z <= height;
       push('bed', new Uint32Array(), fits ? { label: 'Arrange', run: () => arrangeAll(false) } : { label: 'Scale to fit', run: () => scaleToBuildVolume(o.id) });
+    } else {
+      const missed = o.instances.flatMap((i) => { const r = reach.get(i.id); return r ? [{ id: i.id, ...r }] : []; });
+      if (missed.length) {
+        const moves = new Map(missed.flatMap((m) => (m.move ? [[m.id, m.move] as const] : [])));
+        const move = (st: State) => ({ objects: st.objects.map((x) => (x.id === o.id
+          ? { ...x, instances: x.instances.map((i) => { const d = moves.get(i.id); return d ? { ...i, x: i.x + d[0], y: i.y + d[1] } : i; }) } : x)) });
+        next.push({ key: `${o.id}:reach`, objectId: o.id, name: o.name, kind: 'reach', title: `Out of reach of ${nozzleLabel(s, missed[0].nozzle)}`, tris: new Uint32Array(),
+          fix: moves.size === missed.length ? { label: 'Move into reach', run: () => undoable('Move into reach', () => setState(move)) } : undefined });
+      }
     }
     const a = await analysis(o, num(cfg.initial_layer_print_height, 0.2), num(cfg.support_threshold_angle, 30) || 30, nozzle).catch(() => null);
     if (mine !== run) return;

@@ -1,3 +1,4 @@
+import { appUrl } from './app-url';
 import { useSyncExternalStore } from 'react';
 import { APP_VERSION as current } from './build-info';
 import { toast } from './state/store';
@@ -46,7 +47,7 @@ function target(release: Release): string {
 
 async function latest(): Promise<Release | null> {
   try {
-    const r = await fetch('/api/update');
+    const r = await fetch(appUrl('/api/update'));
     return r.ok ? ((await r.json()) as { release: Release | null }).release : null;
   } catch { return null; }
 }

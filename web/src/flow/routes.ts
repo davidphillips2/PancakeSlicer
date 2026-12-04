@@ -1,10 +1,13 @@
 import { createMachine } from './fsm';
+import { appRoot } from '../app-url';
 export type ProjectRoute = { kind: 'blank' } | { kind: 'projects' } | { kind: 'project'; id: string } | { kind: 'missing' };
 const hashed = () => location.protocol === 'file:' || import.meta.env.MODE === 'demo';
-export const projectHref = (id: string) => `${hashed() ? '#' : ''}/p/${encodeURIComponent(id)}`;
-export const projectsHref = () => `${hashed() ? '#' : ''}/projects`;
+const routePath = () => location.pathname.startsWith(appRoot) ? location.pathname.slice(appRoot.length - 1) : location.pathname;
+const pageHref = (path: string) => appRoot + path.slice(1);
+export const projectHref = (id: string) => hashed() ? `#/p/${encodeURIComponent(id)}` : pageHref(`/p/${encodeURIComponent(id)}`);
+export const projectsHref = () => hashed() ? '#/projects' : pageHref('/projects');
 function parseRoute(): ProjectRoute {
-  const path = hashed() ? location.hash.slice(1) || '/' : location.pathname;
+  const path = hashed() ? location.hash.slice(1) || '/' : routePath();
   if (path === '/') return { kind: 'blank' };
   if (path === '/projects' || path === '/projects/') return { kind: 'projects' };
   const match = /^\/p\/([^/]+)\/?$/.exec(path);
@@ -14,7 +17,7 @@ function parseRoute(): ProjectRoute {
 export const urlRoute = (): ProjectRoute => parseRoute();
 export const urlProject = (): string | null => { const r = parseRoute(); return r.kind === 'project' ? r.id : null; };
 export function writeRoute(path: string, replace = false) {
-  const href = `${hashed() ? '#' : ''}${path}`;
+  const href = hashed() ? `#${path}` : pageHref(path);
   const current = hashed() ? location.hash : location.pathname;
   if (href === current) return;
   if (replace) history.replaceState(null, '', href);

@@ -39,7 +39,7 @@ export default function TextPanel() {
     <div className="manip-panel brim-ears text-panel">
       <div className="manip-title">Text</div>
       <textarea className="text" rows={3} value={spec.text} aria-label="Text" onChange={(e) => edit({ text: e.target.value })} />
-      {!spec.text.trim() && <div className="brim-warning">Please enter some visible text (not just spaces!).</div>}
+      {!spec.text.trim() && <div className="brim-warning">Type some visible text (not just spaces!).</div>}
       <label className="prefs-row cut-joint-row"><span>Font</span>
         <Dropdown className="combo" value={spec.font} aria-label="Font" onValueChange={(next) => edit({ font: next })} options={[{ value: "", label: 'Default' }, ...fonts.map((f) => ({ value: f.id, label: f.name }))]} />
       </label>

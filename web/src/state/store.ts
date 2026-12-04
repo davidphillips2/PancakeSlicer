@@ -52,6 +52,7 @@ export interface Volume {
   paint?: Partial<Record<PaintKind, Painting>>;
   text?: TextSpec;
   svg?: SvgSpec;
+  supportFins?: boolean;
 }
 
 export interface SvgSpec {
@@ -148,6 +149,7 @@ export interface JobView {
   status?: JobStatus;
   stale?: boolean;
   plateSignature?: string;
+  colours?: string[];
   warnings?: EngineWarning[];
   calib?: string;
   calibLog?: string[];

@@ -69,6 +69,8 @@ private:
     std::set<SurfaceKey>         m_curved_roads_last;
     std::map<SurfaceKey, size_t> m_curved_hits_last;
     std::set<SurfaceKey>         m_curved_roads_stalled;
+    std::map<SurfaceKey, std::vector<CurvedHit>> m_curved_road_hits;
+    std::map<const PrintObject *, std::vector<size_t>> m_curved_disc_passes;
     bool contact_guard(const GCodeProcessorResult &result, size_t contacts = 0);
 
     struct Planned

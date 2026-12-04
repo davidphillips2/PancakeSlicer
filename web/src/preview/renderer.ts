@@ -184,14 +184,27 @@ function compile(gl: WebGL2RenderingContext, vs: string, fs: string): WebGLProgr
     const s = gl.createShader(type)!;
     gl.shaderSource(s, src);
     gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? 'shader');
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      const message = gl.getShaderInfoLog(s);
+      gl.deleteShader(s);
+      throw new Error(message ?? 'shader');
+    }
     return s;
   };
   const p = gl.createProgram()!;
-  gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
-  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? 'link');
+  const shaders: WebGLShader[] = [];
+  try {
+    shaders.push(sh(gl.VERTEX_SHADER, vs));
+    shaders.push(sh(gl.FRAGMENT_SHADER, fs));
+    shaders.forEach((shader) => gl.attachShader(p, shader));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? 'link');
+  } catch (error) {
+    gl.deleteProgram(p);
+    throw error;
+  } finally {
+    shaders.forEach((shader) => { if (gl.isProgram(p)) gl.detachShader(p, shader); gl.deleteShader(shader); });
+  }
   return p;
 }
 
@@ -240,6 +253,7 @@ export class SegmentRenderer {
   private vao: WebGLVertexArrayObject;
   private optVao: WebGLVertexArrayObject;
   private ribbonVao: WebGLVertexArrayObject;
+  private buffers: (WebGLBuffer | null)[];
   private optIndexCount = 0;
   private u: Record<string, WebGLUniformLocation | null> = {};
   private ou: Record<string, WebGLUniformLocation | null> = {};
@@ -314,6 +328,7 @@ export class SegmentRenderer {
     gl.enableVertexAttribArray(nl);
     gl.vertexAttribPointer(nl, 3, gl.FLOAT, false, 0, 0);
     this.optIndexCount = oct.getAttribute('position').count;
+    this.buffers = [vb, ib, rb, rib, ob, nb];
     gl.bindVertexArray(null);
 
     this.posTex = gl.createTexture()!;
@@ -354,10 +369,21 @@ export class SegmentRenderer {
     }
   }
 
+  clear() {
+    const gl = this.gl;
+    for (const texture of [this.posTex, this.orientationTex, this.attrTex, this.colorTex, this.lodTex, this.optTex, this.diffTex]) gl.deleteTexture(texture);
+    this.data = null;
+    this.attr = new Uint16Array(0);
+    this.colors = new Uint8Array(0);
+    this.blocks = [];
+  }
+
   reset(d: PreviewData) {
     const gl = this.gl;
+    const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (TEX_WIDTH > limit || d.rows > limit) throw new Error('Whoa, this toolpath is too big for your graphics card to draw!');
+    this.clear();
     this.data = d;
-    for (const t of [this.posTex, this.orientationTex, this.attrTex, this.colorTex, this.lodTex, this.optTex, this.diffTex]) gl.deleteTexture(t);
     this.diffTex = gl.createTexture()!;
     this.hasDiff = false;
     this.posTex = gl.createTexture()!;
@@ -579,7 +605,9 @@ export class SegmentRenderer {
 
   dispose() {
     const gl = this.gl;
-    for (const t of [this.posTex, this.orientationTex, this.attrTex, this.colorTex, this.lodTex, this.optTex, this.diffTex]) gl.deleteTexture(t);
+    this.clear();
+    for (const vao of [this.vao, this.optVao, this.ribbonVao]) gl.deleteVertexArray(vao);
+    for (const buffer of this.buffers) gl.deleteBuffer(buffer);
     gl.deleteProgram(this.prog);
     gl.deleteProgram(this.optProg);
   }

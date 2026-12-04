@@ -14,7 +14,7 @@ export function sendOutcome(t: Transfer): SendOutcome {
   switch (t.outcome) {
     case 'printing': return { tone: 'success', title: `Printing on ${t.name}`, detail: '' };
     case 'uploaded': return { tone: 'success', title: `Uploaded to ${t.name} (ready to start)`, detail: 'You can start the print right from your printer\'s screen.' };
-    case 'unconfirmed': return { tone: 'waiting', title: `Not confirmed by ${t.name}`, detail: `The file is on ${t.name}, but it hasn't confirmed that the print started. Check its screen before sending again.` };
+    case 'unconfirmed': return { tone: 'waiting', title: `Waiting on ${t.name}`, detail: `The file made it to ${t.name}, but we didn't hear back that the print started—check its screen before sending again.` };
     case 'failed': return { tone: 'error', title: `Couldn't send to ${t.name}`, detail: sentence(t.error ?? '') };
     case undefined: throw new Error(`Upload ${t.id} finished without a status report from the printer.`);
   }
@@ -30,7 +30,7 @@ import { openDevice } from '../navigation';
 export { openDevice };
 
 const SHORT_REASON: Record<string, string> = { credentials: 'check the access code', developer_mode: 'turn on Developer Mode', busy: 'the printer is busy',
-  storage: 'check the SD card', timeout: 'the printer did not answer', refused: 'the printer declined it', connection: 'cannot reach the printer', interrupted: 'the service restarted' };
+  storage: 'check the SD card', timeout: "the printer didn't answer", refused: 'the printer declined it', connection: "can't reach the printer", interrupted: 'the service restarted' };
 
 export function noticeSend(t: Transfer) {
   let last = '';

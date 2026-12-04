@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import type { Api } from '../api/client';
 import type { JobStatus, ProgressEvent } from '../api/types';
 import { mutation, responseError } from '../api/access';
@@ -19,13 +20,13 @@ export function waitForJob(api: Api, id: string, signal?: AbortSignal, progress?
     };
     const deadline = setTimeout(() => {
       void api.cancel(id).catch(() => {});
-      finish(new Error('Oops! Exporting the project took too long and timed out. Make sure the slicing service is running and try again.'));
+      finish(new Error('Oops! Exporting the project took too long—check that the slicing service is running and try again.'));
     }, 5 * 60_000);
     const poll = async () => {
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         const status = await Promise.race([api.status(id), new Promise<never>((_, fail) => {
-          timeout = setTimeout(() => fail(new Error('Oops! The slicing service stopped responding while exporting. Please try exporting again.')), 10_000);
+          timeout = setTimeout(() => fail(new Error('Oops! The slicing service stopped responding while exporting—try again.')), 10_000);
         })]);
         if (settled) return;
         if (jobLifecycle(status as CanonicalJobStatus) === 'done') finish();
@@ -131,7 +132,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
 } = {}) {
   const m = options.machine ?? createJob();
   let streamTimer: ReturnType<typeof setTimeout> | undefined;
-  let retrying = false;
+  let retrying = false, misses = 0;
   let ctl = new AbortController(), timer: ReturnType<typeof setTimeout> | undefined, current = tracked, stopped = false, last = options.seq ?? -1;
   m.send({ type: 'TRACK', job: current, seq: last });
   const alive = () => !stopped && !ctl.signal.aborted;
@@ -158,10 +159,10 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
   const poll = async () => {
     if (!alive()) return;
     const owner = ctl;
-    try { await status(); } catch {
-      if (owner === ctl && alive()) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Connection dropped—click Retry to reconnect.'); ctl.abort(); }
+    try { await status(); misses = 0; } catch {
+      if (owner === ctl && alive() && ++misses > 2) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Connection dropped—click Retry to reconnect.'); ctl.abort(); }
     }
-    if (owner === ctl && alive()) timer = setTimeout(() => void poll(), 5000);
+    if (owner === ctl && alive()) timer = setTimeout(() => void poll(), misses ? 2000 : 5000);
   };
   const stream = async () => {
     const id = current.id, owner = ctl;
@@ -187,6 +188,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
   };
   const connect = async () => {
     const owner = ctl;
+    misses = 0;
     try { await status(); } catch {
       if (owner === ctl && alive()) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Connection dropped—click Retry to reconnect.'); ctl.abort(); }
     }
@@ -196,7 +198,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
     try {
       if (api.mock) await api.cancel(current.id);
       else {
-        const r = await mutation(`/api/jobs/${encodeURIComponent(current.id)}/cancel`, { method: 'POST' });
+        const r = await mutation(appUrl(`/api/jobs/${encodeURIComponent(current.id)}/cancel`), { method: 'POST' });
         const acknowledged = await r.json() as CanonicalJobStatus;
         if (alive() && acknowledged.id === current.id) {
           m.send({ type: 'CANCEL_ACK', status: acknowledged });
@@ -224,7 +226,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
       finally { clearTimeout(timeout); }
       if (stopped) return;
       if (existing && jobTerminal(jobLifecycle(existing))) {
-        const r = await mutation(`/api/jobs/${encodeURIComponent(current.id)}/retry`, {
+        const r = await mutation(appUrl(`/api/jobs/${encodeURIComponent(current.id)}/retry`), {
           method: 'POST', headers: { 'Idempotency-Key': `retry-${current.id}` },
         });
         if (!r.ok) throw await responseError(r);

@@ -1,5 +1,6 @@
 import { projectDraftMutationSnapshot } from './persist/drafts';
 import { getState, toast } from './state/store';
+import { appUrl } from './app-url';
 
 const CHECK_MS = 5 * 60_000, MIN_GAP_MS = 15_000;
 
@@ -24,7 +25,7 @@ export function watchForNewBuild(): void {
     if (!now && (document.visibilityState !== 'visible' || Date.now() - last < MIN_GAP_MS)) return;
     last = Date.now();
     try {
-      const current = (await fetch('/', { method: 'HEAD', cache: 'no-store' })).headers.get('X-Build');
+      const current = (await fetch(appUrl('/'), { method: 'HEAD', cache: 'no-store' })).headers.get('X-Build');
       newer = !!current && current !== loaded;
     } catch { return; }
     apply();

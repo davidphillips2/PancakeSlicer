@@ -273,17 +273,18 @@ Polyline seam_line(const HeightField &surface, const Point &seam, const ExPolygo
         const double step = surface.pitch();
         Vec2d        p    = unscale(seam);
         float        z    = surface.sample(p);
-        if (std::isnan(z))
+        if (!std::isfinite(z))
             return out;
         for (int i = 0; i < 100000; ++i) {
             const Vec2d g = surface.gradient(p);
-            if (std::isnan(g.x()) || std::isnan(g.y()) || g.norm() < 1e-3)
+            if (!g.allFinite() || g.norm() < 1e-3)
                 break;
             const Vec2d q  = p + dir * step * g.normalized();
             const float zq = surface.sample(q);
+            if (!std::isfinite(zq) || dir * (zq - z) <= 0.f)
+                break;
             const Point pq = Point::new_scale(q.x(), q.y());
-            if (std::isnan(zq) || dir * (zq - z) <= 0.f ||
-                (i > 0 && std::none_of(area.begin(), area.end(), [&pq](const ExPolygon &e) { return e.contains(pq); })))
+            if (i > 0 && std::none_of(area.begin(), area.end(), [&pq](const ExPolygon &e) { return e.contains(pq); }))
                 break;
             p = q;
             z = zq;
@@ -567,10 +568,12 @@ bool short_road_joint(const ExtrusionPathConformal &s, const ExtrusionPathConfor
 
 void extrude_short_glides(ExtrusionEntitiesPtr &paths, double floor, double ceiling)
 {
+    const coord_t lo = coord_t(std::ceil(scale_(floor))), hi = coord_t(std::floor(scale_(ceiling)));
+    if (lo > hi)
+        return;
     RoadGrid roads;
     for (const ExtrusionEntity *ee : paths)
         roads.add(*static_cast<const ExtrusionPathConformal *>(ee));
-    const coord_t lo = coord_t(std::ceil(scale_(floor))), hi = coord_t(std::floor(scale_(ceiling)));
     for (ExtrusionEntity *ee : paths) {
         auto &path = *static_cast<ExtrusionPathConformal *>(ee);
         if (!path.tool_axis.empty())
@@ -587,7 +590,7 @@ void extrude_short_glides(ExtrusionEntitiesPtr &paths, double floor, double ceil
                 break;
             const Point  a = pts[i - 1].to_point(), b = pts[j].to_point();
             const double d = (b - a).cast<double>().norm();
-            if (d > ExtrudedJoin * scale_(path.width) || roads.crosses(a, b)) {
+            if (d == 0. || d > ExtrudedJoin * scale_(path.width) || roads.crosses(a, b)) {
                 i = j;
                 continue;
             }
@@ -687,16 +690,16 @@ void join_glide(ExtrusionPathConformal &current, ExtrusionPathConformal &path, c
     auto in_band = [floor, ceiling](const Point3 &q, double slack) {
         return unscale<double>(q.z()) >= floor - slack && unscale<double>(q.z()) <= ceiling + slack;
     };
-    bool extrude = (unscale(b.to_point()) - unscale(a.to_point())).norm() <= ExtrudedJoin * current.width && in_band(a, JoinClamp) &&
-                   in_band(b, JoinClamp);
+    const Vec2d pa = unscale(a.to_point());
+    const double l = (unscale(b.to_point()) - pa).norm();
+    const coord_t lo = coord_t(std::ceil(scale_(floor))), hi = coord_t(std::floor(scale_(ceiling)));
+    bool extrude = l > 0. && l <= ExtrudedJoin * current.width && lo <= hi && in_band(a, JoinClamp) && in_band(b, JoinClamp);
     for (const Point3 &q : route)
         extrude = extrude && in_band(q, JoinClamp);
-    if (extrude && a != b) {
+    if (extrude) {
         const float ha = heights.back(), hb = path.bead_height.front();
-        const Vec2d pa = unscale(a.to_point());
-        const double l = (unscale(b.to_point()) - pa).norm();
         for (Point3 q : route) {
-            q.z() = std::clamp(q.z(), coord_t(std::ceil(scale_(floor))), coord_t(std::floor(scale_(ceiling))));
+            q.z() = std::clamp(q.z(), lo, hi);
             pts.emplace_back(q);
             heights.emplace_back(ha + (hb - ha) * float((unscale(q.to_point()) - pa).norm() / l));
         }

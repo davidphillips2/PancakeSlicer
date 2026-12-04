@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import * as project from '../flow/project';
 import { setState, toast } from '../state/store';
 
@@ -14,7 +15,7 @@ export const clean = (p: Partial<ProjectMeta> | null | undefined): ListedProject
   savedAt: Number.isFinite(p.savedAt) ? Number(p.savedAt) : 0,
   ...(Number.isSafeInteger(p.revision) ? { revision: p.revision } : {}),
   objects: Number.isFinite(p.objects) ? Number(p.objects) : 0,
-  thumbnail: typeof p.thumbnail === 'string' && (p.thumbnail.startsWith('data:image/') || p.thumbnail.startsWith('/api/project-thumbnails/')) ? p.thumbnail : null,
+  thumbnail: typeof p.thumbnail === 'string' && (p.thumbnail.startsWith('data:image/') || p.thumbnail.startsWith('/api/project-thumbnails/')) ? appUrl(p.thumbnail) : null,
   folderId: typeof (p as ListedProject).folderId === 'string' ? (p as ListedProject).folderId : null,
 });
 
@@ -25,7 +26,7 @@ export function useProjects(): ListedProject[] | null {
 
 export async function listTrash(): Promise<ListedProject[]> {
   const { projectJson } = await import('../persist/project-wire');
-  const rows = await projectJson<Partial<ProjectMeta>[]>('/api/projects?archived=1');
+  const rows = await projectJson<Partial<ProjectMeta>[]>(appUrl('/api/projects?archived=1'));
   if (!Array.isArray(rows)) throw new Error('Oops! Couldn\'t load the Trash folder.');
   return rows.map(clean).filter((p): p is ListedProject => !!p);
 }

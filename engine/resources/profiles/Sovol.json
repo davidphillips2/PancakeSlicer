@@ -72,6 +72,10 @@
 			"sub_path": "process/0.10mm Standard @Sovol SV08 0.2 nozzle.json"
 		},
 		{
+			"name": "0.10mm Standard @Sovol SV08 MAX 0.2 nozzle",
+			"sub_path": "process/0.10mm Standard @Sovol SV08 MAX 0.2 nozzle.json"
+		},
+		{
 			"name": "0.12mm Quality @Sovol SV06 ACE",
 			"sub_path": "process/0.12mm Quality @Sovol SV06 ACE 0.4 nozzle.json"
 		},
@@ -196,32 +200,12 @@
 			"sub_path": "process/0.40mm Standard @Sovol SV08 MAX 0.8 nozzle.json"
 		},
 		{
+			"name": "0.50mm Standard @Sovol SV08 MAX 1.0 nozzle",
+			"sub_path": "process/0.50mm Standard @Sovol SV08 MAX 1.0 nozzle.json"
+		},
+		{
 			"name": "fdm_process_zero",
 			"sub_path": "process/fdm_process_zero.json"
-		},
-		{
-			"name": "0.20mm Smoothest tops @Sovol SV06",
-			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06.json"
-		},
-		{
-			"name": "0.20mm Smoothest tops @Sovol SV06 ACE",
-			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06 ACE.json"
-		},
-		{
-			"name": "0.20mm Smoothest tops @Sovol SV06 Plus ACE",
-			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06 Plus ACE.json"
-		},
-		{
-			"name": "0.20mm Smoothest tops @Sovol SV06Plus",
-			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06Plus.json"
-		},
-		{
-			"name": "0.20mm Smoothest tops @Sovol SV08 0.4 nozzle",
-			"sub_path": "process/0.20mm Smoothest tops @Sovol SV08 0.4 nozzle.json"
-		},
-		{
-			"name": "0.20mm Smoothest tops @Sovol SV08 MAX 0.4 nozzle",
-			"sub_path": "process/0.20mm Smoothest tops @Sovol SV08 MAX 0.4 nozzle.json"
 		},
 		{
 			"name": "0.06mm Quality @Sovol Zero 0.2 nozzle",
@@ -286,6 +270,30 @@
 		{
 			"name": "0.70mm Fast @Sovol Zero 1.0 nozzle",
 			"sub_path": "process/0.70mm Fast @Sovol Zero 1.0 nozzle.json"
+		},
+		{
+			"name": "0.20mm Smoothest tops @Sovol SV06",
+			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06.json"
+		},
+		{
+			"name": "0.20mm Smoothest tops @Sovol SV06 ACE",
+			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06 ACE.json"
+		},
+		{
+			"name": "0.20mm Smoothest tops @Sovol SV06 Plus ACE",
+			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06 Plus ACE.json"
+		},
+		{
+			"name": "0.20mm Smoothest tops @Sovol SV06Plus",
+			"sub_path": "process/0.20mm Smoothest tops @Sovol SV06Plus.json"
+		},
+		{
+			"name": "0.20mm Smoothest tops @Sovol SV08 0.4 nozzle",
+			"sub_path": "process/0.20mm Smoothest tops @Sovol SV08 0.4 nozzle.json"
+		},
+		{
+			"name": "0.20mm Smoothest tops @Sovol SV08 MAX 0.4 nozzle",
+			"sub_path": "process/0.20mm Smoothest tops @Sovol SV08 MAX 0.4 nozzle.json"
 		}
 	],
 	"filament_list": [
@@ -496,6 +504,10 @@
 			"sub_path": "machine/Sovol SV08 0.8 nozzle.json"
 		},
 		{
+			"name": "Sovol SV08 MAX 0.2 nozzle",
+			"sub_path": "machine/Sovol SV08 MAX 0.2 nozzle.json"
+		},
+		{
 			"name": "Sovol SV08 MAX 0.4 nozzle",
 			"sub_path": "machine/Sovol SV08 MAX 0.4 nozzle.json"
 		},
@@ -506,6 +518,10 @@
 		{
 			"name": "Sovol SV08 MAX 0.8 nozzle",
 			"sub_path": "machine/Sovol SV08 MAX 0.8 nozzle.json"
+		},
+		{
+			"name": "Sovol SV08 MAX 1.0 nozzle",
+			"sub_path": "machine/Sovol SV08 MAX 1.0 nozzle.json"
 		},
 		{
 			"name": "Sovol Zero 0.2 nozzle",

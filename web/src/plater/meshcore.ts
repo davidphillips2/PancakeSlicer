@@ -3,8 +3,12 @@ import { ConvexHull } from 'three/examples/jsm/math/ConvexHull.js';
 
 export function parseStl(buf: ArrayBuffer): Float32Array {
   const dv = new DataView(buf);
-  const tris = buf.byteLength >= 84 ? dv.getUint32(80, true) : -1;
-  if (tris >= 0 && 84 + tris * 50 === buf.byteLength) {
+  // Same test as the engine's admesh: a byte above 127 after the header, or a size that matches the header count, means
+  // binary; exporters that leave the count at 0 or wrong still load, with the count taken from the file size.
+  const bytes = new Uint8Array(buf, Math.min(84, buf.byteLength), Math.max(0, Math.min(128, buf.byteLength - 84)));
+  if (buf.byteLength >= 84 && (84 + dv.getUint32(80, true) * 50 === buf.byteLength || bytes.some((b) => b > 127))) {
+    if ((buf.byteLength - 84) % 50) throw new Error('its size doesn\'t match a binary STL.');
+    const tris = (buf.byteLength - 84) / 50;
     if (!tris) throw new Error('there are no triangles in it.');
     const out = new Float32Array(tris * 9);
     for (let t = 0, o = 0; t < tris; t++) {
@@ -17,7 +21,7 @@ export function parseStl(buf: ArrayBuffer): Float32Array {
   const out: number[] = [];
   const re = /vertex\s+(\S+)\s+(\S+)\s+(\S+)/g;
   for (let m; (m = re.exec(text)); ) out.push(+m[1], +m[2], +m[3]);
-  if (!out.length) throw new Error('there are no triangles in it.');
+  if (!out.length || out.length % 9) throw new Error('this STL has incomplete triangles.');
   return new Float32Array(out);
 }
 
@@ -44,8 +48,9 @@ export function parseObj(text: string): Float32Array {
 
 export function weld(soup: Float32Array): { positions: Float32Array; index: Uint32Array } {
   const n = soup.length / 3;
+  if (n * 1.5 > 2 ** 30) throw new Error('this mesh is too big to import.');
   let size = 1;
-  while (size < n * 1.5) size <<= 1;
+  while (size < n * 1.5) size *= 2;
   const mask = size - 1;
   const table = new Int32Array(size).fill(-1);
   const keys = new Int32Array(n * 3);
@@ -54,6 +59,7 @@ export function weld(soup: Float32Array): { positions: Float32Array; index: Uint
   let unique = 0;
   for (let i = 0; i < n; i++) {
     const x = soup[3 * i], y = soup[3 * i + 1], z = soup[3 * i + 2];
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new Error('this mesh has broken vertex coordinates.');
     const a = Math.trunc(x * 1e4 + 0.5), b = Math.trunc(y * 1e4 + 0.5), c = Math.trunc(z * 1e4 + 0.5);
     let h = (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) & mask;
     for (;;) {

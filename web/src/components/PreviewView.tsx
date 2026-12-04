@@ -2,7 +2,7 @@ import { OrderBar } from './OrderBar';
 import { phoneSheetQuery } from '../workspace-sheet';
 import { Skeleton } from './Skeleton';
 import { loadSource, noteViewerProgress, viewerFirstMoves, viewerReady, viewerError, scrubViewer } from '../flow/viewer';
-import { Suspense, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { getState, printerPreset, setState, subscribeStore, useStore } from '../state/store';
 import { layerOfMove, peekJump, setGcodeListener, setJumpListener, setLoadedStream, takeGcode, takeJump } from '../preview/jump';
 import { setCompareWanted, useCompareWanted, useStandardData } from '../compare';
@@ -46,7 +46,7 @@ export function colorContext(d: PreviewData, ui: Pick<PreviewUi, 'view' | 'nonpl
   return { view: ui.view, nonplanar: ui.nonplanar, ranges, extruderColors, colorPrintColors: (d.meta.color_print_colors ?? []).map(hexToRgb), clearance: clearanceScale() };
 }
 
-let current: { key: string; data: PreviewData; cancel(): void } | null = null;
+let current: { key: string; file?: File; data: PreviewData; cancel(): void } | null = null;
 let live: { header(d: PreviewData): void; chunk(d: PreviewData): void; done(d: PreviewData): void; error(d: PreviewData): void } | null = null;
 
 const extendedJobs = new Set<string>();
@@ -63,16 +63,22 @@ function startLoad(src: { key: string; url?: string; file?: File; shellLayers?: 
     chunk: (d) => { if (!mine(d)) return; note(d); live?.chunk(d); viewerFirstMoves(src.key, d.loaded); },
     done: (d) => mine(d) && (live ? live.done(d) : viewerReady(src.key, d.loaded)),
     error: (d) => mine(d) && (live ? live.error(d) : viewerError(src.key, d.error ?? 'Oops! Couldn\'t load the 3D preview')),
-  }, src.key.startsWith('job:') ? jobColours() : undefined);
-  current = { key: src.key, ...handle };
+  }, src.key.startsWith('job:') ? getState().job.colours ?? jobColours() : undefined);
+  current = { key: src.key, file: src.file, ...handle };
   setLoadedStream({ key: src.key, data: handle.data });
 }
 
 subscribeStore(() => {
   const { job } = getState();
-  if (live || job.state !== 'done' || !job.id || current?.key.startsWith(`job:${job.id}`)) return;
-  const src = source();
-  if (src?.key.startsWith('job:')) startLoad(src);
+  if (live) return;
+  const src = job.state === 'done' && job.id ? source() : null;
+  if (src?.key.startsWith('job:')) {
+    if (src.key !== current?.key) startLoad(src);
+  } else if (current?.key.startsWith('job:')) {
+    current.cancel();
+    current = null;
+    setLoadedStream(null);
+  }
 });
 
 function source(): { key: string; url?: string; file?: File; shellLayers?: boolean } | null {
@@ -115,7 +121,9 @@ export function PreviewView() {
   const sceneRef = useRef<PreviewScene | null>(null);
   const [, bump] = useReducer((x: number) => x + 1, 0);
   const { gcodeWindow } = useViewOptions();
-  const [dropped, setDropped] = useState<File | null>(null);
+  const [drop, setDrop] = useState<{ file: File; jobId?: string } | null>(null);
+  const dropped = drop?.jobId === job.id ? drop?.file : undefined;
+  const setDropped = (file: File) => setDrop({ file, jobId: getState().job.id });
   const [extendTick, setExtendTick] = useState(0);
   const [data, setData] = useState<PreviewData | null>(current?.data ?? null);
   const [ui, setUi] = useState<PreviewUi>({
@@ -151,13 +159,14 @@ export function PreviewView() {
     setTip(id < 0 ? null : { ...explain(data, id, job.status?.record), x, y });
   };
   const lastRanges = useRef(0);
-  const loadBump = useRef<{ pending: boolean } | null>(null);
+  const loadBump = useRef<{ pending: boolean; timer: number } | null>(null);
+  useEffect(() => () => { clearTimeout(loadBump.current?.timer); loadBump.current = null; }, []);
   const bumpLoad = () => {
     if (loadBump.current) return void (loadBump.current.pending = true);
     bump();
-    const slot = { pending: false };
+    const slot = { pending: false, timer: 0 };
     loadBump.current = slot;
-    setTimeout(() => {
+    slot.timer = window.setTimeout(() => {
       loadBump.current = null;
       if (slot.pending) bump();
     }, 100);
@@ -230,19 +239,32 @@ export function PreviewView() {
       bump();
     },
     error: (d) => {
+      sceneRef.current?.clear();
       if (current) viewerError(current.key, d.error ?? 'Oops! Couldn\'t load the 3D preview');
       setData(d);
       bump();
     },
   };
-  live = handlers;
-  useEffect(() => {
+  const restorePreview = (d: PreviewData) => {
+    const scene = sceneRef.current;
+    if (!d.header || d.error || !scene || scene.holds(d)) return;
+    try {
+      scene.setData(d);
+      recolor(d);
+      scene.sync();
+    } catch (error) {
+      d.error = String(error instanceof Error ? error.message : error);
+      if (current?.data === d) current.cancel();
+      handlers.error(d);
+    }
+  };
+  useLayoutEffect(() => {
     live = handlers;
     return () => {
       if (live === handlers) live = null;
     };
   });
-  useEffect(() => setDropped(null), [job.id]);
+  useEffect(() => setDrop((old) => old?.jobId === job.id ? old : null), [job.id]);
   useEffect(() => {
     const src = dropped ? { key: `file:${dropped.name}:${dropped.size}`, file: dropped } : source();
     if (!src) {
@@ -251,25 +273,22 @@ export function PreviewView() {
         current.cancel();
         current = null;
         setLoadedStream(null);
-        sceneRef.current?.clear();
-        setData(null);
-        setMovePos(null);
       }
+      sceneRef.current?.clear();
+      setData(null);
+      setMovePos(null);
       return;
     }
-    if (current?.key === src.key) {
+    if (current?.key === src.key && current.file === src.file) {
       loadSource({id: src.key});
-      if (current.data.done) viewerReady(src.key, current.data.loaded);
-      else if (current.data.error) viewerError(src.key, current.data.error);
-      const d = current.data;
-      const scene = sceneRef.current;
-      if (d.header && scene && !scene.holds(d)) {
-        scene.setData(d);
-        recolor(d);
-        scene.sync();
-      }
+      if (current.data.error) viewerError(src.key, current.data.error);
+      else if (current.data.done) viewerReady(src.key, current.data.loaded);
+      setData(current.data);
+      restorePreview(current.data);
       return;
     }
+    sceneRef.current?.clear();
+    ranges.current = null;
     startLoad(src);
     setData(null);
     setLayers([0, Number.MAX_SAFE_INTEGER]);
@@ -278,7 +297,7 @@ export function PreviewView() {
   }, [job.id, job.state, dropped, extendTick]);
 
   useEffect(() => {
-    if (!data?.header) return;
+    if (!data?.header || data.error) return;
     recolor(data);
     bump();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -320,11 +339,7 @@ export function PreviewView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, data?.loaded, data?.done, jumpTick]);
   useEffect(() => {
-    const scene = sceneRef.current;
-    if (epoch === 0 || !scene || !data?.header) return;
-    scene.setData(data);
-    recolor(data);
-    scene.sync();
+    if (epoch > 0 && data && current?.data === data) restorePreview(data);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [epoch]);
   useEffect(() => {
@@ -398,7 +413,7 @@ export function PreviewView() {
   const comparing = !!compare && !!record && !job.stale;
   comparingRef.current = comparing;
   useEffect(() => {
-    if (!data?.header) return;
+    if (!data?.header || data.error) return;
     recolor(data);
     bump();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -411,9 +426,9 @@ export function PreviewView() {
         : <ExplainLegend data={data} record={record} hasSurfaceGrid={hasGrid} ui={ui} setUi={setUi} compare={comparing && compare === 'standard'} setCompare={setCompare} />}
     </Suspense>
   ), [data, data?.done, record, hasGrid, ui, comparing, compare, setCompare, methods]);
-  useEffect(() => sceneRef.current?.setSurface(grid), [grid, epoch]);
+  useEffect(() => sceneRef.current?.setSurface(data?.error ? null : grid), [grid, data, data?.error, epoch]);
   useEffect(() => {
-    void loadClearanceScale(record).then((changed) => { if (changed && data?.header) { recolor(data); bump(); } });
+    void loadClearanceScale(record).then((changed) => { if (changed && data?.header && !data.error && current?.data === data) { recolor(data); bump(); } });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [record]);
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useStore } from '../state/store';
 import { HeldText, Skeleton } from './Skeleton';
 import { SettingsSkeleton } from './SettingsSkeleton';
@@ -8,6 +8,7 @@ import { noticeOfWire, ProjectNoticeRow } from './ProjectNotice';
 import { printerTrigger } from '../profiles/metadata';
 import { urlProject } from '../flow/routes';
 import { materialNote } from '../printers/slots';
+import { tileGroups, type TileGroup } from './slot-tiles';
 import './settings.css';
 import './picker/picker.css';
 import './menu.css';
@@ -18,9 +19,16 @@ const printerPicker = (lines: { name: string; sub: string } | null) => lines
   : <span className="pk-trigger dropdown skel-block" aria-hidden="true" style={{ flex: '1 1 0' }}><HeldText className="pk-name" text="Printer"/><HeldText className="pk-sub" text="0.4 mm"/></span>;
 const printerRow = (live: boolean, lines: { name: string; sub: string } | null) => <div className="rail-row rail-printer"><div className="rail-lead"><Skeleton block className="rail-cover"/>{live && <span className="printer-live"><span className="printer-live-text status-text"><Skeleton width={40} style={{ display: 'inline-block' }}/></span></span>}</div><div className="rail-printer-controls">{printerPicker(lines)}</div></div>;
 const line = (width: string) => <span className="skel-line" style={{ display: 'inline-block', width }}>{'\u00a0'}</span>;
-const slotRow = (k: number, report: boolean, note: BootNote | undefined) => <div key={k} className="rail-row rail-slot"><Skeleton block width={20} height={20} style={{ justifySelf: 'center' }}/><Skeleton block height={32}/>
-  <span className="rail-tail"><span className="icon-btn rail-act" aria-hidden="true"/></span>
-  {report && <span className="rail-slot-report">{line('60%')}{note && <HeldText className="rail-slot-mismatch" text={materialNote(note.tray, note.name, note.type) ?? ''}/>}</span>}</div>;
+const tilesFor = (groups: TileGroup[], live: boolean, note: BootNote | undefined) => <>
+  <div className="rail-tiles" data-live={live ? '' : undefined}>{groups.map((g, k) => <div key={k} className="rail-tile-group">
+    {groups.some((x) => x.label) && <HeldText className="rail-tile-lane" text={g.label || '\u00a0'}/>}
+    <div className="rail-tile-row">{g.slots.map((i) => <span key={i} className="rail-tile skel-block" aria-hidden="true"/>)}</div>
+  </div>)}</div>
+  <div className="rail-slot-edit">
+    <div className="rail-edit-row"><Skeleton width={36}/><Skeleton block width={20} height={20}/><Skeleton block height={32}/><span className="rail-tail"><span className="icon-btn rail-act" aria-hidden="true"/></span></div>
+    {live && <div className="rail-edit-row rail-slot-printer"><Skeleton width={36}/><span/><span className="rail-slot-report">{line('60%')}{note && <HeldText className="rail-slot-mismatch" text={materialNote(note.tray, note.name, note.type) ?? ''}/>}</span></div>}
+  </div>
+</>;
 
 function Remembered({ layout, printer, notice }: { layout: RailLayout; printer: ReactNode; notice: ReactNode }) {
   return <>{layout.sections.map((section, i) => (
@@ -33,12 +41,12 @@ function Remembered({ layout, printer, notice }: { layout: RailLayout; printer: 
 
 export function SidebarSkeleton() {
   const aside = useRef<HTMLElement>(null), [width, setWidth] = useState<number | null>(null);
-  const own = useStore((s) => s.printer), printer = bootPagePrinter() ?? own, slots = useStore((s) => s.records.printers.find((p) => p.id === printer)?.slots.length);
+  const own = useStore((s) => s.printer), printer = bootPagePrinter() ?? own, record = useStore((s) => s.records.printers.find((p) => p.id === printer)), slots = record?.slots.length;
   const notice = bootNotice(urlProject());
   const live = statusLineShown(useStore((s) => s.printerConnections.enabled));
   const reported = useStore((s) => s.printerConnections.connections.some((c) => c.printer === printer && c.kind === 'bambu-lan'));
   const boot = bootShape(printer || undefined), bootSlots = boot && (slots === undefined || boot.slots.length === slots) ? boot.slots : undefined;
-  const pickerLines = boot?.picker && bootSlots ? printerTrigger(boot.picker) : null;
+  const pickerLines = boot?.picker && bootSlots ? printerTrigger(boot.picker) : null, count = slots ?? bootSlots?.length ?? 1;
   useLayoutEffect(() => {
     const el = aside.current;
     if (!el) return;
@@ -50,7 +58,7 @@ export function SidebarSkeleton() {
   const hint = width === null ? null : railLayout(printer, width, slots);
   return <aside ref={aside} className="sidebar" role="status" aria-label="Loading settings" data-layout={hint ? 'remembered' : 'generic'}>
     {hint ? <Remembered layout={hint} printer={pickerLines && printerRow(live, pickerLines)} notice={notice && <ProjectNoticeRow notice={noticeOfWire(notice.offer)}/>}/> : <>
-      <section className="rail-section">{head('Printer')}{printerRow(live, pickerLines)}<div className="rail-slots">{notice && <ProjectNoticeRow notice={noticeOfWire(notice.offer)}/>}{Array.from({ length: slots ?? bootSlots?.length ?? 1 }, (_, k) => <Fragment key={k}>{bootSlots?.[k]?.group && <HeldText className="rail-slot-group" text="Left nozzle"/>}{slotRow(k, reported || !!bootSlots?.[k]?.report, bootSlots?.[k]?.note)}</Fragment>)}</div></section>
+      <section className="rail-section">{head('Printer')}{printerRow(live, pickerLines)}<div className="rail-slots">{notice && <ProjectNoticeRow notice={noticeOfWire(notice.offer)}/>}{tilesFor(tileGroups(record, count, count + (record?.mixes?.length ?? 0)), reported || !!bootSlots?.some((b) => b.report), bootSlots?.[0]?.note)}</div></section>
       <section className="rail-section process-section">{head('Print settings')}<div className="rail-row rail-row-wide"><Skeleton block height={32}/></div><SettingsSkeleton/></section>
     </>}
   </aside>;

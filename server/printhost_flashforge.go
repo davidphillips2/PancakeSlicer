@@ -151,7 +151,7 @@ func flashforgeReply(resp *http.Response) error {
 	}
 	if reply.Code != 0 {
 		if strings.Contains(strings.ToLower(reply.Message), "access code") {
-			return &connError{"access_code", "Oops! The printer rejected that check code — double-check your serial number and check code in Connection settings."}
+			return &connError{"access_code", "Oops! The printer rejected that check code — check your serial number and check code in Connection settings."}
 		}
 		return fmt.Errorf("Oops, the printer turned down that request: %s", cmpOr(reply.Message, fmt.Sprintf("code %d", reply.Code)))
 	}

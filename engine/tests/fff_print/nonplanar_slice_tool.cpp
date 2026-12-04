@@ -125,7 +125,9 @@
 
 #include <stdio.h>
 #ifdef _WIN32
+#include <boost/nowide/convert.hpp>
 #include <io.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -222,10 +224,15 @@ void clear_object_modes(Model &model)
 {
     for (ModelObject *object : model.objects) {
         object->config.erase("nonplanar_mode");
-        for (ModelVolume *volume : object->volumes)
+        object->config.erase("wave_overhangs");
+        for (ModelVolume *volume : object->volumes) {
             volume->config.erase("nonplanar_mode");
-        for (auto &[range, range_config] : object->layer_config_ranges)
+            volume->config.erase("wave_overhangs");
+        }
+        for (auto &[range, range_config] : object->layer_config_ranges) {
             range_config.erase("nonplanar_mode");
+            range_config.erase("wave_overhangs");
+        }
     }
 }
 
@@ -247,7 +254,7 @@ Model read_input(const std::string &file)
               << "usage: nonplanar_slice_tool --printer VARIANT --process PRINT --filament FILAMENT [--catalog DIR]\n"
                  "       --detect-regions OUT.json MODEL [--printer VARIANT] (no slicing)\n"
                  "       --plan-tops OUT.json: with the print arguments and no -o, the curved tops plan per detected region\n"
-                 "       [--profiles DIR] [--datadir DIR] [--bed-type NAME] [--set key=value]... [--center X,Y]\n"
+                 "       [--profiles DIR] [--datadir DIR] [--bed-type NAME] [--set key=value]... [--set-file PAIRS.json] [--center X,Y]\n"
                  "       [--config-out FILE] [--project-out FILE] [--head-out FILE] [--gcode-3mf FILE] [--json FILE]\n"
                  "       [--field-file FIELD.npz] [--dump-field FIELD.npz]\n"
                  "       [--atom TOOLPATH] [--verify] [--explain] [--auto-orient | --orient-only | --orient-scores] [--floating] [--save-3mf PROJECT.3mf]\n"
@@ -488,8 +495,9 @@ Args parse_args(int argc, char **argv)
             const std::string value = next();
             size_t used = 0;
             try { a.stage_cache_max_mb = std::stoull(value, &used); } catch (const std::exception &) { used = 0; }
-            if (used != value.size() || a.stage_cache_max_mb == 0)
-                usage("--stage-cache-max-mb expects a positive integer");
+            if (used != value.size() || value.find_first_not_of("0123456789") != std::string::npos ||
+                a.stage_cache_max_mb == 0 || a.stage_cache_max_mb > (std::numeric_limits<uint64_t>::max() >> 20))
+                usage("--stage-cache-max-mb expects a positive integer whose byte count fits in 64 bits");
         }
         else if (arg == "--explain") a.explain = true;
         else if (arg == "--atom") {
@@ -531,7 +539,7 @@ Args parse_args(int argc, char **argv)
             const std::string kv = next();
             const size_t      eq = kv.find('=');
             if (eq == std::string::npos || eq == 0)
-                throw std::runtime_error("--research takes NAME=VALUE");
+                usage("--research takes NAME=VALUE");
             Slic3r::set_research_switch(kv.substr(0, eq), kv.substr(eq + 1));
         }
         else if (arg == "--calib") a.calib = next();
@@ -569,8 +577,9 @@ Args parse_args(int argc, char **argv)
             const std::string value = next();
             char *end = nullptr;
             a.arrange_spacing = std::strtod(value.c_str(), &end);
-            if (value.empty() || *end != '\0' || !(a.arrange_spacing >= 0.))
-                usage("--arrange-spacing expects a distance in mm >= 0");
+            if (end == value.c_str() || *end != '\0' || !(a.arrange_spacing >= 0.) ||
+                !(scale_(a.arrange_spacing) < double(std::numeric_limits<coord_t>::max())))
+                usage("--arrange-spacing expects a representable nonnegative distance in mm");
         } else if (arg == "--arrange-no-rotation") a.arrange_rotation = false;
         else if (arg == "--cut-keep") {
             a.cut_keep = next();
@@ -579,8 +588,12 @@ Args parse_args(int argc, char **argv)
         } else if (arg == "--cut-place-lower") a.cut_place_lower = true;
         else if (arg == "--patch-preview") a.patch_preview = next();
         else if (arg == "--patch-preview-budget") {
-            a.preview_budget = std::atof(next().c_str());
-            if (!(a.preview_budget > 0.)) usage("--patch-preview-budget expects seconds > 0");
+            const std::string value = next();
+            char *end = nullptr;
+            a.preview_budget = std::strtod(value.c_str(), &end);
+            const double max_budget = std::chrono::duration<double>(std::chrono::steady_clock::duration::max() / 2).count();
+            if (*end != '\0' || !(a.preview_budget > 0. && a.preview_budget < max_budget))
+                usage("--patch-preview-budget expects a positive duration within the clock's range");
         } else if (arg == "--patch-preview-max-triangles") {
             const long n = std::atol(next().c_str());
             if (n < 1000) usage("--patch-preview-max-triangles expects at least 1000");
@@ -589,8 +602,8 @@ Args parse_args(int argc, char **argv)
             const std::string value = next();
             char *end = nullptr;
             const double v = std::strtod(value.c_str(), &end);
-            if (value.empty() || *end != '\0' || !(v > 0.))
-                usage(arg + " expects a positive number");
+            if (*end != '\0' || !std::isfinite(v) || !(v > 0.))
+                usage(arg + " expects a positive finite number");
             (arg == "--step-linear-deflection" ? step_meshing.linear_deflection : step_meshing.angle_deflection) = v;
         } else if (arg == "--step-split-compound") step_meshing.split_compound = true;
         else if (arg == "--confirm-up") a.confirm_up = next();
@@ -601,13 +614,35 @@ Args parse_args(int argc, char **argv)
             if (pos == std::string::npos)
                 usage("--set expects key=value, got " + kv);
             a.overrides.emplace_back(kv.substr(0, pos), kv.substr(pos + 1));
+        } else if (arg == "--set-file") {
+            const std::string path = next();
+            boost::nowide::ifstream in(path, std::ios::binary);
+            if (!in)
+                usage("--set-file " + path + ": cannot open the file");
+            nlohmann::json pairs;
+            try {
+                in >> pairs;
+            } catch (const std::exception &e) {
+                usage("--set-file " + path + ": " + e.what());
+            }
+            if (!pairs.is_array())
+                usage("--set-file " + path + ": expected a JSON array of [key, value] pairs");
+            for (const nlohmann::json &kv : pairs) {
+                if (!kv.is_array() || kv.size() != 2 || !kv[0].is_string() || !kv[1].is_string() || kv[0].get<std::string>().empty())
+                    usage("--set-file " + path + ": expected [key, value] string pairs, got " + kv.dump());
+                a.overrides.emplace_back(kv[0].get<std::string>(), kv[1].get<std::string>());
+            }
         } else if (arg == "--event") {
             const std::string ev    = next();
             const size_t      colon = ev.find(':');
             CustomGCode::Item item{ 0., CustomGCode::Custom, 1, "", "" };
             const std::string type  = colon == std::string::npos ? "" : ev.substr(colon + 1, ev.find(':', colon + 1) - colon - 1);
             const std::string text  = ev.find(':', colon + 1) == std::string::npos ? "" : ev.substr(ev.find(':', colon + 1) + 1);
-            item.print_z            = std::atof(ev.substr(0, colon).c_str());
+            const std::string height = ev.substr(0, colon);
+            char *end = nullptr;
+            item.print_z = std::strtod(height.c_str(), &end);
+            if (end == height.c_str() || *end != '\0' || !std::isfinite(item.print_z))
+                usage("--event expects a finite Z height");
             if (type == "pause") item.type = CustomGCode::PausePrint;
             else if (type == "template") item.type = CustomGCode::Template;
             else if (type == "colour") { item.type = CustomGCode::ColorChange; item.color = "#FF0000"; }
@@ -621,8 +656,10 @@ Args parse_args(int argc, char **argv)
             a.events.emplace_back(item);
         } else if (arg == "--center") {
             const std::string xy = next();
-            if (std::sscanf(xy.c_str(), "%lf,%lf", &a.center.x(), &a.center.y()) != 2)
-                usage("--center expects X,Y");
+            char extra;
+            if (std::sscanf(xy.c_str(), "%lf,%lf %c", &a.center.x(), &a.center.y(), &extra) != 2 ||
+                !a.center.allFinite() || !(scale_(a.center.cwiseAbs().maxCoeff()) < double(std::numeric_limits<coord_t>::max())))
+                usage("--center expects two representable coordinates, X,Y");
             a.center_set = true;
         } else if (! arg.empty() && arg[0] == '-')
             usage("unknown option " + arg);
@@ -1012,21 +1049,29 @@ void apply_filaments(const Args &a, DynamicPrintConfig &config)
         for (int c = 0; c < 3; ++c)
             out[c] = (unsigned char) std::strtol(hex.substr(1 + 2 * c, 2).c_str(), nullptr, 16);
     };
-    const auto *volume  = config.option<ConfigOptionFloats>("nozzle_volume");
-    const auto *dataset = config.option<ConfigOptionInts>("nozzle_flush_dataset");
-    const int   min_vol = volume != nullptr && !volume->values.empty() ? int(volume->values.front()) : 0;
-    FlushVolCalculator calculator(min_vol, g_max_flush_volume, dataset != nullptr && !dataset->values.empty() ? dataset->values.front() : 0);
+    const auto  *volume   = config.option<ConfigOptionFloats>("nozzle_volume");
+    const auto  *dataset  = config.option<ConfigOptionInts>("nozzle_flush_dataset");
+    const auto  *nozzles  = config.option<ConfigOptionFloats>("nozzle_diameter");
+    const size_t n_nozzle = nozzles != nullptr && !nozzles->values.empty() ? nozzles->values.size() : 1;
     std::vector<double> &matrix = config.option<ConfigOptionFloats>("flush_volumes_matrix", true)->values;
-    matrix.assign(n * n, 0.);
-    for (size_t from = 0; from < n; ++from)
-        for (size_t to = 0; to < n; ++to)
-            if (from != to) {
-                unsigned char f[3], t[3];
-                rgb(colours[from], f);
-                rgb(colours[to], t);
-                matrix[from * n + to] = calculator.calc_flush_vol(255, f[0], f[1], f[2], 255, t[0], t[1], t[2]);
-            }
-    config.option<ConfigOptionFloats>("flush_multiplier", true)->values.resize(1, 1.);
+    matrix.assign(n_nozzle * n * n, 0.);
+    for (size_t nozzle = 0; nozzle < n_nozzle; ++nozzle) {
+        const int min_vol = volume != nullptr && !volume->values.empty() ? int(volume->values[std::min(nozzle, volume->values.size() - 1)]) : 0;
+        const int data    = dataset != nullptr && !dataset->values.empty() ? dataset->values[std::min(nozzle, dataset->values.size() - 1)] : 0;
+        FlushVolCalculator calculator(min_vol, g_max_flush_volume, data);
+        for (size_t from = 0; from < n; ++from)
+            for (size_t to = 0; to < n; ++to)
+                if (from != to) {
+                    unsigned char f[3], t[3];
+                    rgb(colours[from], f);
+                    rgb(colours[to], t);
+                    matrix[nozzle * n * n + from * n + to] = calculator.calc_flush_vol(255, f[0], f[1], f[2], 255, t[0], t[1], t[2]);
+                }
+    }
+    for (const auto &[key, fallback] : {std::make_pair("flush_multiplier", 1.), std::make_pair("flush_multiplier_fast", 1.2)}) {
+        std::vector<double> &values = config.option<ConfigOptionFloats>(key, true)->values;
+        values.resize(n_nozzle, values.empty() ? fallback : values.front());
+    }
     config.option<ConfigOptionFloats>("flush_volumes_vector", true)->values.assign(2 * n, 140.);
 }
 
@@ -1362,7 +1407,19 @@ OrientSlice slice_orientation_child(const Args &args, const Vec3d &up, const fs:
 {
     const auto quote = [](const std::string &v) {
 #ifdef _WIN32
-        return "\"" + v + "\"";
+        std::string q = "\"";
+        size_t backslashes = 0;
+        for (char c : v) {
+            if (c == '\\') {
+                ++backslashes;
+                continue;
+            }
+            q.append(c == '"' ? 2 * backslashes + 1 : backslashes, '\\');
+            q += c;
+            backslashes = 0;
+        }
+        q.append(2 * backslashes, '\\');
+        return q + '"';
 #else
         std::string q = "'";
         for (char c : v)
@@ -1380,11 +1437,57 @@ OrientSlice slice_orientation_child(const Args &args, const Vec3d &up, const fs:
     std::ostringstream u;
     u.precision(17);
     u << up.x() << "," << up.y() << "," << up.z();
-    cmd += "--confirm-up " + quote(u.str()) + " > " + quote(out.string());
+    cmd += "--confirm-up " + quote(u.str());
+    ScopeGuard remove_out([&out] {
+        boost::system::error_code ec;
+        fs::remove(out, ec);
+    });
 #ifdef _WIN32
-    cmd = "\"" + cmd + "\"";
+    DWORD rc;
+    {
+        std::wstring command = boost::nowide::widen(cmd);
+        const auto failure = [](const char *operation) {
+            const std::error_code error(int(GetLastError()), std::system_category());
+            OrientSlice result;
+            result.error = std::string(operation) + ": " + error.message();
+            return result;
+        };
+        SECURITY_ATTRIBUTES inheritable{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+        const HANDLE output = CreateFileW(out.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable,
+                                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE)
+            return failure("cannot open child slice output");
+        ScopeGuard close_output([output] { CloseHandle(output); });
+        const HANDLE process = GetCurrentProcess();
+        HANDLE input = nullptr, error = nullptr;
+        if (!DuplicateHandle(process, GetStdHandle(STD_INPUT_HANDLE), process, &input, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (input == INVALID_HANDLE_VALUE)
+                return failure("cannot open child slice input");
+        }
+        ScopeGuard close_input([input] { CloseHandle(input); });
+        if (!DuplicateHandle(process, GetStdHandle(STD_ERROR_HANDLE), process, &error, 0, TRUE, DUPLICATE_SAME_ACCESS))
+            error = output;
+        ScopeGuard close_error([error, output] { if (error != output) CloseHandle(error); });
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = input;
+        startup.hStdOutput = output;
+        startup.hStdError = error;
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &child))
+            return failure("cannot start child slice");
+        CloseHandle(child.hThread);
+        ScopeGuard close_child([&child] { CloseHandle(child.hProcess); });
+        if (WaitForSingleObject(child.hProcess, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(child.hProcess, &rc))
+            return failure("cannot get child slice status");
+    }
+#else
+    cmd += " > " + quote(out.string());
+    const int rc = std::system(cmd.c_str());
 #endif
-    const int   rc = std::system(cmd.c_str());
     OrientSlice sl;
     boost::nowide::ifstream in(out.string());
     for (std::string line; std::getline(in, line);) {
@@ -1396,8 +1499,6 @@ OrientSlice slice_orientation_child(const Args &args, const Vec3d &up, const fs:
         else if (key == "orient_slice_error")
             std::getline(ls, sl.error);
     }
-    in.close();
-    fs::remove(out);
     if (! sl.ok && sl.error.empty())
         sl.error = "slice exited with status " + std::to_string(rc);
     return sl;
@@ -1602,21 +1703,36 @@ struct PlateLayout
     bool                                                   implicit_plate_settings = true;
 };
 
+Model read_painted_input(const fs::path &file)
+{
+    if (! boost::algorithm::iequals(file.extension().string(), ".stl"))
+        return read_input(file.string());
+    TriangleMesh raw;
+    if (! raw.ReadSTLFile(file.string().c_str(), false) || raw.empty())
+        throw SlicingError("cannot read mesh " + file.filename().string(), "mesh_invalid", warning_object(file.filename().string()));
+    indexed_triangle_set its = std::move(raw.its);
+    its_merge_vertices(its);
+    Model model;
+    model.add_object(file.filename().string().c_str(), file.string().c_str(), TriangleMesh(std::move(its)));
+    model.add_default_instances();
+    return model;
+}
+
 struct PlateFiles
 {
     fs::path                                      dir;
     bool                                          cache = true;
     std::map<std::string, std::unique_ptr<Model>> loaded;
 
-    const Model &operator()(const std::string &name)
+    const Model &operator()(const std::string &name, bool painted = false)
     {
         fs::path file = name;
         if (file.is_relative())
             file = dir / file;
-        auto it = cache ? loaded.find(file.string()) : loaded.end();
+        const std::string key = painted ? file.string() + "#painted" : file.string();
+        auto it = cache ? loaded.find(key) : loaded.end();
         if (it == loaded.end())
-            it = loaded.insert_or_assign(file.string(), cache ? std::make_unique<Model>(read_input(file.string())) :
-                                                                std::unique_ptr<Model>(new Model(read_input(file.string())))).first;
+            it = loaded.insert_or_assign(key, std::make_unique<Model>(painted ? read_painted_input(file) : read_input(file.string()))).first;
         if (it->second->objects.empty())
             throw std::runtime_error("no objects in " + file.string());
         return *it->second;
@@ -2171,7 +2287,7 @@ ModelVolume *add_plate_volume(ModelObject &object, const nlohmann::json &v, Plat
             mesh.set_init_shift(Vec3d(s.at(0).get<double>(), s.at(1).get<double>(), s.at(2).get<double>()));
         }
     } else
-        mesh = files(v.at("file").get<std::string>()).objects.front()->raw_mesh();
+        mesh = files(v.at("file").get<std::string>(), v.contains("paint")).objects.front()->raw_mesh();
     ModelVolume *volume = object.add_volume(std::move(mesh), type->second, false);
     volume->set_transformation(transform);
     if (!native_mesh) volume->center_geometry_after_creation();
@@ -2189,7 +2305,7 @@ ModelObject *add_plate_object(Model &model, const nlohmann::json &entry, PlateFi
 {
     if (!entry.contains("file") && !entry.contains("volumes"))
         throw std::runtime_error("plate object " + std::to_string(model.objects.size() + 1) + " needs a file or volumes");
-    ModelObject *object = entry.contains("file") ? model.add_object(*files(entry.at("file").get<std::string>()).objects.front()) : model.add_object();
+    ModelObject *object = entry.contains("file") ? model.add_object(*files(entry.at("file").get<std::string>(), entry.contains("paint")).objects.front()) : model.add_object();
     object->name = entry.value("name", fs::path(entry.contains("file") ? entry.at("file").get<std::string>() : "object").stem().string());
     object->clear_instances();
     if (entry.contains("input_file")) object->input_file = entry.at("input_file").get<std::string>();
@@ -2611,6 +2727,7 @@ arrangement::ArrangePolygon model_wipe_tower_polygon(const DynamicPrintConfig &c
     tower.poly.contour = Slic3r::Polygon({Point::new_scale(x - brim, y - brim), Point::new_scale(x + fp.width + brim, y - brim),
                                   Point::new_scale(x + fp.width + brim, y + fp.depth + brim), Point::new_scale(x - brim, y + fp.depth + brim)});
     tower.bed_idx = int(plate_index);
+    tower.occupied_top_z = fp.height;
     tower.name = "WipeTower";
     tower.is_virt_object = tower.is_wipe_tower = true;
     return tower;
@@ -2726,12 +2843,80 @@ void arrange_only(const Args &args, Model &model, const DynamicPrintConfig &conf
     }
     arrangement::arrange(items, fixed, bed, params);
 
+    const bool clearance = std::any_of(items.begin(), items.end(), [](const arrangement::ArrangePolygon &item) { return item.nonplanar_relief > 0.; });
+    nlohmann::json clearance_info = nlohmann::json::object(), warnings = nlohmann::json::array();
+    if (clearance) {
+        PrintConfig printer;
+        printer.apply(config, true);
+        const Nonplanar::HeadEnvelope head = Nonplanar::resolve_head_envelope(printer);
+        double max_relief = 0.;
+        for (const arrangement::ArrangePolygon &item : items)
+            max_relief = std::max(max_relief, item.nonplanar_relief);
+        const std::vector<Nonplanar::LowBox> boxes = Nonplanar::low_boxes(head, head.contact_tolerance, std::numeric_limits<double>::infinity());
+        struct Placed { const arrangement::ArrangePolygon *item; int index; };
+        struct Gap { double apart, need; };
+        std::vector<Placed> placed;
+        for (size_t idx = 0; idx < items.size(); ++idx)
+            if (items[idx].bed_idx >= 0)
+                placed.push_back({ &items[idx], int(idx) });
+        for (const arrangement::ArrangePolygon &item : fixed)
+            if (item.bed_idx >= 0)
+                placed.push_back({ &item, -1 });
+        auto widen = [&boxes](const BoundingBoxf &source, const BoundingBoxf &neighbor, double max_floor, Gap &worst) {
+            for (const Nonplanar::LowBox &box : boxes) {
+                if (box.floor >= max_floor)
+                    continue;
+                Gap best{ 0., std::numeric_limits<double>::infinity() };
+                for (int axis = 0; axis < 2; ++axis) {
+                    if (axis == 0 ? box.infinite_x : box.infinite_y)
+                        continue;
+                    const Gap sides[] = { { neighbor.min[axis] - source.max[axis], box.max[axis] }, { source.min[axis] - neighbor.max[axis], -box.min[axis] } };
+                    for (const Gap &side : sides)
+                        if (side.need - side.apart < best.need - best.apart)
+                            best = side;
+                }
+                if (best.need - best.apart > worst.need - worst.apart)
+                    worst = best;
+            }
+        };
+        for (size_t i = 0; i < placed.size(); ++i)
+            for (size_t j = i + 1; j < placed.size(); ++j) {
+                const arrangement::ArrangePolygon &a = *placed[i].item, &b = *placed[j].item;
+                if (a.bed_idx != b.bed_idx || (a.nonplanar_relief <= 0. && b.nonplanar_relief <= 0.))
+                    continue;
+                const BoundingBox a_scaled = get_extents(a.transformed_poly()), b_scaled = get_extents(b.transformed_poly());
+                const BoundingBoxf a_box(unscaled(a_scaled.min), unscaled(a_scaled.max)), b_box(unscaled(b_scaled.min), unscaled(b_scaled.max));
+                const bool a_into_b = a.nonplanar_relief > 0. && Nonplanar::conflicts(boxes, a_box, b_box, b.occupied_top_z - a.nonplanar_start_z);
+                const bool b_into_a = b.nonplanar_relief > 0. && Nonplanar::conflicts(boxes, b_box, a_box, a.occupied_top_z - b.nonplanar_start_z);
+                if (!a_into_b && !b_into_a)
+                    continue;
+                const bool capped = a.nonplanar_inflation_capped || b.nonplanar_inflation_capped;
+                Gap gap{ 0., 0. };
+                if (a_into_b)
+                    widen(a_box, b_box, b.occupied_top_z - a.nonplanar_start_z, gap);
+                if (b_into_a)
+                    widen(b_box, a_box, a.occupied_top_z - b.nonplanar_start_z, gap);
+                const double apart = std::max(0., gap.apart);
+                std::ostringstream message;
+                message << std::fixed << std::setprecision(1) << "Toolhead clearance: " << a.name << " and " << b.name;
+                if (std::isfinite(gap.need))
+                    message << " are " << apart << " mm apart (need " << apart + gap.need - gap.apart << " mm for non-planar).";
+                else
+                    message << " cannot share a plate with non-planar.";
+                warnings.push_back({ { "code", "nonplanar_head_clearance" }, { "plate", a.bed_idx + 1 }, { "objects", { a.name, b.name } },
+                                     { "items", { placed[i].index, placed[j].index } }, { "capped", capped }, { "message", message.str() } });
+            }
+        clearance_info = { { "head", head.id }, { "collision_tolerance", head.contact_tolerance },
+                           { "ignore_duct", printer.nonplanar_ignore_duct.value }, { "max_relief", max_relief }, { "conflicts", warnings.size() } };
+    }
+
     nlohmann::json out = { { "schema", "orca.arrange.v1" }, { "objects", nlohmann::json::array() } };
     int plates = 0, unplaced = 0;
     for (size_t o = 0; o < model.objects.size(); ++o)
         out["objects"].push_back({ { "index", o }, { "name", model.objects[o]->name }, { "instances", nlohmann::json::array() } });
-    for (const arrangement::ArrangePolygon &item : items) {
-        ModelInstance *instance = instances[size_t(item.itemid)];
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        const arrangement::ArrangePolygon &item = items[idx];
+        ModelInstance *instance = instances[idx];
         ModelObject   *object   = instance->get_object();
         const size_t   o = std::find(model.objects.begin(), model.objects.end(), object) - model.objects.begin();
         const size_t   i = std::find(object->instances.begin(), object->instances.end(), instance) - object->instances.begin();
@@ -2748,6 +2933,12 @@ void arrange_only(const Args &args, Model &model, const DynamicPrintConfig &conf
             place["rot"]   = Geometry::rad2deg(item.rotation);
             plates         = std::max(plates, item.bed_idx + 1);
         }
+        if (clearance) {
+            place["nonplanar_relief"] = item.nonplanar_relief;
+            place["nonplanar_inflation"] = unscaled(item.nonplanar_inflation);
+            place["nonplanar_actual_inflation"] = unscaled(item.inflation);
+            place["nonplanar_inflation_capped"] = item.nonplanar_inflation_capped;
+        }
         out["objects"][o]["instances"].push_back(std::move(place));
     }
     for (nlohmann::json &object : out["objects"])
@@ -2755,6 +2946,10 @@ void arrange_only(const Args &args, Model &model, const DynamicPrintConfig &conf
                   [](const nlohmann::json &a, const nlohmann::json &b) { return a.at("index") < b.at("index"); });
     out["plates"]   = plates;
     out["unplaced"] = unplaced;
+    if (clearance) {
+        out["nonplanar_clearance"] = std::move(clearance_info);
+        out["warnings"] = std::move(warnings);
+    }
     boost::nowide::ofstream file(args.arrange_only);
     file << out.dump(1) << "\n";
     if (!file)
@@ -3246,28 +3441,29 @@ int main(int argc, char **argv)
     boost::nowide::args utf8_args(argc, argv);
     boost::nowide::nowide_filesystem();
 #endif
-    if (argc == 3 && std::string(argv[1]) == "--load-gcode") {
-        const auto     t0 = std::chrono::steady_clock::now();
-        const double   c0 = process_cpu_seconds();
-        GCodeProcessor processor;
-        processor.process_file(argv[2]);
-        const auto &moves = processor.get_result().moves;
-        std::cout << "preview_load_s " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << "\n"
-                  << "preview_load_cpu_s " << process_cpu_seconds() - c0 << "\n"
-                  << "preview_moves " << moves.size() << "\n"
-                  << "preview_moves_mb " << double(moves.size() * sizeof(moves.front())) / 1e6 << "\n";
-        return 0;
-    }
-    const Args args = parse_args(argc, argv);
-    if (!args.stage_cache.empty())
-        Slic3r::Nonplanar::set_stage_cache(args.stage_cache, args.stage_cache_max_mb << 20);
+    Args args;
     nlohmann::json record;
     CodedWarnings  coded;
-    if (!args.json.empty())
-        coded.record = &record;
-    if (const char *level = Slic3r::research_switch("NP_LOG_LEVEL"))
-        set_logging_level(unsigned(std::atoi(level)));
     try {
+        if (argc == 3 && std::string(argv[1]) == "--load-gcode") {
+            const auto     t0 = std::chrono::steady_clock::now();
+            const double   c0 = process_cpu_seconds();
+            GCodeProcessor processor;
+            processor.process_file(argv[2]);
+            const auto &moves = processor.get_result().moves;
+            std::cout << "preview_load_s " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << "\n"
+                      << "preview_load_cpu_s " << process_cpu_seconds() - c0 << "\n"
+                      << "preview_moves " << moves.size() << "\n"
+                      << "preview_moves_mb " << double(moves.size() * sizeof(moves.front())) / 1e6 << "\n";
+            return 0;
+        }
+        args = parse_args(argc, argv);
+        if (!args.json.empty())
+            coded.record = &record;
+        if (!args.stage_cache.empty())
+            Slic3r::Nonplanar::set_stage_cache(args.stage_cache, args.stage_cache_max_mb << 20);
+        if (const char *level = Slic3r::research_switch("NP_LOG_LEVEL"))
+            set_logging_level(unsigned(std::atoi(level)));
         if (!args.dump_options.empty()) dump_options(args.dump_options);
         if (!args.dump_options.empty()) return 0;
         if (args.orient_scores) { print_stock_orient_scores(args); return 0; }
@@ -3528,8 +3724,6 @@ int main(int argc, char **argv)
         Nonplanar::HeadEnvelope calib_head;
         if (classic_calib_mode(args.calib)) {
             classic_params = classic_calib(args, model, config);
-            for (const auto &[key, value] : args.overrides)
-                config.set_deserialize_strict(key, value);
             finish_classic_calib(model, config);
         } else if (! args.calib.empty()) {
             PrintConfig printer_config;
@@ -3542,9 +3736,6 @@ int main(int argc, char **argv)
             calib_head  = Nonplanar::resolve_head_envelope(printer_config);
             calib_plate = Nonplanar::Calibration::make_plate(*Nonplanar::Calibration::parse_test(args.calib), config, calib_head);
             config.apply(calib_plate->config);
-            for (const auto &[key, value] : args.overrides)
-                if (key != "nonplanar_head" || ! calib_plate->config.has(key))
-                    config.set_deserialize_strict(key, value);
             Nonplanar::Calibration::add_to_model(*calib_plate, model);
         }
         if (model.objects.empty() && (args.wipe_tower_only.empty() || !args.paint.empty() || !args.parts.empty()))
@@ -3594,6 +3785,7 @@ int main(int argc, char **argv)
         }
         if (args.force_planar) {
             config.set_key_value("nonplanar_mode", new ConfigOptionEnum<NonplanarMode>(NonplanarMode::Off));
+            config.set_key_value("wave_overhangs", new ConfigOptionBool(false));
             clear_object_modes(model);
         }
         if (! args.confirm_up.empty()) {
@@ -3717,6 +3909,11 @@ int main(int argc, char **argv)
         }, args.verify || !args.json.empty());
         GCodeWriter::planned_moves = nullptr;
         if (args.progress) print.set_status_default();
+        if (const auto &conflict = result.conflict_result) {
+            const nlohmann::json params = { { "first", conflict->_objName1 }, { "second", conflict->_objName2 },
+                                            { "height", conflict->_height } };
+            coded.add({ "object_path_conflict", {}, params.dump() }, print.get_conflict_string());
+        }
         for (int step = 0; step < int(psCount); ++step)
             for (const PrintStateBase::Warning &w : print.step_state_with_warnings(PrintStep(step)).warnings)
                 coded.add(w.code, w.message);

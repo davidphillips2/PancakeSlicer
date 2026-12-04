@@ -53,7 +53,7 @@ protected:
     std::vector<UnsupportedCell> m_unsupported_points;
     std::vector<bool>            m_unsupported_points_erased;
 
-    const BoundingBox          m_unsupported_points_bbox;
+    BoundingBox                m_unsupported_points_bbox;
 
     class UnsupportedPointsGrid
     {

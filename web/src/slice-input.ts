@@ -1,3 +1,4 @@
+import type { SliceInput } from './api/blobs';
 import type { Config, JobLibrary, ProjectValues } from './api/types';
 import { OPTIONS, jobValue } from './options';
 import { filamentColor } from './plater/filamentColor';
@@ -14,6 +15,8 @@ function eventArg(e: LayerEvent): string {
   if (e.type === 'change') return `${z}:change:${e.text}`;
   return `${z}:${e.type}`;
 }
+
+export const hasPrintableObjects = (s: State) => s.objects.some((o) => !o.project?.placeholder && o.instances.some((i) => i.printable !== false));
 
 export function outputKind(s = getState()): 'gcode' | 'gcode.3mf' {
   const m = printerPreset(s);
@@ -74,12 +77,12 @@ export function jobLibrary(s: State): JobLibrary {
   return { printer: id('machine', s.printer), print: id('process', s.process), filaments: slotFilaments(s).map((f) => id('filament', f)), slots: slotIds(s).map((slot) => slot ?? ''), usedSlots: plateSlots(s), layerHeight: effectiveLayerHeight(s) };
 }
 
-export function appendLibrary(fd: FormData, s: State, settings: Config = {}) {
+export function appendLibrary(fd: SliceInput, s: State, settings: Config = {}) {
   const library = jobLibrary(s);
   if (!library.printer) throw new Error('Pick a printer first to get started.');
   if (!library.print) throw new Error('Pick a print profile first.');
   const project = projectValues(s);
-  fd.append('library', JSON.stringify({ ...library, project: { ...project, process: { ...project.process, ...settings } } }));
+  fd.library = { ...library, project: { ...project, process: { ...project.process, ...settings } } };
 }
 
 export function jobFields(s: State, saving = false) {

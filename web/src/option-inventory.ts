@@ -1,3 +1,4 @@
+import { appUrl } from './app-url';
 import type { ConfigValue } from './api/types';
 import type { OptionDef, OptionMode } from './options';
 import { normalizeConfigValue, setOptionTypes, unescapeConfigString, vectorType } from './config-values';
@@ -72,7 +73,7 @@ export async function loadRuntimeOptions(url: string, native: boolean, cached?: 
   let etag: string | null = null, tooltips: string | null = null;
   let selected: Record<string, Metadata> | null;
   if (native) {
-    const response = await fetch('/api/options', {
+    const response = await fetch(appUrl('/api/options'), {
       cache: 'no-cache',
       headers: cached?.native && cached.etag ? { 'If-None-Match': cached.etag } : {},
     });

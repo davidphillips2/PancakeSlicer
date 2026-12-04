@@ -1,3 +1,4 @@
+import { appUrl } from './app-url';
 import { serviceAnswered } from './api/access';
 import { librarySync } from './flow/library-sync';
 import { pageId as id, tabTopic } from './tabs';
@@ -6,7 +7,7 @@ export type LiveEvent = 'revision' | 'connections' | 'session' | 'down' | 'up';
 type Message = { kind: 'event'; type: LiveEvent; data: string } | { kind: 'hello' }
   | { kind: 'beat' | 'claim' | 'bye'; term: number; id: string };
 
-const BEAT_MS = 1_000, DEAD_MS = 3_000, CLAIM_MS = 250;
+const BEAT_MS = 1_000, DEAD_MS = 3_000, CLAIM_MS = 250, STALE_MS = 12_000, CHECK_MS = 2_000;
 const handlers = new Map<LiveEvent, Set<(data: string) => void>>();
 const latest = new Map<LiveEvent, string>();
 let started = false;
@@ -22,20 +23,26 @@ const publish = (type: LiveEvent, data: string) => { deliver(type, data); post({
 const beat = () => { beaten = Date.now(); post({ kind: 'beat', term, id }); };
 const outranks = (t: number, other: string) => t > term || (t === term && other < id);
 
-let current: { source: EventSource; watch: ReturnType<typeof setInterval> } | null = null;
+let current: { source: EventSource; watch: ReturnType<typeof setInterval>; heard(): void } | null = null;
 function close() { if (current) { current.source.close(); clearInterval(current.watch); current = null; } }
 function open() {
   if (role !== 'leader') return;
   close();
-  const source = new EventSource('/api/events');
+  const source = new EventSource(appUrl('/api/events'));
   let heard = Date.now();
   const lost = () => {
     if (current?.source !== source) return;
     close();
     publish('down', '');
   };
-  const watch = setInterval(() => { if (Date.now() - heard > 1_500) lost(); }, 250);
-  current = { source, watch };
+  let checked = Date.now();
+  const watch = setInterval(() => {
+    const now = Date.now(), slept = now - checked > 2 * CHECK_MS;
+    checked = now;
+    if (document.visibilityState === 'hidden' || slept) { heard = Math.max(heard, now - CHECK_MS); return; }
+    if (now - heard > STALE_MS) lost();
+  }, CHECK_MS);
+  current = { source, watch, heard: () => { heard = Date.now(); } };
   const alive = () => { heard = Date.now(); beat(); serviceAnswered(); if (librarySync.get().value === 'reconnecting') publish('up', ''); };
   source.addEventListener('ping', alive);
   for (const type of ['revision', 'connections', 'session'] as const) source.addEventListener(type, (e) => { alive(); publish(type, (e as MessageEvent<string>).data); });
@@ -74,6 +81,11 @@ function start() {
   window.addEventListener('pagehide', leave);
   document.addEventListener('freeze', leave);
   document.addEventListener('resume', rejoin);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (role === 'leader' && current) current.heard();
+    else if (role === 'follower') heardLeader = Date.now();
+  });
   window.addEventListener('pageshow', (e) => { if (e.persisted) rejoin(); });
   rejoin();
 }

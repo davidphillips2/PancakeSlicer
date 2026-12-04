@@ -10,7 +10,7 @@ export interface PickerEntry {
   vendor: string;
   material: string;
   model?: string;
-  nozzle?: number;
+  nozzle?: string;
   mine: boolean;
   reason?: string;
 }
@@ -19,6 +19,6 @@ export function listProfiles(type: PresetType): PickerEntry[] {
   const s = getState();
   return catalog.listProfiles(s, type).map((row) => {
     const info = profileInfo(s, type, row.key), printer = info.record && type === 'machine' ? info.record as PrinterRecord : undefined;
-    return { key: row.key, name: row.name, vendor: info.vendor ?? '', material: info.entry?.type ?? '', model: info.model, nozzle: printer?.nozzles[0]?.diameter, mine: true };
+    return { key: row.key, name: row.name, vendor: info.vendor ?? '', material: info.entry?.type ?? '', model: info.model, nozzle: printer ? [...new Set(printer.nozzles.map((n) => n.diameter))].join('/') : undefined, mine: true };
   });
 }

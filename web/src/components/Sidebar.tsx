@@ -2,7 +2,7 @@ import { ProfileLibraryNotice } from './ProfileLibraryNotice';
 import { openSlideOutEditor } from '../navigation';
 import { preloadable } from '../preloadable';
 import { nativeSurfaceSummary } from '../preview/explain-record';
-import { Fragment, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { railSlotsHeight, rememberRailLayout } from './rail-layout';
 import { bootShape } from '../boot-shape';
 import { HeldText } from './Skeleton';
@@ -10,8 +10,11 @@ import { railWidthNow } from '../sidebar';
 import { SidebarSkeleton } from './SidebarSkeleton';
 import { toggleSidebar } from '../sidebar';
 import { SettingsSkeleton } from './SettingsSkeleton';
-import { feedOf, slotLabels, unitsOf } from '../printers/feeds';
-import { materialNote, reportText, trayLibraryFilament, usePrinterSlots } from '../printers/slots';
+import { feedOf, unitsOf } from '../printers/feeds';
+import { slotName, tileGroups } from './slot-tiles';
+import { inkOn } from './SlotChip';
+import { EMPTY_SLOT_COLOUR, slotColour } from '../profiles/filament-colour';
+import { materialNote, mismatch, reportText, trayLibraryFilament, usePrinterSlots } from '../printers/slots';
 import type { PresetType } from '../api/types';
 import { effectiveMode, getState, printerPreset, setState, toast, useStore, type State } from '../state/store';
 import { profileInfo, recordOf, selectionValues } from '../profiles/view';
@@ -30,7 +33,7 @@ import './settings.css';
 import { Glyph, type GlyphName } from './Glyph';
 import { AutoInputs } from '../profiles/AutoInputs';
 import { PrinterLive } from '../printers/PrinterLive';
-import { slotFilaments } from '../profiles/slots';
+import { slotFilaments, slotMixes } from '../profiles/slots';
 import { useMachine } from '../flow/fsm';
 import { project } from '../flow/project';
 import { urlProject } from '../flow/routes';
@@ -95,7 +98,8 @@ function ProjectSlotsChoice() {
 
 function SlotRows() {
   const printer = useStore(printerRecord), slots = (printer?.slots ?? []).map((slot) => slot.filament);
-  const labels = slotLabels(printer, printer?.model, slots.length);
+  const mixes = useStore(slotMixes), physical = Math.max(1, slots.length), total = physical + Object.keys(mixes).length;
+  const [chosen, choose] = useState(0), at = Math.min(chosen, total - 1), mix = at >= physical ? mixes[at] : undefined;
   const connected = useStore(s => s.printerConnections.connections.some(c => c.printer === s.printer && c.kind === 'bambu-lan'));
   const read = usePrinterSlots(connected ? printer?.id : undefined), reports = read.slots;
   const linking = useStore(s => { const st = s.printerConnections.status[s.printer]; return !st || st.link === 'connecting'; });
@@ -105,27 +109,83 @@ function SlotRows() {
   const PENDING = '\u0000';
   const types = useStore(s => slotFilaments(s).map((f, i) => { const v = selectionValues(s, 'filament', i); return f && v.state === 'ready' ? String(valueAt(v.values.filament_type, 0) ?? '') : PENDING; }).join('\n')).split('\n').map((t) => t === PENDING ? undefined : t);
   const names = useStore(s => slots.map((f) => f ? profileInfo(s, 'filament', f).name : '').join('\n')).split('\n');
+  const colours = useStore(s => Array.from({ length: total }, (_, i) => slotColour(s, i)).join('\n')).split('\n');
   const reportOf = (i: number) => reports?.online ? reports.slots.find((r) => r.slot === printer?.slots[i]?.tray) : undefined;
-  const noteLine = (i: number) => { const n = bootSlots?.[i]?.note; return !!n && <HeldText className="rail-slot-mismatch" text={materialNote(n.tray, names[i] || n.name, n.type) ?? ''}/>; };
-  const heldNote = (i: number) => !!slots[i] && types[i] === undefined && noteLine(i);
   const inTray = useStore(s => slots.map((f, i) => f || !printer ? '' : trayLibraryFilament(s, printer.id, reportOf(i)) ?? '').join('\n')).split('\n');
-  const report = (i: number) => { const r = reportOf(i), note = slots[i] ? materialNote(r?.tray.type ?? '', names[i], types[i]) : null;
-    return r && <>{reportText(r)}{inTray[i] && <>{' '}<button type="button" className="link rail-slot-use" onClick={() => void requestPreset('filament', i, inTray[i])}>Use it</button></>}
-      {note ? <span className="rail-slot-mismatch" role="note">{note}</span> : heldNote(i)}</>; };
+  const live = awaiting || !!reports?.online;
   const unknown = !listed || awaiting || (!!reports?.online && types.some((t, i) => !!slots[i] && t === undefined));
   const group = useRef<HTMLDivElement>(null), [kept, setKept] = useState<number | null>(null);
   useLayoutEffect(() => {
     const aside = group.current?.closest('aside');
     setKept(unknown && aside && printer ? railSlotsHeight(printer.id, aside.getBoundingClientRect().width, slots.length) : null);
   }, [unknown, printer?.id, slots.length]); // eslint-disable-line react-hooks/exhaustive-deps
-  const tail = (i: number) => <span className="rail-tail"><ChangesMark type="filament" slot={i} compact/><RailAction glyph="settings" label={`Edit ${labels[i].label} filament`} disabled={!slots[i]} onClick={() => edit('filament', slots[i])}/></span>;
-  const heading = (i: number) => labels[i].group && labels[i].group !== labels[i - 1]?.group && <div className="rail-slot-group">{labels[i].group}</div>;
-  return <div ref={group} className="rail-slots" role="group" aria-label="Slots" style={kept ? { minHeight: kept } : undefined} data-kept={kept ? '' : undefined}><ProjectSlotsChoice/>{slots.map((_, i) => <Fragment key={i}>
-    {heading(i)}
-    <div className="rail-row rail-slot"><PresetCombo type="filament" slot={i}/>{tail(i)}
-      {reportOf(i) && <span className="rail-slot-report">{report(i)}</span>}
-      {awaiting && (bootSlots ? bootSlots[i]?.report : true) && <span className="rail-slot-report" aria-hidden="true"><span className="skel-line" style={{ display: 'inline-block', width: '60%' }}>{'\u00a0'}</span>{noteLine(i)}</span>}</div>
-  </Fragment>)}</div>;
+  const groups = tileGroups(printer, physical, total), order = groups.flatMap((g) => g.slots), lanes = groups.some((g) => g.label);
+  const name = slotName(printer, physical, at), feed = feedOf(printer?.model);
+  const machine = useStore(printerPreset), max = capacity(machine), addable = !feed && max > 1 && slots.length < max;
+  const removable = !!mix || (!feed && slots.length > 1);
+  const loadedColour = (i: number) => { const r = reportOf(i); return r?.tray.type && /^#[\da-f]{6}/i.test(r.tray.colour) ? r.tray.colour.slice(0, 7).toUpperCase() : undefined; };
+  const noteOf = (i: number) => {
+    const r = reportOf(i), now = slots[i] ? materialNote(r?.tray.type ?? '', names[i], types[i]) : null, held = bootSlots?.[i]?.note;
+    return now ?? (slots[i] && types[i] === undefined && held ? materialNote(held.tray, names[i] || held.name, held.type) : null);
+  };
+  const tile = (i: number) => {
+    const r = reportOf(i), isMix = i >= physical, picked = isMix || !!slots[i], loaded = loadedColour(i);
+    const colour = picked && colours[i] !== EMPTY_SLOT_COLOUR ? colours[i] : undefined, off = !!loaded && (!picked || (!isMix && loaded !== colour?.toUpperCase()));
+    const type = isMix ? 'Mix' : picked ? (types[i] === undefined ? '\u00a0' : types[i] || '\u2014') : r?.tray.type || 'Empty';
+    const warn = (!isMix && !picked && !!r?.tray.type) || (!!slots[i] && !!r?.tray.type && mismatch(r.tray.type, types[i] ?? ''));
+    const left = r && r.remaining != null && r.remaining >= 0 ? `${Math.min(100, r.remaining)}%` : '';
+    return <button key={i} type="button" className="rail-tile" data-slot={i} aria-pressed={i === at} aria-label={`${slotName(printer, physical, i)}: ${isMix ? 'mix' : picked ? names[i] || type : 'empty'}${left ? `, ${left}` : ''}`}
+      tabIndex={i === at ? 0 : -1} onClick={() => choose(i)}>
+      <span className={`rail-tile-swatch${colour ? '' : ' is-empty'}`} style={colour ? { backgroundColor: colour } : undefined} data-ink={colour ? inkOn(colour) : undefined}>
+        <span className="rail-tile-n">{i + 1}</span>{off && <span className="rail-tile-loaded" style={{ backgroundColor: loaded }}/>}
+      </span>
+      <span className={`rail-tile-type${warn ? ' is-warn' : !picked && !r?.tray.type ? ' is-off' : ''}`}>{type}</span>
+      {live && <span className={`rail-tile-left${r?.remaining === 0 ? ' is-warn' : ''}`}>{left || '\u00a0'}</span>}
+    </button>;
+  };
+  const move = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const next = order[(order.indexOf(at) + step + order.length) % order.length];
+    choose(next);
+    group.current?.querySelector<HTMLElement>(`.rail-tile[data-slot="${next}"]`)?.focus();
+  };
+  const r = reportOf(at), note = mix ? null : noteOf(at), loaded = loadedColour(at), held = awaiting && !mix && (bootSlots ? bootSlots[at]?.report : true);
+  const report = mix ? '' : r ? reportText(r).replace(/^Printer: /, '').replace(/^empty\b/, 'Empty') : 'Empty';
+  return <div ref={group} className="rail-slots" role="group" aria-label="Slots" style={kept ? { minHeight: kept } : undefined} data-kept={kept ? '' : undefined}><ProjectSlotsChoice/>
+    <div className="rail-tiles" data-live={live ? '' : undefined} onKeyDown={move}>
+      {groups.map((g, k) => <div key={k} className="rail-tile-group">
+        {lanes && <span className="rail-tile-lane">{g.label || '\u00a0'}</span>}
+        <div className="rail-tile-row">{g.slots.map(tile)}{addable && k === groups.length - 1 && <button type="button" className="rail-tile rail-tile-add" aria-label="Add slot" onClick={addFilament}><Glyph name="plus"/></button>}</div>
+      </div>)}
+    </div>
+    <div className="rail-slot-edit">
+      <div className="rail-edit-row">
+        <span className="rail-slot-name" title={name}>{name}</span>
+        {mix ? <>
+          <span className="color-trigger" data-ink={inkOn(colours[at])} style={{ backgroundColor: colours[at], cursor: 'default' }} aria-hidden="true">{at + 1}</span>
+          <span className="rail-mix-parts">Slots {mix.components.join(' + ')}</span>
+        </> : <PresetCombo type="filament" slot={at}/>}
+        <span className="rail-tail">
+          {mix ? <RailAction glyph="edit" label="Edit mixed filaments" onClick={() => setState({ appDialog: 'mixed' })}/>
+            : <><ChangesMark type="filament" slot={at} compact/><RailAction glyph="settings" label={`Edit ${name} filament`} disabled={!slots[at]} onClick={() => edit('filament', slots[at])}/></>}
+          {removable && <RailAction glyph="trash" label={`Remove ${name}`} onClick={() => removeSlot(at)}/>}
+        </span>
+      </div>
+      {live && <div className="rail-edit-row rail-slot-printer">
+        <span className="rail-slot-name">Printer</span>
+        <span className="rail-slot-loaded">{loaded && <span className="rail-tile-loaded" style={{ backgroundColor: loaded }}/>}</span>
+        <span className="rail-slot-report">
+          {held && !r ? <><span className="skel-line" style={{ display: 'inline-block', width: '60%' }}>{'\u00a0'}</span>{note && <HeldText className="rail-slot-mismatch" text={note}/>}</>
+            : <><span className="rail-slot-text" title={report}>{report}</span>{note && <span className="rail-slot-mismatch" role="note" title={note}>{note}</span>}</>}
+        </span>
+        <button type="button" className="btn rail-slot-use" style={inTray[at] && !mix ? undefined : { visibility: 'hidden' }} tabIndex={inTray[at] && !mix ? undefined : -1}
+          onClick={() => inTray[at] && void requestPreset('filament', at, inTray[at])}>Use</button>
+      </div>}
+    </div>
+  </div>;
 }
 function SlotMenu() {
   const machine = useStore(printerPreset), record = useStore(printerRecord), slots = record?.slots.length ?? 0, feed = feedOf(record?.model);

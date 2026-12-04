@@ -47,8 +47,12 @@ func precompressedResponse(b, gzipped, brotliEncoded []byte) *cachedResponse {
 		c.brotli.Store(&brotliEncoded)
 		return c
 	}
+	select {
+	case brotliSlot <- struct{}{}:
+	default:
+		return c
+	}
 	go func() {
-		brotliSlot <- struct{}{}
 		defer func() { <-brotliSlot }()
 		level := brotli.BestCompression
 		if len(b) > 1<<20 {
@@ -286,7 +290,7 @@ func mimeType(path string) string {
 	}
 	return t
 }
-func (c *staticCache) serve(w http.ResponseWriter, r *http.Request, path string, st os.FileInfo, boot func(*http.Request) []byte) {
+func (c *staticCache) serve(w http.ResponseWriter, r *http.Request, path string, st os.FileInfo, page func(*http.Request, []byte) []byte) {
 	policy := "public, max-age=300, must-revalidate"
 	if filepath.Base(path) == "index.html" {
 		policy = "no-cache"
@@ -310,9 +314,9 @@ func (c *staticCache) serve(w http.ResponseWriter, r *http.Request, path string,
 		http.NotFound(w, r)
 		return
 	}
-	if script := []byte(nil); entry.page != nil && boot != nil {
-		if script = boot(r); script != nil {
-			precompressedResponse(withBoot(entry.page, script), nil, nil).serve(w, r, st.Name(), contentType, policy, st.ModTime())
+	if entry.page != nil && page != nil {
+		if body := page(r, entry.page); body != nil {
+			precompressedResponse(body, nil, nil).serve(w, r, st.Name(), contentType, policy, st.ModTime())
 			return
 		}
 	}

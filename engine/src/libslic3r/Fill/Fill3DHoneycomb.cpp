@@ -305,7 +305,6 @@ void Fill3DHoneycomb::_fill_surface_single(
 
     for (Polyline &pl : polylines){
       pl.translate(bb.min);
-      pl.simplify(5 * spacing);
       smooth_polyline_corners(pl, params.smooth_factor, scaled<double>(params.resolution));
     }
 

@@ -293,7 +293,7 @@ func (st *workspaceStore) storeHistory(w http.ResponseWriter, d *workspaceData, 
 	p.Versions = x
 	d.Projects[id] = p
 	if err := st.save(d); err != nil {
-		workspaceFailure(w, 507, "versions_write_failed", "Uh-oh, couldn't save the version history ("+storageCause(err)+").", "retry_storage", 0)
+		workspaceFailure(w, storageStatus(err), "versions_write_failed", "Uh-oh, couldn't save the version history ("+storageCause(err)+").", "retry_storage", 0)
 		return false
 	}
 	return true
@@ -330,7 +330,7 @@ func sliceNumbers(raw json.RawMessage, s *versionSlice) {
 
 func sliceJob(j *Job) bool {
 	r := j.Request
-	return j.State() == StateDone && !r.Orient && !r.Explode && r.Cut == "" && r.MeshOp == "" && !r.Arrange && !r.WipeTower && !overlayOutput(r.Output)
+	return j.State() == StateDone && !r.SupportFins && !r.Orient && !r.Explode && r.Cut == "" && r.MeshOp == "" && !r.Arrange && !r.WipeTower && !overlayOutput(r.Output)
 }
 
 func (s *Server) versionRoutes(mux *http.ServeMux) {
@@ -452,6 +452,9 @@ func (s *Server) versionRoutes(mux *http.ServeMux) {
 			return
 		}
 		j := s.jobs.Get(in.Job)
+		if j != nil && !s.ownsJob(r, j) {
+			j = nil
+		}
 		if j != nil {
 			j.AwaitFinished(r.Context())
 		}
@@ -464,42 +467,45 @@ func (s *Server) versionRoutes(mux *http.ServeMux) {
 			sum := sha256.Sum256(marker)
 			key = hex.EncodeToString(sum[:])
 		}
-		view := j.View()
+		view := j.snapshotView()
 		root := filepath.Join(st.root, "versions")
 		if err := os.MkdirAll(root, 0700); err != nil {
-			workspaceFailure(w, 507, "slice_copy_failed", "Uh-oh, couldn't keep the slice with this version.", "retry_storage", 0)
+			workspaceFailure(w, storageStatus(err), "slice_copy_failed", "Uh-oh, couldn't save the slice on this version ("+storageCause(err)+").", "retry_storage", 0)
 			return
 		}
-		var pending string
-		var err error
-		if _, kept := os.Stat(filepath.Join(st.versionDir(r.PathValue("id")), "slices", key)); kept != nil {
-			pending, err = os.MkdirTemp(root, ".pending-")
-		}
+		pending, err := os.MkdirTemp(root, ".pending-")
 		if pending != "" {
 			defer os.RemoveAll(pending)
 			request, _ := json.Marshal(view.Request)
 			err = errors.Join(copyKeptSlice(j.Dir, pending), atomicJobFile(filepath.Join(pending, "record.json"), view.Slice), atomicJobFile(filepath.Join(pending, "request.json"), request))
+			if err == nil {
+				staged := &Job{Dir: pending, Request: view.Request}
+				_, err = os.Stat(staged.OutputPath(view.Request.Output))
+			}
 		}
-		if err != nil {
-			workspaceFailure(w, 507, "slice_copy_failed", "Uh-oh, couldn't keep the slice with this version.", "retry_storage", 0)
-			return
-		}
+		stageErr := err
 		version(w, r, func(d *workspaceData, id string, x *versionIndex, v *projectVersion) {
 			if v.Revision != in.Revision {
 				workspaceFailure(w, 409, "version_moved", "Heads up — this version changed after the slice started.", "slice_again", 0)
 				return
 			}
 			target := filepath.Join(st.versionDir(id), "slices", key)
-			if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-				if pending == "" {
-					err = errors.New("no staged copy")
-				} else {
-					err = errors.Join(os.MkdirAll(filepath.Dir(target), 0700), os.Rename(pending, target), syncWorkspaceDirectory(filepath.Dir(target)))
+			_, err := os.Stat(target)
+			if errors.Is(err, os.ErrNotExist) {
+				err = stageErr
+				if err == nil {
+					err = os.MkdirAll(filepath.Dir(target), 0700)
 				}
-				if err != nil {
-					workspaceFailure(w, 507, "slice_copy_failed", "Uh-oh, couldn't keep the slice with this version.", "retry_storage", 0)
-					return
+				if err == nil {
+					err = os.Rename(pending, target)
 				}
+				if err == nil {
+					err = syncWorkspaceDirectory(filepath.Dir(target))
+				}
+			}
+			if err != nil {
+				workspaceFailure(w, storageStatus(err), "slice_copy_failed", "Uh-oh, couldn't save the slice on this version ("+storageCause(err)+").", "retry_storage", 0)
+				return
 			}
 			v.Sealed = true
 			v.Slice = &versionSlice{Key: key, Job: j.ID, At: time.Now().UnixMilli()}
@@ -516,7 +522,7 @@ func (s *Server) versionRoutes(mux *http.ServeMux) {
 				workspaceFailure(w, 404, "slice_missing", "This version hasn't been sliced yet!", "slice_again", 0)
 				return
 			}
-			if j := s.jobs.Get(v.Slice.Job); j != nil && sliceJob(j) {
+			if j := s.jobs.Get(v.Slice.Job); j != nil && sliceJob(j) && s.ownsJob(r, j) {
 				writeJSON(w, 200, j.View())
 				return
 			}

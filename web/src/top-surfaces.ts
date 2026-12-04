@@ -1,3 +1,4 @@
+import { appUrl } from './app-url';
 import { useSyncExternalStore } from 'react';
 import { joinParts } from './separator';
 import * as THREE from 'three';
@@ -364,7 +365,7 @@ async function request() {
       const blobs = await Promise.all(group.map((o) => bakeStl(o)));
       const answer = await withBlobs(blobs, async (sums) => {
         const meshes = group.flatMap((o, i) => o.instances.map((inst) => ({ sha256: sums[i], rot_z: inst.rotZ })));
-        const r = await mutation('/api/top-surfaces', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...JSON.parse(k), head, meshes }) });
+        const r = await mutation(appUrl('/api/top-surfaces'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...JSON.parse(k), head, meshes }) });
         return r.json() as Promise<{ duct_ignorable: boolean; objects: { error?: string; regions?: Parameters<typeof build>[2] }[] }>;
       });
       ductIgnorable = answer.duct_ignorable;

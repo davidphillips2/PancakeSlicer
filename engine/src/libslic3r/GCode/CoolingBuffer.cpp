@@ -407,6 +407,8 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
         else if (boost::starts_with(sline, ";_NONPLANAR_END"))
             nonplanar_block = false;
         if (line.type) {
+            if (m_config.use_relative_e_distances.value)
+                current_pos[3] = 0.f;
             std::vector<float> new_pos(current_pos);
             const char *c = sline.data() + 3;
             bool  rotary = false;
@@ -470,8 +472,6 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
                 active_speed_modifier = adjustment->lines.size();
             }
             if ((line.type & CoolingLine::TYPE_G92) == 0) {
-                if (m_config.use_relative_e_distances.value)
-                    current_pos[3] = 0.f;
                 float dif[4];
                 for (size_t i = 0; i < 4; ++ i)
                     dif[i] = new_pos[i] - current_pos[i];

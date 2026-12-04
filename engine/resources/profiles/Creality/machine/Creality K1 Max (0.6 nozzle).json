@@ -153,7 +153,7 @@
 	"fan_speedup_overhangs": "1",
 	"fan_speedup_time": "0",
 	"high_current_on_filament_swap": "0",
-	"host_type": "octoprint",
+	"host_type": "crealityprint",
 	"layer_change_gcode": ";AFTER_LAYER_CHANGE\n;[layer_z]",
 	"machine_LED_light_exist": "1",
 	"machine_load_filament_time": "119",
@@ -192,5 +192,6 @@
 	"retraction_distances_when_cut": "18",
 	"travel_slope": "3",
 	"wipe": "1",
-	"z_hop_types": "Slope Lift"
+	"z_hop_types": "Slope Lift",
+	"printer_agent": "crealityprint"
 }

@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { sessionId } from '../api/session';
 import { createMachine, useMachine } from './fsm';
 
@@ -8,7 +9,7 @@ type LeaseEvent =
   | { type: 'OPEN'; id: string } | { type: 'CLOSE' } | { type: 'TAKE' } | { type: 'RETRY'; id: string }
   | { type: 'GRANTED'; id: string; heartbeatMs?: number } | { type: 'HELD'; id: string; holder: LeaseHolder } | { type: 'LOST'; id: string; holder: LeaseHolder };
 
-const path = (id: string) => `/api/project-leases/${encodeURIComponent(id)}`;
+const path = (id: string) => appUrl(`/api/project-leases/${encodeURIComponent(id)}`);
 export function deviceLabel(ua = navigator.userAgent): string {
   const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
   const os = /iPad/.test(ua) ? 'iPad' : /iPhone/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : /Mac OS X/.test(ua) ? 'macOS'

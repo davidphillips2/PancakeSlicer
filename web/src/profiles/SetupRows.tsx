@@ -2,6 +2,7 @@ import { setState, toast, useStore } from '../state/store';
 import { undo } from '../state/history';
 import { flushModified, flushUnavailable } from '../flush-state';
 import { plateSetup, setBuildPlate } from './plate-setup';
+import type { PlateSetup } from '../flow/resolved';
 import { Dropdown } from '../components/Dropdown';
 import { Glyph } from '../components/Glyph';
 import { MenuButton, type MenuEntry } from '../components/Menu';
@@ -26,8 +27,8 @@ export function PlateTypeField({ bare = false }: { bare?: boolean }) {
     onValueChange={(value) => void setBuildPlate(value)} options={options} />;
   return bare ? field : <div className="rail-row rail-plate">{field}</div>;}
 
-export function BuildPlateField({ printerId, disabled = false }: { printerId: string; disabled?: boolean }) {
-  const setup = useStore((s) => plateSetup(s, printerId));
+export function BuildPlateField({ printerId, disabled = false, draft }: { printerId: string; disabled?: boolean; draft?: PlateSetup }) {
+  const saved = useStore((s) => plateSetup(s, printerId)), setup = draft ?? saved;
   if (!setup?.plates.length) return null;
   return <div className="nozzle-row"><span className="opt-label">Build plate</span><span className="opt-field">
     <Dropdown className="combo" aria-label="Build plate" value={setup.plate} disabled={disabled}

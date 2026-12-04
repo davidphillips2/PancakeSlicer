@@ -1107,7 +1107,7 @@ func (s *Server) libraryRoutes(mux *http.ServeMux) {
 		putReceipt(e.Operations, in.OperationID, libraryReceipt{Digest: digest, Revision: revision + 1}, func(r libraryReceipt) uint64 { return r.Seq },
 			func(r libraryReceipt, seq uint64) libraryReceipt { r.Seq = seq; return r })
 		if err := l.write(e); err != nil {
-			libraryFailure(w, 507, "library_write_failed", "Uh-oh, couldn't save profiles! Free up a little storage and try again.", "retry_storage", revision)
+			libraryFailure(w, storageStatus(err), "library_write_failed", "Uh-oh, couldn't save profiles ("+storageCause(err)+").", "retry_storage", revision)
 			return
 		}
 		s.reconcileConnections(in.Document, "library save")
@@ -1220,8 +1220,13 @@ func (l *libraryStore) deviceDefaults(doc map[string]json.RawMessage) error {
 		if len(nozzles) > 0 {
 			variant = nozzles[0].Variant
 		}
-		if n := l.extruders(variant); variant != "" && len(nozzles) != n {
-			return fmt.Errorf("%s: the printer has %d nozzles, its record lists %d", stringValue(p["name"]), n, len(nozzles))
+		for i, n := range nozzles {
+			if n.Variant == "" {
+				continue
+			}
+			if want := l.extruders(n.Variant); want != len(nozzles) {
+				return fmt.Errorf("%s: nozzle %d uses a variant for %d nozzles, its record lists %d", stringValue(p["name"]), i+1, want, len(nozzles))
+			}
 		}
 		if stringValue(p["swap"]) == "" {
 			mode, _ := l.swap(variant)

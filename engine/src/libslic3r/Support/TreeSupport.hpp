@@ -121,7 +121,6 @@ struct SupportNode
     TreeNodeType   type            = eCircle;
     bool           is_corner       = false;
     bool           is_processed    = false;
-    bool           need_extra_wall = false;
     bool           is_sharp_tail   = false;
     bool           valid = true;
     ExPolygon      overhang;
@@ -210,6 +209,7 @@ public:
     coordf_t m_radius_sample_resolution;
 
     std::vector<ExPolygons> m_layer_outlines;
+    std::vector<ExPolygons> m_neighbor_outlines;
 
     std::vector<ExPolygons> m_layer_outlines_below;
 
@@ -321,8 +321,8 @@ private:
     coordf_t calc_branch_radius(coordf_t base_radius, coordf_t mm_to_top, double diameter_angle_scale_factor, bool use_min_distance=true);
     coordf_t   calc_radius(coordf_t mm_to_top);
     coordf_t get_radius(const SupportNode* node);
-    ExPolygons get_avoidance(coordf_t radius, size_t obj_layer_nr);
-    ExPolygons get_collision(coordf_t radius, size_t layer_nr);
+    const ExPolygons& get_avoidance(coordf_t radius, size_t obj_layer_nr);
+    const ExPolygons& get_collision(coordf_t radius, size_t layer_nr);
     Polygons get_collision_polys(coordf_t radius, size_t layer_nr);
 
     Polygons get_trim_support_regions(

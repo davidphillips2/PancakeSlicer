@@ -832,12 +832,11 @@ std::string GCodeWriter::lazy_lift(LiftType lift_type, bool spiral_vase)
         lift_type = LiftType::NormalLift;
     double target_lift = 0;
     {
-        int extruder_id = filament()->extruder_id();
-        int filament_id = filament()->id();
-        double above = this->config.retract_lift_above.get_at(extruder_id);
-        double below = this->config.retract_lift_below.get_at(extruder_id);
+        const int config_index = filament()->config_index();
+        double above = this->config.retract_lift_above.get_at(config_index);
+        double below = this->config.retract_lift_below.get_at(config_index);
         if (m_pos.z() >= above && (m_pos.z() <= below || below == 0.))
-            target_lift = this->config.z_hop.get_at(filament_id);
+            target_lift = this->config.z_hop.get_at(config_index);
     }
     if (m_lifted == 0 && m_to_lift == 0 && target_lift > 0) {
         if (spiral_vase) {
@@ -859,12 +858,11 @@ std::string GCodeWriter::eager_lift(const LiftType type) {
     std::string lift_move;
     double target_lift = 0;
     {
-        int extruder_id = filament()->extruder_id();
-        int filament_id = filament()->id();
-        double above = this->config.retract_lift_above.get_at(extruder_id);
-        double below = this->config.retract_lift_below.get_at(extruder_id);
+        const int config_index = filament()->config_index();
+        double above = this->config.retract_lift_above.get_at(config_index);
+        double below = this->config.retract_lift_below.get_at(config_index);
         if (m_pos.z() >= above && (m_pos.z() <= below || below == 0.))
-            target_lift = this->config.z_hop.get_at(filament_id);
+            target_lift = this->config.z_hop.get_at(config_index);
     }
 
     if (effective_type == LiftType::SpiralLift && this->is_current_position_clear()) {

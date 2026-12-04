@@ -354,7 +354,7 @@ private:
 
     double pattern_shift() const;
 
-    const Calib_Params &m_params;
+    Calib_Params m_params;
 
     std::shared_ptr<GCodeWriter> m_writer{std::make_shared<GCodeWriter>()};
     Vec3d              m_starting_point;

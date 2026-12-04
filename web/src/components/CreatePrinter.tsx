@@ -36,8 +36,8 @@ export default function CreatePrinter({ close }: { close(): void }) {
   const [nozzle, setNozzle] = useState(String(current?.nozzles[0]?.diameter ?? '0.4'));
   const diameter = Number(nozzle);
   const name = fromCurrent ? `${vendor.trim()} ${modelName.trim()}` : `${vendor.trim()} ${modelName.trim()} ${nozzle} nozzle`;
-  const missing = !vendor.trim() || !modelName.trim() ? 'Please enter both a brand and a printer model name.'
-    : fromCurrent && !current ? 'Please select a saved printer first.'
+  const missing = !vendor.trim() || !modelName.trim() ? 'Give your printer both a brand and a model name!'
+    : fromCurrent && !current ? 'Pick a saved printer first!'
     : !fromCurrent && !model ? 'Pick a template printer to start from!'
     : !fromCurrent && !(diameter >= 0.1 && diameter <= 2) ? 'Pop in a nozzle diameter between 0.1 and 2 mm!'
     : nameLength(name) > NAME_MAX ? `Keep the name to ${NAME_MAX} characters (now ${nameLength(name)}).`

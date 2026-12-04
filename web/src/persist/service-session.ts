@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { createServiceDocument, type KeyMerge } from './service-document';
 import { mergeSetups, type BlankSetup } from './blank-setup';
 import { requireWorkspaceService } from './service';
@@ -11,7 +12,7 @@ const notices = (remote: unknown, local: unknown) => {
 };
 export type SessionDocument = { fsmRecovery?: unknown; blankSetup?: BlankSetup | null; projectSlotNotices?: Notices };
 const merge: Record<keyof SessionDocument, KeyMerge> = { fsmRecovery: latest, blankSetup: setups, projectSlotNotices: notices };
-const session = createServiceDocument<SessionDocument>('/api/session', 'PATCH', 'session', requireWorkspaceService, merge);
+const session = createServiceDocument<SessionDocument>(appUrl('/api/session'), 'PATCH', 'session', requireWorkspaceService, merge);
 export const serviceSessionSnapshot = session.snapshot;
 export const subscribeServiceSession = session.subscribe;
 export const sessionDocument = () => session.snapshot().document;

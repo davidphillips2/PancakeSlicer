@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -26,11 +28,11 @@ type NozzleTemp struct {
 
 type bambuDevice struct {
 	Extruder *struct {
-		Info []struct {
+		Info bambuList[struct {
 			ID   int     `json:"id"`
 			Temp uint32  `json:"temp"`
 			Snow *uint32 `json:"snow"`
-		} `json:"info"`
+		}] `json:"info"`
 	} `json:"extruder"`
 	Airduct *struct {
 		ModeCur  int `json:"modeCur"`
@@ -47,13 +49,31 @@ type bambuDevice struct {
 	} `json:"airduct"`
 	Nozzle *struct {
 		Exist int `json:"exist"`
-		Info  []struct {
+		Info  bambuList[struct {
 			ID       int             `json:"id"`
 			Diameter json.RawMessage `json:"diameter"`
 			Type     string          `json:"type"`
 			Stat     *int            `json:"stat"`
-		} `json:"info"`
+		}] `json:"info"`
 	} `json:"nozzle"`
+}
+
+type bambuList[T any] []T
+
+func (l *bambuList[T]) UnmarshalJSON(raw []byte) error {
+	if text := bytes.TrimSpace(raw); len(text) == 0 || text[0] != '[' {
+		*l = nil
+		return nil
+	}
+	return bambuDecode(raw, (*[]T)(l))
+}
+
+func bambuDecode(raw []byte, v any) error {
+	var typeErr *json.UnmarshalTypeError
+	if err := json.Unmarshal(raw, v); err != nil && !errors.As(err, &typeErr) {
+		return err
+	}
+	return nil
 }
 
 func bambuNumber(raw json.RawMessage) *float64 {
@@ -73,7 +93,7 @@ func bambuNozzleType(code string) (string, string) {
 	case "hardened_steel", "stainless_steel", "tungsten_carbide", "brass":
 		return code, "Standard"
 	case "E3D":
-		return code, "E3D High Flow"
+		return code, "High Flow"
 	}
 	if len(code) < 4 {
 		return "", ""
@@ -84,7 +104,7 @@ func bambuNozzleType(code string) (string, string) {
 }
 
 func (b *bambuReport) nozzles() []NozzleStatus {
-	if b.Device != nil && b.Device.Nozzle != nil {
+	if b.Device != nil && b.Device.Nozzle != nil && len(b.Device.Nozzle.Info) > 0 {
 		system := b.Device.Nozzle
 		dual := system.Exist&2 != 0
 		for _, row := range system.Info {
@@ -111,8 +131,11 @@ func (b *bambuReport) nozzles() []NozzleStatus {
 	}
 	if diameter := bambuNumber(b.NozzleDiameter); diameter != nil && *diameter > 0 {
 		material, flow := bambuNozzleType(b.NozzleType)
-		if b.Flag3 != nil && (*b.Flag3>>10)&7 == 1 {
-			material, flow = "E3D", "E3D High Flow"
+		if b.Flag3 != nil {
+			flow = "Standard"
+			if (*b.Flag3>>10)&7 == 1 {
+				flow = "High Flow"
+			}
 		}
 		return []NozzleStatus{{Diameter: *diameter, Type: material, Flow: flow, Legacy: true}}
 	}
@@ -149,7 +172,7 @@ func (b *bambuReport) fans() map[string]float64 {
 }
 
 func (b *bambuReport) activeTray(ams, slot int, external bool) bool {
-	if b.Device != nil && b.Device.Extruder != nil {
+	if b.Device != nil && b.Device.Extruder != nil && len(b.Device.Extruder.Info) > 0 {
 		for _, extruder := range b.Device.Extruder.Info {
 			if extruder.Snow != nil {
 				value := *extruder.Snow

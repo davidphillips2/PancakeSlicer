@@ -15,7 +15,7 @@ import { PaintView } from './paintView';
 import { viewOptions, subscribeViewOptions } from './viewOptions';
 import { sectionView, subscribeSection } from './section';
 import { defaultEarRadius, earsUi, setEars, setEarsUi, subscribeEarsUi } from './brimEars';
-import { brush, bucketFill, fill as fillPaint, heightRange, HEIGHT, isPaint, overhangFacets, overhangGeometry, paintOf, paintTool, paintTriangle, PAINT_STEP, RADIUS, setPaintTool, subscribePaintTool, type PaintKind, type Painting } from './paint';
+import { brush, bucketFill, canUseLayerBrush, fill as fillPaint, heightRange, HEIGHT, isPaint, layerBrushBand, layerRange, LAYERS, overhangFacets, overhangGeometry, paintOf, paintTool, paintTriangle, PAINT_STEP, RADIUS, setPaintTool, subscribePaintTool, type PaintKind, type Painting } from './paint';
 import { beginStep, undoable } from '../state/history';
 import { TowerView } from './wipeTower';
 import { setTextPlacing, textPlacing } from './textPlacing';
@@ -24,11 +24,12 @@ import { gridOrigin, plateOffset, PlateGrid } from './plateGrid';
 import { canAddPlate, moveToPlate, selectPlate } from './plates';
 import { filamentColor } from './filamentColor';
 import { hoverLink, setHoverLink, subscribeHoverLink } from './hoverLink';
-import { bedKey as bedCacheKey, buildBed, sceneColors, showBedFor } from './Bed';
+import { bedKey as bedCacheKey, buildBed, sceneColors, showBedFor, type Bed } from './Bed';
+import { outOfReach } from './nozzleReach';
 import { subscribeTheme } from '../theme';
 import { pixelRatio, watchPixelRatio } from './pixelRatio';
 import { raycastBvh, type Bvh } from './bvh';
-import { drawn, instanceBox, instanceMatrix, outsideBed, parsePoints, requestDisplay, volumeWorld } from './geometry';
+import { disposePaintShading, drawn, instanceBox, instanceMatrix, outsideBed, paintShading, parsePoints, requestDisplay, volumeWorld } from './geometry';
 import { cutNormal, cutPoint, cutTarget, setCut } from './cut';
 import { setSlant, slantAngles, slantNormal, slantPoint, slantTarget } from './slant';
 import { CONNECTOR, connectorAt, connectorWorld, planeRotation, planeUV, SECTORS } from './cutJoints';
@@ -182,7 +183,7 @@ export default function Plater3D() {
       render();
     });
 
-    let bed: THREE.Group | null = null;
+    let bed: Bed | null = null;
     let bedKey = '';
     let area: THREE.Vector2[] = [];
     let height = 250;
@@ -326,8 +327,9 @@ export default function Plater3D() {
       const key = bedCacheKey(m);
       if (key === bedKey) return;
       bedKey = key;
-      if (bed) scene.remove(bed);
-      bed = buildBed(m, render);
+      const next = buildBed(m, render);
+      bed?.dispose();
+      bed = next;
       scene.add(bed);
       area = parsePoints(m?.config.printable_area);
       height = Number(m?.config.printable_height);
@@ -462,27 +464,16 @@ void main() {
       }
     };
     const drawScene = renderer.render.bind(renderer);
-    let captureSize: { width: number; height: number; ratio: number } | null = null;
     renderer.render = (target, camera) => {
-      if (target === scene) {
-        if (camera === views.camera && captureSize) {
-          renderer.setDrawingBufferSize(captureSize.width, captureSize.height, captureSize.ratio);
-          captureSize = null;
-        } else if (camera !== views.camera && !captureSize) {
-          const size = renderer.getSize(new THREE.Vector2());
-          captureSize = { width: size.x, height: size.y, ratio: renderer.getPixelRatio() };
-          renderer.setDrawingBufferSize(320, Math.max(1, Math.round(320 * size.y / size.x)), 1);
-        }
-      }
       const reduced: [THREE.Mesh, THREE.BufferGeometry][] = [];
       if (target === scene) {
         lights(camera);
         syncEdges(camera);
-        if (!isPaint(getState().gizmo))
-          for (const mesh of [...meshes.values(), ...volumeMeshes.values()]) {
-            const d = drawn(mesh.geometry), lod = moving ? d?.motion ?? d?.display : d?.display;
-            if (lod) { reduced.push([mesh, mesh.geometry]); mesh.geometry = lod; }
-          }
+        const painting = isPaint(getState().gizmo);
+        for (const mesh of [...meshes.values(), ...volumeMeshes.values()]) {
+          const d = drawn(mesh.geometry), lod = painting ? paintShading(mesh.geometry, render) : moving ? d?.motion ?? d?.display : d?.display;
+          if (lod) { reduced.push([mesh, mesh.geometry]); mesh.geometry = lod; }
+        }
       }
       try { drawScene(target, camera); }
       finally { for (const [mesh, geometry] of reduced) mesh.geometry = geometry; }
@@ -532,6 +523,7 @@ void main() {
       views.setBounds(bounds);
       const seen = new Set<number>();
       outside = outsideBed(s.objects, area, height);
+      for (const id of outOfReach(s).keys()) outside.add(id);
       for (const o of s.objects) {
         for (const inst of o.instances) {
           seen.add(inst.id);
@@ -581,7 +573,7 @@ void main() {
           meshes.delete(id);
         }
       const live = new Set([...s.objects, ...s.projectPlates.flatMap((p) => p.objects)].flatMap((o) => [o.geometry, ...(o.volumes ?? []).map((v) => v.geometry)]));
-      for (const g of liveGeometries) if (!live.has(g)) { g.dispose(); const d = drawn(g); d?.display.dispose(); d?.motion?.dispose(); d?.edges?.dispose(); }
+      for (const g of liveGeometries) if (!live.has(g)) { g.dispose(); const d = drawn(g); d?.display.dispose(); d?.motion?.dispose(); d?.edges?.dispose(); disposePaintShading(g); }
       for (const g of live) if (!drawn(g)) requestDisplay(g, render);
       liveGeometries = live;
       syncCut(s);
@@ -1278,12 +1270,22 @@ void main() {
       const t = paintTool();
       const world = hit.object.matrixWorld;
       const allow = (stroke!.kind === 'support' && t.overhangsOnly && overhangFacets(target.geometry, new THREE.Matrix3().getNormalMatrix(world), t.highlight)) || undefined;
-      stroke!.paint = t.tool === 'fill' && stroke!.kind === 'color' ? bucketFill(target.geometry, stroke!.paint, hit.tri, t.edges ? t.angle : -1, stroke!.state)
-        : t.tool === 'fill' ? fillPaint(target.geometry, stroke!.paint, hit.tri, t.angle, stroke!.state, allow)
-        : t.tool === 'gap' ? stroke!.paint
-        : t.tool === 'triangle' ? paintTriangle(stroke!.paint, hit.tri, stroke!.state)
-        : t.tool === 'height' ? heightRange(target.geometry, stroke!.paint, hit.tri, world, hit.local.clone().applyMatrix4(world).z, t.height, stroke!.state)
-        : brush(target.geometry, stroke!.paint, hit.tri, hit.local, t.radius / world.getMaxScaleOnAxis(), t.tool, view, stroke!.state, allow);
+      if (t.tool === 'layer') {
+        const object = s.objects.find((ob) => ob.id === stroke!.object), inst = object?.instances.find((i) => i.id === stroke!.instance);
+        if (stroke!.kind !== 'fuzzy' || !object || !inst || !canUseLayerBrush(s, object)) return;
+        const p = layerParams(s, object), profile = layerProfileOf(s, object, p), bed = instanceBox(object, inst).min.z;
+        const hitZ = hit.local.clone().applyMatrix4(world).z;
+        const band = layerBrushBand(p, profile, object.layerProfile ? undefined : object.ranges ?? [], hitZ - bed, t.layers);
+        if (!band) return;
+        stroke!.paint = layerRange(target.geometry, stroke!.paint, world, bed + band.z0, bed + band.z1, stroke!.state);
+      } else {
+        stroke!.paint = t.tool === 'fill' && stroke!.kind === 'color' ? bucketFill(target.geometry, stroke!.paint, hit.tri, t.edges ? t.angle : -1, stroke!.state)
+          : t.tool === 'fill' ? fillPaint(target.geometry, stroke!.paint, hit.tri, t.angle, stroke!.state, allow)
+          : t.tool === 'gap' ? stroke!.paint
+          : t.tool === 'triangle' ? paintTriangle(stroke!.paint, hit.tri, stroke!.state)
+          : t.tool === 'height' ? heightRange(target.geometry, stroke!.paint, hit.tri, world, hit.local.clone().applyMatrix4(world).z, t.height, stroke!.state)
+          : brush(target.geometry, stroke!.paint, hit.tri, hit.local, t.radius / world.getMaxScaleOnAxis(), t.tool, view, stroke!.state, allow);
+      }
       paintView.sync(s, { volume: stroke!.volume, paint: stroke!.paint });
       render();
     };
@@ -1434,6 +1436,7 @@ void main() {
       const t = paintTool(), up = ev.deltaY < 0;
       if (t.tool === 'fill') setPaintTool({ angle: t.angle + (up ? 5 : -5) });
       else if (t.tool === 'height') setPaintTool({ height: t.height + (up ? HEIGHT.step : -HEIGHT.step) });
+      else if (t.tool === 'layer') setPaintTool({ layers: t.layers + (up ? LAYERS.step : -LAYERS.step) });
       else setPaintTool({ radius: t.radius + (up ? RADIUS.step : -RADIUS.step) });
     };
     renderer.domElement.addEventListener('pointerdown', onPaintDown, { capture: true });
@@ -1504,6 +1507,7 @@ void main() {
     };
 
     let rightAt: { x: number; y: number; moved: boolean } | null = null, rightTime = -Infinity;
+    let rightMenuAt: { x: number; y: number; time: number } | null = null;
     const openMenu = (ev: MouseEvent) => {
       const hit = pick(ev);
       if (!hit) {
@@ -1525,7 +1529,15 @@ void main() {
       rightAt = null;
       rightTime = performance.now();
       if (press.moved || Math.hypot(ev.clientX - press.x, ev.clientY - press.y) > 4 || ev.target !== renderer.domElement) return;
+      rightMenuAt = { x: ev.clientX, y: ev.clientY, time: rightTime };
       openMenu(ev);
+    };
+    const onRootContextMenu = (ev: MouseEvent) => {
+      if (ev.target !== document.documentElement || ev.button !== 2 || !rightMenuAt ||
+        performance.now() - rightMenuAt.time >= 400 ||
+        Math.abs(ev.clientX - rightMenuAt.x) > 1 || Math.abs(ev.clientY - rightMenuAt.y) > 1) return;
+      rightMenuAt = null;
+      ev.preventDefault();
     };
     const onContextMenu = (ev: MouseEvent) => {
       ev.preventDefault();
@@ -1536,6 +1548,7 @@ void main() {
     };
     window.addEventListener('pointermove', onRightMove);
     window.addEventListener('pointerup', onRightUp);
+    window.addEventListener('contextmenu', onRootContextMenu, { capture: true });
     renderer.domElement.dataset.customContext = 'orca';
     renderer.domElement.addEventListener('contextmenu', onContextMenu);
     controls.addEventListener('start', () => {
@@ -1754,6 +1767,7 @@ void main() {
       window.removeEventListener('pointerup', onTouchUp);
       window.removeEventListener('pointermove', onRightMove);
       window.removeEventListener('pointerup', onRightUp);
+      window.removeEventListener('contextmenu', onRootContextMenu, { capture: true });
       window.removeEventListener('pointercancel', onTouchUp);
       cancelAnimationFrame(hoverFrame);
       ro.disconnect();
@@ -1766,6 +1780,7 @@ void main() {
       measuring.dispose();
 
       selectionBounds.dispose();
+      bed?.dispose();
       for (const edges of outlineCache.values()) edges.dispose();
       document.removeEventListener('visibilitychange', redraw);
       renderer.dispose();

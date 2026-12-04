@@ -40,7 +40,6 @@ env:
   PREBUILT_FALLBACK_REPO: ZimengXiong/PancakeSlicer
   CMAKE_POLICY_VERSION_MINIMUM: '3.10'
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
-  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
   PYTHONUTF8: '1'
 
 jobs:
@@ -50,25 +49,24 @@ jobs:
     permissions:
       contents: write
     outputs:
-      all: ${{ steps.matrix.outputs.all }}
-      desktop: ${{ steps.matrix.outputs.desktop }}
-      linux: ${{ steps.matrix.outputs.linux }}
+      targets: ${{ steps.select.outputs.targets }}
+      tag: ${{ steps.select.outputs.tag }}
+      publish: ${{ steps.select.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
+        if: env.PUBLISH == 'true'
       - name: Select targets
-        id: matrix
+        id: select
         env:
           TARGETS: ${{ inputs.targets }}
         run: |
-          all='[{"target":"mac-arm64","os":"mac","arch":"arm64","runner":"macos-15"},
-                {"target":"mac-x64","os":"mac","arch":"x64","runner":"macos-15"},
-                {"target":"win-x64","os":"win","arch":"x64","runner":"windows-2025"},
-                {"target":"linux-x64","os":"linux","arch":"x64","runner":"ubuntu-24.04"},
-                {"target":"linux-arm64","os":"linux","arch":"arm64","runner":"ubuntu-24.04-arm"}]'
-          chosen=$(jq -c --arg t "$TARGETS" '($t | split(" ") | map(select(. != ""))) as $w | map(select(($w | length) == 0 or (.target | IN($w[]))))' <<<"$all")
-          echo "all=$chosen" >> "$GITHUB_OUTPUT"
-          echo "desktop=$(jq -c 'map(select(.os != "linux"))' <<<"$chosen")" >> "$GITHUB_OUTPUT"
-          echo "linux=$(jq -c 'map(select(.os == "linux"))' <<<"$chosen")" >> "$GITHUB_OUTPUT"
+          all="mac-arm64 mac-x64 win-x64 linux-x64 linux-arm64"
+          chosen=" "
+          for t in ${TARGETS:-$all}; do
+            case " $all " in *" $t "*) chosen="$chosen$t " ;; *) echo "::error::unknown target $t"; exit 1 ;; esac
+          done
+          { echo "targets=$chosen"; echo "tag=$TAG"; echo "publish=$PUBLISH"; } >> "$GITHUB_OUTPUT"
+          echo "Targets:$chosen"
       - name: Create the draft release
         if: env.PUBLISH == 'true'
         env:
@@ -83,285 +81,307 @@ jobs:
             gh release upload "$TAG" "$source"
           fi
 
-  engine:
-    name: engine ${{ matrix.target }}
+  engine-mac-arm64:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.prepare.outputs.all) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 240
+    if: contains(needs.prepare.outputs.targets, ' mac-arm64 ')
+    uses: ./.github/workflows/release-engine.yml
     permissions:
       contents: write
-    env:
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_COMPILERCHECK: content
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
-      CCACHE_DEPEND: '1'
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-      - name: Set up MSVC
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - name: Name the prebuilt assets
-        id: keys
-        run: .github/scripts/build/keys.sh ${{ matrix.target }} ${{ matrix.os }}
-      - name: Fetch the compiled engine
-        id: engine
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          rc=0; .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.engine }}" build-native/tool || rc=$?
-          case $rc in 0) echo "hit=true" >> "$GITHUB_OUTPUT" ;; 3) echo "hit=false" >> "$GITHUB_OUTPUT" ;; *) exit $rc ;; esac
+    with:
+      target: mac-arm64
+      os: mac
+      arch: arm64
+      runner: macos-15
+      deps_from_run: '${{ inputs.deps_from_run }}'
+      deps_targets: '${{ inputs.deps_targets }}'
 
-      - name: Install build tools (macOS)
-        if: steps.engine.outputs.hit == 'false' && runner.os == 'macOS'
-        run: brew install automake texinfo libtool pkgconf nasm ninja xz ccache
-      - name: Install build tools (Linux)
-        if: steps.engine.outputs.hit == 'false' && runner.os == 'Linux'
-        run: |
-          .github/scripts/build/apt-install.sh build-essential cmake ninja-build autoconf automake libtool texinfo \
-            pkgconf nasm yasm gettext ccache libcurl4-openssl-dev libssl-dev libgl-dev libdbus-1-dev libfontconfig1-dev \
-            libfreetype-dev libx11-dev libudev-dev libva-dev libjpeg-turbo8-dev liblzma-dev \
-            libxkbcommon-dev libwayland-dev wayland-protocols extra-cmake-modules libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libegl-dev
-      - name: Install build tools (Windows)
-        if: steps.engine.outputs.hit == 'false' && runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install nasm ninja ccache --no-progress -y
-          'C:\Program Files\NASM' >> $env:GITHUB_PATH
-      - name: Fetch native dependencies
-        id: deps
-        if: steps.engine.outputs.hit == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          rc=0; .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.deps }}" engine/deps/build || rc=$?
-          case $rc in 0) echo "hit=true" >> "$GITHUB_OUTPUT" ;; 3) echo "hit=false" >> "$GITHUB_OUTPUT" ;; *) exit $rc ;; esac
-      - name: Resume the dependency prefix of an earlier run
-        id: resume
-        if: steps.deps.outputs.hit == 'false' && inputs.deps_from_run != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh run download "${{ inputs.deps_from_run }}" --repo "$GITHUB_REPOSITORY" --name "deps-prefix-${{ matrix.target }}" --dir .
-          mkdir -p engine/deps/build && tar -xf deps-prefix.tar -C engine/deps/build && rm deps-prefix.tar
-      - name: Build native dependencies
-        if: steps.deps.outputs.hit == 'false'
-        env:
-          DEPS_TARGETS: ${{ inputs.deps_targets }}
-        run: |
-          if [ "${{ steps.resume.outcome }}" = success ]; then
-            source .github/scripts/build/deps-${{ matrix.os }}.sh
-            configure ${{ matrix.arch }}
-            if [ -n "$DEPS_TARGETS" ]; then cmake --build engine/deps/build --config Release --target $DEPS_TARGETS --parallel 4; fi
-          else
-            .github/scripts/build/deps.sh ${{ matrix.os }} ${{ matrix.arch }}
-          fi
-      - name: Check and publish native dependencies
-        if: steps.deps.outputs.hit == 'false'
-        env:
-          CMAKE_APPLE_SILICON_PROCESSOR: ${{ matrix.target == 'mac-x64' && 'x86_64' || '' }}
-          git_commit_hash: ${{ steps.keys.outputs.source }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          .github/scripts/build/engine.sh ${{ matrix.os }} ${{ matrix.arch }} --configure-only
-          .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.deps }}" engine/deps/build OrcaSlicer_dep
-      - name: Save the dependency prefix for a resumed run
-        if: failure() && steps.deps.outputs.hit == 'false'
-        run: tar -cf deps-prefix.tar -C engine/deps/build OrcaSlicer_dep
-      - name: Upload the dependency prefix for a resumed run
-        if: failure() && steps.deps.outputs.hit == 'false'
-        uses: actions/upload-artifact@v7
-        with:
-          name: deps-prefix-${{ matrix.target }}
-          path: deps-prefix.tar
-          retention-days: 7
-      - name: Restore compiler cache
-        if: steps.engine.outputs.hit == 'false'
-        id: ccache
-        uses: actions/cache/restore@v6
-        with:
-          path: .ccache
-          key: ccache-v2-${{ matrix.runner }}-${{ matrix.arch }}-${{ github.run_id }}
-          restore-keys: ccache-v2-${{ matrix.runner }}-${{ matrix.arch }}-
-      - name: Build the engine
-        if: steps.engine.outputs.hit == 'false'
-        env:
-          CMAKE_APPLE_SILICON_PROCESSOR: ${{ matrix.target == 'mac-x64' && 'x86_64' || '' }}
-          git_commit_hash: ${{ steps.keys.outputs.source }}
-        run: .github/scripts/build/engine.sh ${{ matrix.os }} ${{ matrix.arch }}
-      - name: Save compiler cache
-        if: always() && steps.ccache.outcome == 'success'
-        uses: actions/cache/save@v6
-        with:
-          path: .ccache
-          key: ${{ steps.ccache.outputs.cache-primary-key }}
-      - name: Publish the compiled engine
-        if: steps.engine.outputs.hit == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.engine }}" build-native/tool .
+  engine-mac-x64:
+    needs: prepare
+    if: contains(needs.prepare.outputs.targets, ' mac-x64 ')
+    uses: ./.github/workflows/release-engine.yml
+    permissions:
+      contents: write
+    with:
+      target: mac-x64
+      os: mac
+      arch: x64
+      runner: macos-15
+      deps_from_run: '${{ inputs.deps_from_run }}'
+      deps_targets: '${{ inputs.deps_targets }}'
 
-  linux:
-    name: ${{ matrix.target }} (qualification, installers, Docker)
-    needs: [prepare, engine]
-    if: needs.prepare.outputs.linux != '[]'
-    strategy:
-      max-parallel: 1
-      matrix:
-        include: ${{ fromJSON(needs.prepare.outputs.linux) }}
-    runs-on: ${{ matrix.runner }}
+  engine-win-x64:
+    needs: prepare
+    if: contains(needs.prepare.outputs.targets, ' win-x64 ')
+    uses: ./.github/workflows/release-engine.yml
+    permissions:
+      contents: write
+    with:
+      target: win-x64
+      os: win
+      arch: x64
+      runner: windows-2025
+      deps_from_run: '${{ inputs.deps_from_run }}'
+      deps_targets: '${{ inputs.deps_targets }}'
+
+  engine-linux-x64:
+    needs: prepare
+    if: contains(needs.prepare.outputs.targets, ' linux-x64 ')
+    uses: ./.github/workflows/release-engine.yml
+    permissions:
+      contents: write
+    with:
+      target: linux-x64
+      os: linux
+      arch: x64
+      runner: ubuntu-24.04
+      deps_from_run: '${{ inputs.deps_from_run }}'
+      deps_targets: '${{ inputs.deps_targets }}'
+
+  engine-linux-arm64:
+    needs: prepare
+    if: contains(needs.prepare.outputs.targets, ' linux-arm64 ')
+    uses: ./.github/workflows/release-engine.yml
+    permissions:
+      contents: write
+    with:
+      target: linux-arm64
+      os: linux
+      arch: arm64
+      runner: ubuntu-24.04-arm
+      deps_from_run: '${{ inputs.deps_from_run }}'
+      deps_targets: '${{ inputs.deps_targets }}'
+
+  # The Linux x64 qualification every platform is checked against. It is keyed by the engine source, resources and
+  # qualifier only, so a packaging change reuses the published one; it is generated only on a miss.
+  reference:
+    name: Engine reference
+    needs: [prepare, engine-linux-x64]
+    if: always() && needs.prepare.result == 'success' && needs.engine-linux-x64.result != 'failure' && needs.engine-linux-x64.result != 'cancelled'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: write
-      packages: write
+    outputs:
+      prebuilt-artifact: ${{ steps.upload-reference.outputs.artifact-id }}
+    env:
+      PREBUILT_ARTIFACT_DIR: build-native/prebuilt
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: |
-            web/package-lock.json
-            desktop/package-lock.json
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.2'
-          cache-dependency-path: server/go.sum
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-          cache: pip
-          cache-dependency-path: engine/scripts/qualification/requirements.txt
-      - run: python -m pip install -r engine/scripts/qualification/requirements.txt
-      - name: Install runtime libraries
-        run: |
-          .github/scripts/build/apt-install.sh patchelf rpm fakeroot libcurl4-openssl-dev libssl-dev libgl-dev libdbus-1-dev \
-            libfontconfig1-dev libfreetype-dev libx11-dev libudev-dev libva-dev libjpeg-turbo8-dev liblzma-dev libxkbcommon-dev \
-            libwayland-dev libegl-dev
       - name: Name the prebuilt assets
         id: keys
-        run: .github/scripts/build/keys.sh ${{ matrix.target }} linux
-      - name: Fetch the engine, its dependencies and the reference
+        run: .github/scripts/build/keys.sh linux-x64 linux
+      - name: Fetch the reference
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          rc=0; .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.reference }}" desktop/build/reference || rc=$?
+          case $rc in 0) echo "hit=true" >> "$GITHUB_OUTPUT" ;; 3) echo "hit=false" >> "$GITHUB_OUTPUT" ;; *) exit $rc ;; esac
+      - name: Download new engine prebuilts
+        if: steps.fetch.outputs.hit == 'false' && needs.engine-linux-x64.outputs.prebuilt-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.engine-linux-x64.outputs.prebuilt-artifact }}
+          path: ${{ env.PREBUILT_ARTIFACT_DIR }}
+      - uses: actions/setup-node@v6
+        if: steps.fetch.outputs.hit == 'false'
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v6
+        if: steps.fetch.outputs.hit == 'false'
+        with:
+          go-version: '1.27.2'
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-python@v6
+        if: steps.fetch.outputs.hit == 'false'
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: engine/scripts/qualification/requirements.txt
+      - name: Generate the reference
+        if: steps.fetch.outputs.hit == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -m pip install -r engine/scripts/qualification/requirements.txt
+          .github/scripts/build/apt-install.sh patchelf libcurl4-openssl-dev libssl-dev libgl-dev libdbus-1-dev libfontconfig1-dev \
+            libfreetype-dev libx11-dev libudev-dev libva-dev libjpeg-turbo8-dev liblzma-dev libxkbcommon-dev libwayland-dev libegl-dev
           .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.engine }}" build-native/tool
           .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.deps }}" engine/deps/build
-          rc=0; .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.reference }}" desktop/build/reference || rc=$?
-          case $rc in 0) echo "reference=true" >> "$GITHUB_OUTPUT" ;; 3) echo "reference=false" >> "$GITHUB_OUTPUT" ;; *) exit $rc ;; esac
-      - name: Build web UI and desktop shell dependencies
-        run: |
-          npm ci --prefix web
-          npm ci --prefix desktop
-          if [ "$PUBLISH" = true ]; then
-            npm pkg set version="${TAG#v}" --prefix desktop
-            npm pkg set version="${TAG#v}" --prefix web
-          fi
+          npm ci --prefix web --no-audit --no-fund
           npm run build --prefix web
-      - name: Bundle engine shared libraries
-        run: |
           mkdir -p build-native/tool/lib
           ldd build-native/tool/nonplanar_slice_tool | awk '/=> \// {print $3}' | while read l; do
             case "$(basename "$l")" in libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) ;; *) cp -L "$l" build-native/tool/lib/ ;; esac
           done
           for l in build-native/tool/lib/*; do patchelf --set-rpath '$ORIGIN' "$l"; done
           patchelf --set-rpath '$ORIGIN/lib' build-native/tool/nonplanar_slice_tool
-      - name: Qualify and stage the payload
-        run: |
-          python desktop/scripts/stage-ci.py --os linux --arch ${{ matrix.arch }} --tool build-native/tool/nonplanar_slice_tool \
-            --reference desktop/build/reference --engine-source "${{ steps.keys.outputs.source }}" --image "pancakeslicer-check:${GITHUB_SHA::10}"
-      - name: Publish the engine reference
-        if: steps.fetch.outputs.reference == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.reference }}" desktop/build/reference .
+          python desktop/scripts/stage-ci.py --os linux --arch x64 --tool build-native/tool/nonplanar_slice_tool \
+            --reference desktop/build/reference --engine-source "${{ steps.keys.outputs.source }}" \
+            --image "pancakeslicer-check:${GITHUB_SHA::10}" --reference-only
+          .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.reference }}" desktop/build/reference .
+      - name: Upload the new reference for packaging
+        id: upload-reference
+        if: github.event_name == 'pull_request' && steps.fetch.outputs.hit == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: prebuilt-reference-${{ github.run_attempt }}
+          path: ${{ env.PREBUILT_ARTIFACT_DIR }}/${{ steps.keys.outputs.reference }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
       - name: Compare the engine reference with the base
-        if: matrix.arch == 'x64' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         env:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/build/compare-reference.sh "$BASE" desktop/build/reference "${{ steps.keys.outputs.reference }}"
-      - name: Package installers
-        run: |
-          cp desktop/icon-1024.png desktop/build/icon.png
-          cp -a build-native/tool/lib desktop/build/engine-${{ matrix.target }}/lib
-          chmod -R a+rX desktop/build/engine-${{ matrix.target }}/lib
-          npm run dist:${{ matrix.target }} --prefix desktop
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: PancakeSlicer-${{ matrix.target }}
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            desktop/dist/*.AppImage
-            desktop/dist/*.deb
-            desktop/dist/*.tar.gz
-            desktop/build/PancakeSlicer-*-qualification.zip
-      - name: Attach installers to the release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/build/attach.sh desktop/dist/*.AppImage desktop/dist/*.deb desktop/dist/*.tar.gz desktop/build/PancakeSlicer-*-qualification.zip
-      - name: Build and test the Docker image
-        run: |
-          engine=engine-${{ matrix.target }}
-          git archive --format=tar.gz -o desktop/build/$engine/source.tar.gz HEAD
-          chmod 0644 desktop/build/$engine/source.tar.gz
-          printf '**\n!%s/\n!%s/**\n!web/\n!web/**\n' $engine $engine > desktop/build/.dockerignore
-          docker build --file deploy/Dockerfile --build-arg ENGINE=$engine --build-arg VERSION="${TAG#v}" --build-arg REVISION="$GITHUB_SHA" \
-            --build-arg SOURCE_SHA256="$(sha256sum desktop/build/$engine/source.tar.gz | cut -d' ' -f1)" \
-            --build-arg BUILD_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pancakeslicer:${TAG#v}" \
-            --tag pancakeslicer:ci desktop/build
-          docker run -d --name test -p 6868:6868 pancakeslicer:ci
-          for i in $(seq 30); do curl -fsS http://127.0.0.1:6868/api/healthz && break; sleep 2; done
-          sh deploy/test.sh http://127.0.0.1:6868
-          docker rm -f test
-      - name: Push the Docker image
-        if: env.PUBLISH == 'true'
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          tag="${TAG#v}-${{ matrix.arch == 'x64' && 'amd64' || matrix.arch }}"
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          repos=("ghcr.io/$owner/pancakeslicer")
-          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
-            echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-            repos+=("docker.io/$DOCKERHUB_USERNAME/pancakeslicer")
-          fi
-          for repo in "${repos[@]}"; do
-            docker tag pancakeslicer:ci "$repo:$tag"; docker push "$repo:$tag"
-          done
 
-  docker:
-    name: Docker manifest
-    needs: [prepare, linux]
-    if: >-
-      needs.linux.result == 'success' &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true)
+  platform-mac-arm64:
+    needs: [prepare, engine-mac-arm64, reference]
+    if: always() && needs.engine-mac-arm64.result == 'success' && needs.reference.result == 'success'
+    uses: ./.github/workflows/release-platform.yml
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      target: mac-arm64
+      os: mac
+      arch: arm64
+      runner: macos-15
+      tag: '${{ needs.prepare.outputs.tag }}'
+      publish: ${{ needs.prepare.outputs.publish == 'true' }}
+      engine-artifact: ${{ needs.engine-mac-arm64.outputs.prebuilt-artifact }}
+      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+
+  platform-mac-x64:
+    needs: [prepare, engine-mac-x64, reference]
+    if: always() && needs.engine-mac-x64.result == 'success' && needs.reference.result == 'success'
+    uses: ./.github/workflows/release-platform.yml
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      target: mac-x64
+      os: mac
+      arch: x64
+      runner: macos-15
+      tag: '${{ needs.prepare.outputs.tag }}'
+      publish: ${{ needs.prepare.outputs.publish == 'true' }}
+      engine-artifact: ${{ needs.engine-mac-x64.outputs.prebuilt-artifact }}
+      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+
+  platform-win-x64:
+    needs: [prepare, engine-win-x64, reference]
+    if: always() && needs.engine-win-x64.result == 'success' && needs.reference.result == 'success'
+    uses: ./.github/workflows/release-platform.yml
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      target: win-x64
+      os: win
+      arch: x64
+      runner: windows-2025
+      tag: '${{ needs.prepare.outputs.tag }}'
+      publish: ${{ needs.prepare.outputs.publish == 'true' }}
+      engine-artifact: ${{ needs.engine-win-x64.outputs.prebuilt-artifact }}
+      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+
+  platform-linux-x64:
+    needs: [prepare, engine-linux-x64, reference]
+    if: always() && needs.engine-linux-x64.result == 'success' && needs.reference.result == 'success'
+    uses: ./.github/workflows/release-platform.yml
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      target: linux-x64
+      os: linux
+      arch: x64
+      runner: ubuntu-24.04
+      tag: '${{ needs.prepare.outputs.tag }}'
+      publish: ${{ needs.prepare.outputs.publish == 'true' }}
+      engine-artifact: ${{ needs.engine-linux-x64.outputs.prebuilt-artifact }}
+      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+
+  platform-linux-arm64:
+    needs: [prepare, engine-linux-arm64, reference]
+    if: always() && needs.engine-linux-arm64.result == 'success' && needs.reference.result == 'success'
+    uses: ./.github/workflows/release-platform.yml
+    permissions:
+      contents: write
+      packages: write
+    secrets: inherit
+    with:
+      target: linux-arm64
+      os: linux
+      arch: arm64
+      runner: ubuntu-24.04-arm
+      tag: '${{ needs.prepare.outputs.tag }}'
+      publish: ${{ needs.prepare.outputs.publish == 'true' }}
+      engine-artifact: ${{ needs.engine-linux-arm64.outputs.prebuilt-artifact }}
+      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+
+  # The only job that makes anything public. It runs after every platform and publishes only when every selected
+  # target qualified: then the per-commit images get the version, per-architecture and latest tags and the draft
+  # release is published. On any failure it stops before the first tag, so the draft stays a draft.
+  gate:
+    name: Gate and publish
+    needs: [prepare, reference, engine-mac-arm64, engine-mac-x64, engine-win-x64, engine-linux-x64, engine-linux-arm64, platform-mac-arm64, platform-mac-x64, platform-win-x64, platform-linux-x64, platform-linux-arm64]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: write
       packages: write
     steps:
-      - name: Point the version and latest at every architecture published for this version
+      - name: Check every selected target finished
         env:
+          TARGETS: ${{ needs.prepare.outputs.targets }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          ok=true
+          [ "$(jq -r '.reference.result' <<<"$RESULTS")" = success ] || { echo "::error::reference: $(jq -r '.reference.result' <<<"$RESULTS")"; ok=false; }
+          for t in $TARGETS; do
+            for job in engine-$t platform-$t; do
+              r=$(jq -r --arg j "$job" '.[$j].result' <<<"$RESULTS")
+              [ "$r" = success ] || { echo "::error::$job: $r"; ok=false; }
+            done
+          done
+          $ok
+      - name: Download the qualification evidence attached to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'PancakeSlicer-*-qualification.zip' --dir evidence
+      - name: Check every selected target's qualification
+        env:
+          TARGETS: ${{ needs.prepare.outputs.targets }}
+        run: |
+          ok=true
+          for t in $TARGETS; do
+            zip=evidence/PancakeSlicer-$t-qualification.zip
+            if [ ! -f "$zip" ]; then echo "::error::$t: no qualification evidence"; ok=false; continue; fi
+            q=$(unzip -p "$zip" qualification.json)
+            echo "$t: ready=$(jq -r .ready <<<"$q") publication=$(jq -r .publication_main_sha <<<"$q")"
+            [ "$(jq -r .ready <<<"$q")" = true ] && [ "$(jq -r .publication_main_sha <<<"$q")" = "$GITHUB_SHA" ] || { echo "::error::$t is not qualified for $GITHUB_SHA"; ok=false; }
+          done
+          $ok
+      - name: Tag the Docker images
+        env:
+          TARGETS: ${{ needs.prepare.outputs.targets }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          version="${TAG#v}"
+          version="${TAG#v}" commit="sha-${GITHUB_SHA::10}"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
+          arches=(); for t in $TARGETS; do case $t in linux-x64) arches+=(amd64) ;; linux-arm64) arches+=(arm64) ;; esac; done
+          [ ${#arches[@]} -gt 0 ] || { echo "No Linux target, no images to tag"; exit 0; }
           echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           repos=("ghcr.io/$owner/pancakeslicer")
           if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
@@ -370,121 +390,15 @@ jobs:
           fi
           for repo in "${repos[@]}"; do
             images=()
-            for arch in amd64 arm64; do
-              if docker buildx imagetools inspect "$repo:$version-$arch" >/dev/null 2>&1; then images+=("$repo:$version-$arch"); fi
+            for arch in "${arches[@]}"; do
+              docker buildx imagetools create --tag "$repo:$version-$arch" "$repo:$commit-$arch"
+              images+=("$repo:$commit-$arch")
             done
             echo "$repo:$version = ${images[*]}"
             docker buildx imagetools create --tag "$repo:$version" --tag "$repo:latest" "${images[@]}"
           done
           docker buildx imagetools inspect "ghcr.io/$owner/pancakeslicer:$version"
-
-  desktop:
-    name: ${{ matrix.target }}
-    needs: [prepare, engine, linux]
-    if: always() && needs.engine.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') && needs.prepare.outputs.desktop != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.prepare.outputs.desktop) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: |
-            web/package-lock.json
-            desktop/package-lock.json
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.2'
-          cache-dependency-path: server/go.sum
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
-          cache: pip
-          cache-dependency-path: engine/scripts/qualification/requirements.txt
-      - run: python -m pip install -r engine/scripts/qualification/requirements.txt
-      - name: Check Rosetta
-        if: matrix.target == 'mac-x64'
-        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
-      - name: Set up MSVC
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-      - name: Name the prebuilt assets
-        id: keys
-        run: .github/scripts/build/keys.sh ${{ matrix.target }} ${{ matrix.os }}
-      - name: Fetch the engine, its dependencies and the reference
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.engine }}" build-native/tool
-          .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.deps }}" engine/deps/build
-          .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.reference }}" desktop/build/reference
-      - name: Build web UI and desktop shell dependencies
-        run: |
-          npm ci --prefix web
-          npm ci --prefix desktop
-          if [ "$PUBLISH" = true ]; then
-            npm pkg set version="${TAG#v}" --prefix desktop
-            npm pkg set version="${TAG#v}" --prefix web
-          fi
-          npm run build --prefix web
-      - name: Qualify and stage the payload
-        run: |
-          suffix=''; [ "${{ matrix.os }}" = win ] && suffix=.exe
-          python desktop/scripts/stage-ci.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} \
-            --tool "build-native/tool/nonplanar_slice_tool${suffix}" --reference desktop/build/reference \
-            --engine-source "${{ steps.keys.outputs.source }}"
-      - name: Package installers
-        run: |
-          if [ "${{ matrix.os }}" = mac ]; then
-            sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
-            ulimit -n 262144
-          fi
-          cp desktop/icon-1024.png desktop/build/icon.png
-          case "${{ matrix.target }}" in
-            mac-x64) npm run dist:mac-x64 --prefix desktop ;;
-            *) npm run dist:${{ matrix.os }} --prefix desktop ;;
-          esac
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: PancakeSlicer-${{ matrix.target }}
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            desktop/dist/*.dmg
-            desktop/dist/*.exe
-            desktop/dist/*.zip
-            desktop/build/PancakeSlicer-*-qualification.zip
-      - name: Attach installers to the release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/build/attach.sh desktop/dist/*.dmg desktop/dist/*.exe desktop/dist/*.zip desktop/build/PancakeSlicer-*-qualification.zip
-
-  publish:
-    name: Publish the release
-    needs: [prepare, engine, linux, docker, desktop]
-    if: >-
-      always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Publish
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

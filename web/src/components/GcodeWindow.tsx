@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { useEffect, useState } from 'react';
 import { Glyph } from './Glyph';
 import { unzipSync } from 'fflate';
@@ -33,7 +34,7 @@ function jobReader(id: string): Reader {
   const block = (k: number) => {
     let b = blocks.get(k);
     if (!b) {
-      const read = fetch(`/api/jobs/${encodeURIComponent(id)}/gcode-lines?block=${k}`).then(async (r) => {
+      const read = fetch(appUrl(`/api/jobs/${encodeURIComponent(id)}/gcode-lines?block=${k}`)).then(async (r) => {
         if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
         return r.json() as Promise<{ total: number; lines: string[] }>;
       });

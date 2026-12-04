@@ -5,14 +5,22 @@ import { getState, logNotice, markStale, setState, toast, type PlateObject } fro
 import { undoable } from '../state/history';
 import { bakeStl, instanceBox, instanceMatrix, loadMesh } from './geometry';
 import { appendLibrary } from '../slice-input';
-import { attachFiles, postJob } from '../api/blobs';
+import { attachFiles, postJob, type SliceInput } from '../api/blobs';
 
 export async function toolJob(operation: string, fields: Record<string, string>, files: [Blob, string][]) {
   const s = getState();
   if (!s.api || s.api.mock) throw new Error('This action needs a connection to the slicing service.');
-  const fd = new FormData();
-  fd.append('operation', operation);
-  for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+  const fd = {} as SliceInput;
+  fd.operation = operation;
+  for (const [key, value] of Object.entries(fields)) {
+    if (['depth', 'size', 'line_spacing', 'char_gap', 'angle', 'simplify_ratio', 'simplify_triangles', 'simplify_max_error', 'draco_bits'].includes(key)) {
+      fd[key] = Number(value);
+    } else if (['use_surface', 'outside', 'bold', 'italic'].includes(key)) {
+      fd[key] = value === '1';
+    } else {
+      fd[key] = value;
+    }
+  }
   appendLibrary(fd, s);
   await attachFiles(fd, files.map(([blob, name]) => ({ name, blob })));
   const response = await postJob(fd);
@@ -42,7 +50,7 @@ const run = async (o: PlateObject, operation: 'repair' | 'simplify', fields: Rec
 function replace(o: PlateObject, file: File, geometry: THREE.BufferGeometry, name: string) {
   const c = new THREE.Vector3(...(geometry.userData.sourceCentre as [number, number, number] ?? [0, 0, 0]));
   geometry.computeBoundingBox();
-  const next = { ...o, geometry, source: file, paint: undefined };
+  const next = { ...o, geometry, source: file, simplification: undefined, paint: undefined };
   next.instances = o.instances.map((i) => {
     const was = geometry.boundingBox!.clone().applyMatrix4(instanceMatrix(o, i).multiply(new THREE.Matrix4().makeTranslation(c.x, c.y, c.z)));
     const now = instanceBox({ ...next, instances: [i] }, i);

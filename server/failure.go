@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"runtime"
 	"strings"
+	"syscall"
 )
 
 type failureText struct {
@@ -27,11 +30,27 @@ func newFailure(code string, args ...any) failure {
 	return failure{Error: fmt.Sprintf(t.Text, args...), Code: code, Step: t.Step}
 }
 
+func storageFull(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return true
+	}
+	var errno syscall.Errno
+	return runtime.GOOS == "windows" && errors.As(err, &errno) && (errno == 39 || errno == 112 || errno == 1295)
+}
+
+func storageStatus(err error) int {
+	if storageFull(err) {
+		return http.StatusInsufficientStorage
+	}
+	return http.StatusInternalServerError
+}
+
 func fail(w http.ResponseWriter, status int, code string, args ...any) {
 	writeJSON(w, status, newFailure(code, args...))
 }
 
 var failureTexts = map[string]failureText{
+	"scope_required":                       {Text: "That needs a token with the %s scope."},
 	"outside_build_plate":                  {Text: "%s sticks out past the edge of the plate (%s).", Step: "Move it fully onto the print bed, then slice again."},
 	"tray_not_sent":                        {Text: "The tray change wasn't sent: %s", Step: "Check the printer and its Connection settings, then retry."},
 	"tray_not_sent_access_code":            {Text: "The tray change wasn't sent: the access code was rejected (%s).", Step: "Check the access code in Connection settings, then retry."},
@@ -45,7 +64,7 @@ var failureTexts = map[string]failureText{
 	"tray_not_sent_unreachable":            {Text: "The tray change wasn't sent: the printer couldn't be reached (%s).", Step: "Check that the printer is on and on the same network, then retry."},
 	"tray_rejected":                        {Text: "%s refused %s: %s (code %d).", Step: "Check the printer's screen for why, then retry."},
 	"tray_developer_mode":                  {Text: "%s refused %s.", Step: "Turn on LAN Only mode and Developer Mode on the printer's screen, then retry."},
-	"tray_unconfirmed":                     {Text: "%s hasn't confirmed %s yet—its reports don't show it.", Step: "Check the tray on the printer."},
+	"tray_unconfirmed":                     {Text: "%s hasn't picked up %s yet—it's not showing up in its status.", Step: "Check the tray on the printer."},
 	"control_not_sent":                     {Text: "The change wasn't sent: %s", Step: "Check the printer and its Connection settings, then retry."},
 	"control_not_sent_access_code":         {Text: "The change wasn't sent: the access code was rejected (%s).", Step: "Check the access code in Connection settings, then retry."},
 	"control_not_sent_busy":                {Text: "The change wasn't sent: the printer is busy (%s).", Step: "Wait for the current print to finish, then retry."},
@@ -58,7 +77,7 @@ var failureTexts = map[string]failureText{
 	"control_not_sent_unreachable":         {Text: "The change wasn't sent: the printer couldn't be reached (%s).", Step: "Check that the printer is on and on the same network, then retry."},
 	"control_rejected":                     {Text: "%s refused %s: %s (code %d).", Step: "Check the printer's screen for why, then retry."},
 	"control_developer_mode":               {Text: "%s refused %s.", Step: "Turn on LAN Only mode and Developer Mode on the printer's screen, then retry."},
-	"control_unconfirmed":                  {Text: "%s hasn't confirmed %s yet—its reports don't show it.", Step: "Check the printer before trying again."},
+	"control_unconfirmed":                  {Text: "%s hasn't picked up %s yet—it's not showing up in its status.", Step: "Check the printer before trying again."},
 	"tray_contradicted":                    {Text: "%s reports this tray as %s %s, not %s %s.", Step: "Check the tray on the printer and try again."},
 	"tray_filament_invalid":                {Text: "%s"},
 	"slot_identity":                        {Text: "%s"},
@@ -76,6 +95,11 @@ var failureTexts = map[string]failureText{
 	"send_refused":                         {Text: "The printer declined the job.", Step: "Check the printer's screen for why it declined the job, then retry."},
 	"send_timeout":                         {Text: "The printer didn't answer in time.", Step: "Check that the printer is on and on the same network, then retry."},
 	"access_token_required":                {Text: "Access token required."},
+	"access_token_wrong":                   {Text: "That access token isn't right.", Step: "Check the token your admin gave you, then save it again."},
+	"host_not_allowed":                     {Text: "This service only answers on its local address.", Step: "Open it through localhost or 127.0.0.1, or add your reverse proxy to ORCA_WEB_TRUSTED_PROXIES."},
+	"first_token_local":                    {Text: "You can only create the first access token from this computer.", Step: "Run pancakeslicer token create on the server, open it through localhost, or set ORCA_WEB_BEARER_TOKEN and restart."},
+	"cross_site_request":                   {Text: "Changes from another website are blocked."},
+	"access_token_body":                    {Text: "Send the access token as {\"token\": \"...\"}."},
 	"admission_refused":                    {Text: "%s"},
 	"api_key_username_password":            {Text: "The API key, username, or password is too long or contains invalid characters."},
 	"arrange_multi_materials_must":         {Text: "arrange_multi_materials must be 0 or 1"},
@@ -173,7 +197,7 @@ var failureTexts = map[string]failureText{
 	"job_hasnt_been_sent":                  {Text: "This job hasn't been sent to a printer yet."},
 	"job_isnt_currently_uploading":         {Text: "This job isn't currently uploading."},
 	"job_names_library_printer":            {Text: "A job names its library printer, print settings and filaments (library)."},
-	"kind_must_bambu_lan":                  {Text: "kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet or flashforge"},
+	"kind_must_bambu_lan":                  {Text: "kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet, flashforge, elegoolink or repetier"},
 	"kind_preset_printer_bundle":           {Text: "kind is preset, printer_bundle, filament_bundle, printer, filament or process."},
 	"last_event_id_ahead":                  {Text: "Last-Event-ID is ahead of this job"},
 	"library_io_internal":                  {Text: "%s"},
@@ -259,9 +283,9 @@ var failureTexts = map[string]failureText{
 	"unrecognized_calibration_test_type":   {Text: "Unrecognized calibration test type."},
 	"unrecognized_operation":               {Text: "Unrecognized operation."},
 	"upload_larger_than_servers":           {Text: "Oops! That upload is larger than the server's maximum file size limit."},
-	"upload_took_too_long":                 {Text: "Oops! The upload took too long and timed out."},
-	"uploaded_files_checksum_didnt":        {Text: "Oops! The uploaded file's checksum didn't match—please try uploading it again."},
-	"url_download_timed_out":               {Text: "The URL download timed out or was canceled."},
+	"upload_took_too_long":                 {Text: "Oops! That upload took too long—give it another try."},
+	"uploaded_files_checksum_didnt":        {Text: "Oops! The uploaded file's checksum didn't match—try uploading it again."},
+	"url_download_timed_out":               {Text: "Oops! That URL download took too long or was canceled."},
 	"userheads_internal":                   {Text: "%s"},
 	"userheads_too_large":                  {Text: "%s"},
 	"wait_slicing_finish_before":           {Text: "Wait for slicing to finish before sending the job to your printer."},

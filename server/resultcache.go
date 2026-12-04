@@ -370,7 +370,7 @@ func stageCacheMaxMB() uint64 {
 
 func cacheableJob(m *JobManager, j *Job) bool {
 	r := j.Request
-	if r.Orient || r.Explode || r.Cut != "" || r.MeshOp != "" || r.Arrange || r.WipeTower || overlayOutput(r.Output) {
+	if r.SupportFins || r.Orient || r.Explode || r.Cut != "" || r.MeshOp != "" || r.Arrange || r.WipeTower || overlayOutput(r.Output) {
 		return false
 	}
 	heads, err := os.ReadDir(userHeadDir(m.cfg))
@@ -389,6 +389,7 @@ func restoreJobResult(m *JobManager, j *Job, args []string) bool {
 	if state == nil {
 		return false
 	}
+	args = keyArgs(j, args)
 	normalized := make([]string, len(args))
 	for i, arg := range args {
 		normalized[i] = strings.ReplaceAll(arg, j.Dir, "<job>")

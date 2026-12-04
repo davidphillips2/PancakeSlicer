@@ -29,6 +29,7 @@ const WARNING_TEXTS: Record<string, ((p: Record<string, unknown>) => string) | n
   sublayer_walls_skipped: () => 'Sub-layer walls were skipped',
   atom_toolpath_note: () => 'Note from the imported toolpath',
   head_profile_fallback: () => "This printer's head shape isn't known, so a generic one was used for clearance",
+  object_path_conflict: (p) => `Toolpaths for ${p.first} and ${p.second} overlap near Z ${n(p.height)} mm—move them farther apart or merge them.`,
   clearance_hits: (p) => `${n(p.moves)} moves would hit the printed part`,
   clearance_repaired: () => 'Curved moves were adjusted so the print head stays clear',
   clearance_repair_summary: () => 'Curved moves were adjusted so the print head stays clear',
@@ -38,9 +39,9 @@ const WARNING_TEXTS: Record<string, ((p: Record<string, unknown>) => string) | n
   floating_regions: () => 'Floating overhangs detected—try rotating the model or turning on supports',
   floating_cantilever: () => 'Floating cantilever detected—try rotating the model or turning on supports',
   large_overhangs: () => 'Large overhangs detected—try rotating the model or turning on supports',
-  may_need_support: () => 'This may need support',
+  may_need_support: () => 'This part needs support',
   support_added: (p) => `Support added so it doesn't float (${n(p.volume_mm3)} mm³)`,
-  empty_layers: () => 'Some layers print nothing—the model may be paper-thin there or have a broken mesh',
+  empty_layers: () => 'Some layers came out empty—part of the model is paper-thin or needs a mesh repair',
   xy_compensation_ignored_color: () => "XY size compensation isn't used on color-painted objects",
   xy_compensation_ignored_fuzzy: () => "XY size compensation isn't used on fuzzy-skin-painted objects",
   brim_clipped: () => 'Part of the brim was clipped at the bed edge—move the objects inward for a full brim',
@@ -48,7 +49,7 @@ const WARNING_TEXTS: Record<string, ((p: Record<string, unknown>) => string) | n
   precise_seam: () => 'Precise seam could not be used everywhere',
   belt_purge_overflow: () => "The belt purge tower can't absorb all the purge—widen it or reduce flushing volumes",
   imex_mode_fallback: () => 'Printing in Primary mode: the chosen tool mode has no tools assigned',
-  temperature_lines_suspect: () => 'Some temperature commands in the G-code may be wrong',
+  temperature_lines_suspect: () => 'Heads up: some temperature commands in the G-code look off',
   outside_print_volume: (p) => p.part === 'prime_tower' ? 'The prime tower is partly outside the printable area' : 'Part of the print is taller than the printer can reach',
   settings_warning: null,
   jerk_capped: (p) => capped(p, 'jerk'),
@@ -58,12 +59,14 @@ const WARNING_TEXTS: Record<string, ((p: Record<string, unknown>) => string) | n
   sla_drilling_failed: () => "The holes couldn't be drilled into the model",
   sla_drilling_partial: () => "Some holes couldn't be drilled into the model",
   sla_hollowing_unsuitable: () => "This model can't be hollowed",
+  object_warning: null,
 };
 const WITH_DETAIL = new Set(['curved_top_flat_share', 'curved_shells_only', 'smooth_morph_limited', 'auto_printed_curved', 'auto_switched_flat',
   'slant_flat', 'multiplanar_auto', 'rotary_planar', 'sublayer_walls_skipped', 'atom_toolpath_note', 'may_need_support', 'settings_warning',
   'precise_seam', 'imex_mode_fallback', 'settings_warning', 'clearance_hits', 'clearance_repair_summary', 'clearance_residual_hits', 'head_profile_fallback']);
 
 export function warningText(w: EngineWarning): string | null {
+  if (w.code === 'object_warning') return w.detail ?? null;
   if (!(w.code in WARNING_TEXTS)) return `The slicer reported a warning (${w.code.replace(/_/g, ' ')})`;
   return WARNING_TEXTS[w.code]?.(w.params ?? {}) ?? null;
 }

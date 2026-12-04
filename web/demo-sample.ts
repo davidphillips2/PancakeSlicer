@@ -90,14 +90,16 @@ export async function sampleSlice(benchy: string) {
     const sha = createHash('sha256').update(upload).digest('hex');
     await call(`/api/blobs/${sha}`, { method: 'PUT', body: upload });
     const object = project.doc.objects[0], file = `${SAMPLE}.stl`;
-    const form = new FormData();
-    form.set('files', JSON.stringify([{ name: file, sha256: sha }]));
-    form.set('library', JSON.stringify({ printer, print, filaments, slots, layerHeight: answer.print.heights?.chosen ?? null,
-      project: { machine: {}, process: {}, filaments: filaments.map(() => ({})) } }));
-    form.set('plate', JSON.stringify({ objects: [{ file, name: SAMPLE, extruder: object.extruder,
-      instances: object.instances.map((i: { x: number; y: number; rotZ: number }) => ({ x: i.x, y: i.y, rot: i.rotZ, z: 0, printable: true })) }] }));
-    form.set('output', 'gcode');
-    const { id } = await (await call('/api/jobs', { method: 'POST', body: form })).json();
+    const spec = {
+      files: [{ name: file, sha256: sha }],
+      library: { printer, print, filaments, slots, layerHeight: answer.print.heights?.chosen ?? null,
+        project: { machine: {}, process: {}, filaments: filaments.map(() => ({})) } },
+      plate: { objects: [{ file, name: SAMPLE, extruder: object.extruder,
+        instances: object.instances.map((i: { x: number; y: number; rotZ: number }) => ({ x: i.x, y: i.y, rot: i.rotZ, z: 0, printable: true })) }] },
+      output: 'gcode',
+    };
+    const { id } = await (await call('/api/jobs', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(spec) })).json();
     const started = Date.now();
     let status: { state: string; error?: string; record?: { inputs?: { mode?: string } } };
     for (;;) {

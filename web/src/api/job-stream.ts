@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { responseError } from './access';
 
 export interface JobStreamEvent { type: string; data: string; seq: number }
@@ -9,7 +10,7 @@ const streams = new Map<string, Stream>();
 async function read(id: string, stream: Stream, after: number) {
   let error: unknown;
   try {
-    const r = await fetch(`/api/jobs/${encodeURIComponent(id)}/events`, { signal: stream.ctl.signal,
+    const r = await fetch(appUrl(`/api/jobs/${encodeURIComponent(id)}/events`), { signal: stream.ctl.signal,
       headers: after >= 0 ? { 'Last-Event-ID': String(after), Accept: 'text/event-stream' } : { Accept: 'text/event-stream' } });
     if (!r.ok) throw await responseError(r);
     if (!r.body || !r.headers.get('content-type')?.includes('text/event-stream')) throw new Error('Oops! Live job updates aren\'t available right now.');

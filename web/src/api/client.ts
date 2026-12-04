@@ -1,6 +1,7 @@
+import { appUrl } from '../app-url';
 import { submissionHeaders } from '../flow/submission';
-import { bootstrapAccessToken, failureCode, mutation, responseError } from './access';
-import { attachFiles, postJob } from './blobs';
+import { accessNotice, bootstrapAccessToken, failureCode, mutation, responseError } from './access';
+import { attachFiles, postJob, type SliceInput } from './blobs';
 import { readHealth } from './health';
 import { followJobStream, type JobStreamEvent } from './job-stream';
 import type { Config, JobRequest, JobStatus, ProgressEvent } from './types';
@@ -45,37 +46,20 @@ const realApi: Api = {
   mock: false,
   async submit(req, signal, onUpload) {
     if (DEMO) throw new Error(NO_ENGINE);
-    const fd = new FormData();
-    await attachFiles(fd, req.files, signal, onUpload);
-    const { printer, print } = req.library;
-    if (!printer) throw refusal('slice_refused', 'Pick a printer first to get started.');
-    if (!print) throw refusal('slice_refused', 'Pick a print profile first.');
-    fd.append('library', JSON.stringify({ ...req.library, project: req.project }));
-    if (req.plate_index !== undefined) fd.append('plate_index', String(req.plate_index));
-    if (req.plate) fd.append('plate', JSON.stringify({ ...req.plate, objects: req.plate.objects.map((o) => ({ ...o,
-      ...(o.settings ? { settings: o.settings } : {}),
-      ...(o.volumes ? { volumes: o.volumes.map((v) => v.settings ? { ...v, settings: v.settings } : v) } : {}),
-      ...(o.ranges ? { ranges: o.ranges.map((r) => ({ ...r, settings: r.settings })) } : {}) })) }));
-    if (req.project_instances) fd.append('project_instances', JSON.stringify(req.project_instances));
-    if (req.events.length) fd.append('events', JSON.stringify(req.events));
-    fd.append('output', req.output);
-    if (req.priority) fd.append('priority', req.priority);
-    if (req.project_settings) fd.append('project_settings', JSON.stringify(req.project_settings));
-    if (req.project_edits) fd.append('project_edits', JSON.stringify(req.project_edits.map((e) => 'settings' in e && e.settings ? { ...e, settings: e.settings } : e)));
-    if (req.force_planar) fd.append('force_planar', '1');
-    if (req.floating) fd.append('floating', '1');
-    if (req.allow_mixed_temperatures) fd.append('allow_mixed_temperatures', '1');
-    if (req.calib) { fd.append('calib', req.calib); fd.append('calib_params', req.calib_params ?? ''); if (req.calib_head) fd.append('calib_head', req.calib_head); }
-    if (req.preview_budget !== undefined) fd.append('budget', String(req.preview_budget));
+    const { files, library, project, preview_budget, plan_tops, ...settings } = req;
+    if (!library.printer) throw refusal('slice_refused', 'Pick a printer first to get started.');
+    if (!library.print) throw refusal('slice_refused', 'Pick a print profile first.');
+    const fd: SliceInput = { ...settings, library: { ...library, project }, budget: preview_budget };
+    await attachFiles(fd, files, signal, onUpload);
     const overlay = req.preview_budget !== undefined || !!req.plan_tops;
-    const url = req.plan_tops ? '/api/top-surfaces/plan' : req.preview_budget !== undefined ? '/api/patch-preview' : '/api/jobs';
+    const url = req.plan_tops ? appUrl('/api/top-surfaces/plan') : req.preview_budget !== undefined ? appUrl('/api/patch-preview') : appUrl('/api/jobs');
     const j = await json<{ id: string }>(await postJob(fd, url, { headers: submissionHeaders(req), retry: !overlay, signal, quiet: overlay }));
     return j.id;
   },
   status(id) {
     let pending = statusRequests.get(id);
     if (!pending) {
-      pending = fetch(`/api/jobs/${id}?request=0`).then((r) => json<JobStatus>(r)).finally(() => statusRequests.delete(id));
+      pending = fetch(appUrl(`/api/jobs/${id}?request=0`)).then((r) => json<JobStatus>(r)).finally(() => statusRequests.delete(id));
       statusRequests.set(id, pending);
     }
     return pending;
@@ -153,10 +137,10 @@ const realApi: Api = {
     };
   },
   async cancel(id) {
-    await (await mutation(`/api/jobs/${id}`, { method: 'DELETE' })).text();
+    await (await mutation(appUrl(`/api/jobs/${id}`), { method: 'DELETE' })).text();
   },
-  downloadUrl: (id) => `/api/jobs/${id}/download`,
-  movesUrl: (id) => `/api/jobs/${id}/moves`,
+  downloadUrl: (id) => appUrl(`/api/jobs/${id}/download`),
+  movesUrl: (id) => appUrl(`/api/jobs/${id}/moves`),
 };
 
 
@@ -206,12 +190,14 @@ function guardedApi(api: Api): Api {
 }
 
 export async function connect(timeoutMs = 1500): Promise<Api> {
-  bootstrapAccessToken();
+  await bootstrapAccessToken();
   try {
     const r = await readHealth(timeoutMs);
     const type = r.headers.get('content-type') ?? '';
     if (r.ok && type.includes('json')) {
-      applyHealth(await r.json() as { artifact_manifest?: SurfaceArtifactManifest });
+      const health = await r.json() as { artifact_manifest?: SurfaceArtifactManifest; access_required?: boolean };
+      applyHealth(health);
+      if (health.access_required) accessNotice({ status: 401, message: 'Access token needed.' });
       return guardedApi(realApi);
     }
   } catch {

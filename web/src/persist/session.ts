@@ -79,8 +79,7 @@ export async function decode(doc: StoredDoc, get: (key: string) => Promise<Blob 
     const main = String((native.entry.volumes as { file: string }[])[native.main].file);
     if (o.source === o.native.files[main] && !meshes.has(o.source)) meshes.set(o.source, await explode!.nativeGeometry(native));
   }
-  const simplify = (o: StoredObject) => !o.native && o.simplification?.kept !== 'original' &&
-    (!!o.simplification || !Object.values(o.paint ?? {}).some(Boolean) && !o.volumes?.some((v) => Object.values(v.paint ?? {}).some(Boolean)));
+  const simplify = (o: StoredObject) => !o.native && o.simplification?.kept === 'simplified';
   const meshKey = (o: StoredObject) => o.native ? o.source : `${o.source}/${simplify(o) ? 'simplified' : 'original'}`;
   const loadStoredMesh: (file: File, progress?: (pct: number) => void, simplify?: boolean) => Promise<THREE.BufferGeometry> = loadMesh;
   for (const o of all)
@@ -91,7 +90,7 @@ export async function decode(doc: StoredDoc, get: (key: string) => Promise<Blob 
     const source = blobs.get(o.source) as File;
     const native = natives.get(stored);
     if (!o.project) return { ...o, native, source, geometry: meshes.get(meshKey(stored))!,
-      simplification: meshes.get(meshKey(stored))!.userData.simplification ?? o.simplification,
+      simplification: simplify(stored) ? meshes.get(meshKey(stored))!.userData.simplification : o.simplification,
       ...(volumes ? { volumes: volumes.map((v) => {
         const geometry = v.native !== undefined && explode ? explode.markPristine(explode.rawArrays(v.geometry.position, v.geometry.index))
           : volumeGeometry(v.geometry.position, v.geometry.index, v.geometry.normal);

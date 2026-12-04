@@ -27,12 +27,18 @@ func sendHTTP(ctx context.Context, u *upload) (string, error) {
 		return "", err
 	}
 	h := &hostSession{client: client, printer: p, secret: u.secret}
-	probe := map[string]string{"prusalink": "/api/version", "octoprint": "/api/version", "moonraker": "/server/info"}[p.Kind]
-	if err := h.preflight(ctx, base.JoinPath(probe).String()); err != nil {
-		return "", err
+	if p.Kind == "repetier" {
+		if err := repetierProbe(ctx, h, base); err != nil {
+			return "", err
+		}
+	} else {
+		probe := map[string]string{"prusalink": "/api/version", "octoprint": "/api/version", "moonraker": "/server/info"}[p.Kind]
+		if err := h.preflight(ctx, base.JoinPath(probe).String()); err != nil {
+			return "", err
+		}
 	}
 	build := func() (*http.Request, error) {
-		body := progressReader{io.LimitReader(u.file, u.size), u.progress}
+		body := progressReader{io.NewSectionReader(u.file, 0, u.size), u.progress}
 		switch p.Kind {
 		case "prusalink":
 			req, err := http.NewRequestWithContext(ctx, "PUT", base.JoinPath("api/v1/files", p.Storage, u.filename).String(), body)
@@ -48,6 +54,8 @@ func sendHTTP(ctx context.Context, u *upload) (string, error) {
 			return req, nil
 		case "octoprint":
 			return multipartUpload(ctx, base.JoinPath("api/files/local").String(), "file", u.filename, u.size, body, [][2]string{{"print", fmt.Sprint(u.start)}})
+		case "repetier":
+			return repetierUpload(ctx, base, u, body)
 		default:
 			return multipartUpload(ctx, base.JoinPath("server/files/upload").String(), "file", u.filename, u.size, body, [][2]string{{"root", "gcodes"}, {"print", fmt.Sprint(u.start)}})
 		}
@@ -68,22 +76,31 @@ func sendHTTP(ctx context.Context, u *upload) (string, error) {
 		if h.digest = parseDigest(resp.Header.Get("WWW-Authenticate")); h.digest == nil {
 			return "", &connError{"access_code", "The printer requested an unsupported login method—try switching authorization to API key."}
 		}
-		if _, err := u.file.Seek(0, io.SeekStart); err != nil {
-			return "", err
-		}
 		u.progress.Store(0)
 	}
 	defer resp.Body.Close()
-	answer := printerMessage(resp)
 	switch {
 	case resp.StatusCode == 401 || resp.StatusCode == 403:
 		return "", credentialsRejected(p)
 	case resp.StatusCode == 409:
-		return "", &connError{"busy", fmt.Sprintf("The printer couldn't accept the file because it's currently busy printing or the file is locked%s.", answer)}
+		return "", &connError{"busy", fmt.Sprintf("The printer couldn't accept the file because it's currently busy printing or the file is locked%s.", printerMessage(resp))}
 	case resp.StatusCode == 413:
 		return "", &connError{"storage", "Oops! The print file is too large for the printer's onboard storage."}
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
-		return "", fmt.Errorf("The printer returned HTTP %d%s", resp.StatusCode, answer)
+		return "", fmt.Errorf("The printer returned HTTP %d%s", resp.StatusCode, printerMessage(resp))
+	}
+	if u.start && p.Kind == "moonraker" {
+		var reply struct {
+			Started bool `json:"print_started"`
+			Queued  bool `json:"print_queued"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&reply); err != nil || !reply.Started {
+			u.outcome = "unconfirmed"
+			if reply.Queued {
+				return u.placed() + " and queued the print.", nil
+			}
+			return u.placed() + ", though " + p.Name + " hasn't said it started printing yet—check its screen before sending again.", nil
+		}
 	}
 	if u.start {
 		return "Uploaded " + u.filename + " to " + p.Name + " and started printing.", nil
@@ -92,7 +109,7 @@ func sendHTTP(ctx context.Context, u *upload) (string, error) {
 }
 
 func credentialsRejected(*PrinterConfig) error {
-	return &connError{"access_code", "The printer rejected your login—double-check your API key or password in Connection settings."}
+	return &connError{"access_code", "Oops! The printer rejected your login—check your API key or password in Connection settings."}
 }
 
 func hostClient(ctx context.Context, p *PrinterConfig, base *url.URL) (*http.Client, error) {
@@ -124,6 +141,36 @@ func hostClient(ctx context.Context, p *PrinterConfig, base *url.URL) (*http.Cli
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return client, nil
+}
+
+func moonrakerAnswers(ctx context.Context, p *PrinterConfig, base *url.URL) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	client, err := hostClient(ctx, p, base)
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", base.JoinPath("server/info").String(), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		return true
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return false
+	}
+	var info struct {
+		Result *struct {
+			Klippy *string `json:"klippy_state"`
+		} `json:"result"`
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&info) == nil && info.Result != nil && info.Result.Klippy != nil
 }
 
 func limitSendBuffer(conn net.Conn) {

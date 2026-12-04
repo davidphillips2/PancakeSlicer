@@ -6,6 +6,7 @@
 #include <boost/nowide/fstream.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cctype>
@@ -13,6 +14,9 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <limits>
+#include <system_error>
+#include "Exception.hpp"
 #include "PrintConfig.hpp"
 #include "Utils.hpp"
 
@@ -50,6 +54,13 @@ void GCodeReader::apply_config(const DynamicPrintConfig &config)
     m_config                   = std::move(applied);
 }
 
+static float checked_gcode_float(double value, std::errc error = {})
+{
+    if (error != std::errc() || !std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+        throw RuntimeError("G-code numeric parameter is non-finite or out of range.");
+    return float(value);
+}
+
 const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, GCodeLine &gline, std::pair<const char*, const char*> &command)
 {
     PROFILE_FUNC();
@@ -81,11 +92,11 @@ const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, G
                 break;
             }
             if (axis != NUM_AXES_WITH_UNKNOWN) {
-                double v;
+                double v = 0.;
                 auto [pend, ec] = fast_float::from_chars(++ c, end, v);
                 if (pend != c && is_end_of_word(*pend)) {
                     if (axis != UNKNOWN_AXIS)
-	                    gline.m_axis[int(axis)] = float(v);
+                        gline.m_axis[int(axis)] = checked_gcode_float(v, ec);
                     gline.m_mask |= 1 << int(axis);
                     c = pend;
                 } else
@@ -134,6 +145,8 @@ template<typename ParseLineCallback, typename LineEndCallback>
 bool GCodeReader::parse_file_raw_internal(const std::string &filename, ParseLineCallback parse_line_callback, LineEndCallback line_end_callback)
 {
     FilePtr in{ boost::nowide::fopen(filename.c_str(), "rb") };
+    if (in.f == nullptr)
+        return false;
 
     std::vector<char> buffer(65536 * 10, 0);
     std::string gcode_line;
@@ -190,7 +203,7 @@ bool GCodeReader::parse_file_internal(const std::string &filename, ParseLineCall
 
             const char* begin_new = begin;
             begin_new = skip_whitespaces(begin_new);
-            if (std::toupper(*begin_new) == 'N')
+            if (std::toupper(static_cast<unsigned char>(*begin_new)) == 'N')
                 begin_new = skip_word(begin_new);
             begin_new = skip_whitespaces(begin_new);
             this->parse_line(begin_new, end, gline, parse_line_callback);
@@ -265,12 +278,13 @@ std::string_view GCodeReader::GCodeLine::axis_pos(char axis) const
 
 bool GCodeReader::GCodeLine::has_value(std::string_view axis_pos, float &value)
 {
-    if (const char *c = axis_pos.data(); c) {
+    if (axis_pos.size() > 1) {
         double v = 0.;
+        const char *c = axis_pos.data() + 1;
         const char *end = axis_pos.data() + axis_pos.size();
-        auto [pend, ec] = fast_float::from_chars(++ c, end, v);
-        if (pend != c && is_end_of_word(*pend)) {
-            value = float(v);
+        auto [pend, ec] = fast_float::from_chars(c, end, v);
+        if (pend != c && (pend == end || is_end_of_word(*pend))) {
+            value = checked_gcode_float(v, ec);
             return true;
         }
     }
@@ -290,8 +304,8 @@ bool GCodeReader::GCodeLine::has_value(char axis, float &value) const
         if (*c == axis) {
             char   *pend = nullptr;
             double  v = strtod(++ c, &pend);
-            if (pend != nullptr && is_end_of_word(*pend)) {
-                value = float(v);
+            if (pend != c && is_end_of_word(*pend)) {
+                value = checked_gcode_float(v);
                 return true;
             }
         }

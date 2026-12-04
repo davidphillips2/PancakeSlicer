@@ -13,7 +13,8 @@ import { devBuildSwitch } from './dev-build-switch.ts';
 import { devServiceWorkerReset } from './dev-sw-reset.ts';
 import { fileURLToPath } from 'node:url';
 
-export default defineConfig(({ mode }) => ({
+export default defineConfig(({ mode, command }) => ({
+  base: command === 'build' ? './' : '/',
   plugins: [...(mode === 'demo' ? [demoBuild()] : []), devServiceWorkerReset(), devCompression(), devBuildSwitch(), devStartup(), buildStartup(), react(), orcaAssets(), optionAssets(), bambuChecks(), bundleReport(), licenceNotices(), ...(mode === 'demo' ? [] : [buildCompression()])],
   worker: { format: 'es', plugins: () => [...(mode === 'demo' ? [demoBuild()] : []), optionAssets(false), licenceNotices(false)] },
   server: {
@@ -23,7 +24,13 @@ export default defineConfig(({ mode }) => ({
     allowedHosts: [],
     fs: { allow: [fileURLToPath(new URL('.', import.meta.url)), fileURLToPath(new URL('../server/method_capabilities.json', import.meta.url))] },
     proxy: {
-      '/api': { target: process.env.ORCA_API ?? 'http://127.0.0.1:20198', changeOrigin: true },
+      '/api': {
+        target: process.env.ORCA_API ?? 'http://127.0.0.1:20198', changeOrigin: true,
+        configure: (proxy, options) => proxy.on('proxyReq', (proxyReq, req) => {
+          const origin = req.headers.origin;
+          if (origin && URL.canParse(origin) && new URL(origin).host === req.headers.host) proxyReq.setHeader('origin', new URL(String(options.target)).origin);
+        }),
+      },
     },
   },
   build: {

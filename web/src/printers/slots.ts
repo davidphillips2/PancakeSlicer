@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { useEffect, useState } from 'react';
 import { mutation, responseError } from '../api/access';
 import { useStore, type State } from '../state/store';
@@ -52,7 +53,7 @@ export function materialNote(trayType: string, name: string, filamentType: strin
   return mismatch(trayType, filamentType) ? `Hmm, your printer says that's ${trayType}, while ${name} is ${filamentType}.` : null;
 }
 
-const path = (printer: string, slot = '') => `/api/printer-slots/${encodeURIComponent(printer)}${slot && `/${encodeURIComponent(slot)}`}`;
+const path = (printer: string, slot = '') => appUrl(`/api/printer-slots/${encodeURIComponent(printer)}${slot && `/${encodeURIComponent(slot)}`}`);
 
 export async function readPrinterSlots(printer: string): Promise<PrinterSlots> {
   const r = await fetch(path(printer));

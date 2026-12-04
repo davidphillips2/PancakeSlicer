@@ -16,7 +16,6 @@ import type { CalibrationRow } from './ownership';
 import { MenuButton } from '../components/Menu';
 import { NozzleSize } from './NozzleSize';
 import { BuildPlateField } from './SetupRows';
-import { MIXED_SIZES } from './record-edits';
 import { acknowledgeProfileSave, type ProfileSave } from './project-draft';
 import { requestPreset } from '../components/PresetCombo';
 import { sameValue } from '../state/value-equality';
@@ -82,7 +81,7 @@ export function ProfileEditor({type, name, draft, update, onBack, onClose, onSav
   useEffect(() => {onSavingChange?.(saving);}, [saving]);
   useEffect(() => () => {if (m.get().value === 'saving' || m.get().value === 'renaming') onSavingChange?.(false);}, []);
   const latest = useRef<ProfileDraft>({values, baseline, origin: draft?.origin ?? source, printer: draft?.printer ?? ownerPrinter, staged:draft?.staged}); latest.current = {values, baseline, origin: draft?.origin ?? source, printer: draft?.printer ?? ownerPrinter, staged:draft?.staged,scales:draft?.scales,printOverrides:draft?.printOverrides,speedModel:draft?.speedModel,speedOverrides:draft?.speedOverrides,cleared:draft?.cleared,locked:draft?.locked};
-  const set = useCallback((k: string, value: ConfigValue) => { const current = latest.current; update(key, {...current, values: {...current.values, [k]: value}}); }, [key, update]);
+  const set = useCallback((k: string, value: ConfigValue) => { const current = latest.current, next = {...current, values: {...current.values, [k]: value}}; latest.current = next; update(key, next); }, [key, update]);
   const reset = useCallback((k: string) => { const current = latest.current; const next = {...current.values}; if (current.baseline[k] === undefined) delete next[k]; else next[k] = current.baseline[k]; update(key, {...current, values: next}); }, [key, update]);
   const resetToBase = useCallback((k: string) => { const current = latest.current, next = {...current.values}, below = valueBelow(resolved.layers[k], 'record');
     if (below === undefined) delete next[k]; else next[k] = below;
@@ -300,8 +299,7 @@ export function ProfileEditor({type, name, draft, update, onBack, onClose, onSav
     catch (e) {m.send({type: 'RENAME_FAIL', request, error: e instanceof Error ? e.message : String(e)});}
   };
   if (type === 'filament' && scopeSnap.context.side && resolved.record) return <PrinterValuesEditor filament={resolved.record.id} side={scopeSnap.context.side} profileName={profileName} onClose={onClose}/>;
-  const mixedSizes = type === 'machine' && new Set((source as PrinterRecord | undefined)?.nozzles.map((n) => n.diameter) ?? []).size > 1;
-  if (resolved.record && resolved.error && resolved.state !== 'failed') return <DetailPane label={`Edit ${profileName}`} error={problem ?? (mixedSizes ? MIXED_SIZES : resolved.error)}
+  if (resolved.record && resolved.error && resolved.state !== 'failed') return <DetailPane label={`Edit ${profileName}`} error={problem ?? resolved.error}
     identity={<span className="pf-editor-name"><strong>{profileName}</strong></span>} summary={null}
     controls={type === 'machine' && source ? <NozzleSize printerId={source.id} disabled={!ready}/> : null}>
     {!problem && !/^Pick a printer/.test(resolved.error) && <p className="opt-note">{type === 'machine' ? 'Tweak the nozzles above to settings your printer can slice with — the rest of its settings will pop back up once they resolve.' : 'Its settings will pop right back once the service can resolve them.'}</p>}
@@ -313,7 +311,7 @@ export function ProfileEditor({type, name, draft, update, onBack, onClose, onSav
         onKeyDown={e => {if (e.key === 'Enter') {e.preventDefault(); void commitName();} else if (e.key === 'Escape' && snap.value === 'naming') {e.preventDefault(); e.stopPropagation(); m.send({type: 'CANCEL'});}}}/>
         : <span className="pf-editor-name"><strong onClick={renamable ? startRename : undefined} data-renamable={renamable || undefined}>{profileName}</strong>{dynamic && <DynamicBadge/>}{renamable && <button type="button" className="reset-icon pf-rename" aria-label="Rename" disabled={saving} onClick={startRename}><Glyph name="edit" size={14}/></button>}</span>}</>}
     summary={nameError ? <div className="pf-editor-summary pf-name-error" id={`${key}-name-error`} role="alert">{nameError}</div> : <div className="pf-editor-summary">{type === 'process' ? autoPreferences(source) : profileSummary(type, values)}{draft?.staged && <><Sep/>Includes project changes</>}</div>}
-    controls={<>{type === 'machine' && source && <NozzleSize printerId={source.id} disabled={saving || dirty || !ready}/>}{type === 'machine' && source && <BuildPlateField printerId={source.id} disabled={saving || !ready}/>}{(dirty || saving) && (newName !== null ? <span className="pf-save-as"><input className="text" autoFocus aria-label="New profile name" value={newName} disabled={saving}
+    controls={<>{type === 'machine' && source && <NozzleSize printerId={source.id} disabled={saving || dirty || !ready}/>}{type === 'machine' && source && <BuildPlateField printerId={source.id} disabled={saving || !ready} draft={draftProfile?.setup}/>}{(dirty || saving) && (newName !== null ? <span className="pf-save-as"><input className="text" autoFocus aria-label="New profile name" value={newName} disabled={saving}
           onChange={e => {setNewName(e.target.value); setError(null);}} onKeyDown={e => {if (e.key === 'Enter') {e.preventDefault(); void save(newName);} else if (e.key === 'Escape') {e.preventDefault(); e.stopPropagation(); setNewName(null);}}}/>
           <button type="button" className="btn-ghost" disabled={saving} onClick={() => setNewName(null)}>Cancel</button>
           <button type="button" className="btn primary" disabled={saving || !newName.trim()} onClick={() => void save(newName)}>{saving ? 'Saving…' : 'Create'}</button></span>

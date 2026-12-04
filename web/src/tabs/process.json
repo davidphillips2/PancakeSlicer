@@ -2003,6 +2003,8 @@
             "sparse_infill_density",
             "fill_multiline",
             "sparse_infill_pattern",
+            "z_rivets",
+            "z_rivet_span",
             "tpms_adaptive",
             "tpms_interior_density",
             "tpms_adaptive_gradient",
@@ -2061,6 +2063,24 @@
               "source": "src/slic3r/GUI/Tab.cpp:3031",
               "modes": {
                 "sparse_infill_pattern": "Simple"
+              }
+            },
+            {
+              "options": [
+                "z_rivets"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "z_rivets": "Simple"
+              }
+            },
+            {
+              "options": [
+                "z_rivet_span"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "z_rivet_span": "Advanced"
               }
             },
             {
@@ -4976,6 +4996,8 @@
     "sparse_infill_density": "Simple",
     "fill_multiline": "Simple",
     "sparse_infill_pattern": "Simple",
+    "z_rivets": "Simple",
+    "z_rivet_span": "Advanced",
     "tpms_adaptive": "Advanced",
     "tpms_interior_density": "Advanced",
     "tpms_adaptive_gradient": "Advanced",
@@ -8690,7 +8712,7 @@
       "options": [
         "wave_overhangs"
       ],
-      "condition": "(nonplanar_mode != \"off\") && (wall_loops > 0)",
+      "condition": "(nonplanar_mode != \"smooth_morph\") && (wall_loops > 0)",
       "effect": "enabled",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:826",
       "condition_source": "wave_allowed && have_perimeters"
@@ -8699,7 +8721,7 @@
       "options": [
         "support_remaining_areas_after_wave_overhangs"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8708,7 +8730,7 @@
       "options": [
         "wave_overhangs_instead_of_bridges"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8717,7 +8739,7 @@
       "options": [
         "wave_overhang_pattern"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8726,7 +8748,7 @@
       "options": [
         "wave_overhang_line_spacing"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8735,7 +8757,7 @@
       "options": [
         "wave_overhang_flow_mm3_per_mm"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8744,7 +8766,7 @@
       "options": [
         "wave_overhang_outer_perimeters"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8753,7 +8775,7 @@
       "options": [
         "wave_overhang_print_speed"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8762,7 +8784,7 @@
       "options": [
         "wave_overhang_perimeter_speed"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8771,7 +8793,7 @@
       "options": [
         "wave_overhang_floor_layers"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8780,7 +8802,7 @@
       "options": [
         "wave_overhang_floor_use_hilbert"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
@@ -8789,10 +8811,19 @@
       "options": [
         "wave_overhang_floor_print_speed"
       ],
-      "condition": "((nonplanar_mode != \"off\") && (wall_loops > 0) && wave_overhangs)",
+      "condition": "((nonplanar_mode != \"smooth_morph\") && (wall_loops > 0) && wave_overhangs)",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:828",
       "condition_source": "have_waves"
+    },
+    {
+      "options": [
+        "z_rivet_span"
+      ],
+      "condition": "(z_rivets)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "z_rivets"
     }
   ],
   "source_counts": [

@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import type { Config } from '../api/types';
 import { getState, setState, subscribeStore, type State } from '../state/store';
 import { patchServiceSession, serviceSessionSnapshot, sessionDocument, sessionSettled } from './service-session';
@@ -86,7 +87,7 @@ export function watchBlankSetup(blank: () => boolean): void {
     const revision = Number((JSON.parse(data || '{}') as { revision?: unknown }).revision);
     void writing.then(() => {
       if (Number.isSafeInteger(revision) && revision <= serviceSessionSnapshot().revision) return adopt(sessionDocument().blankSetup as BlankSetup | undefined);
-      return serviceJson<{ document: { blankSetup?: BlankSetup } }>('/api/session').then((r) => adopt(r?.document.blankSetup ?? null));
+      return serviceJson<{ document: { blankSetup?: BlankSetup } }>(appUrl('/api/session')).then((r) => adopt(r?.document.blankSetup ?? null));
     }).catch(() => {});
   });
   let last = setupOf(getState());

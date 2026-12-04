@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import * as THREE from 'three';
 import { unzip, strFromU8 } from 'fflate';
 import type { Config } from '../api/types';
@@ -7,7 +8,7 @@ import type { PlateJson } from '../api/types';
 import { instanceBox, instanceMatrix, setNativePlate } from './geometry';
 import { archivePainting, paintJson, type PaintKind } from './paint';
 import { appendLibrary } from '../slice-input';
-import { attachFiles, postJob } from '../api/blobs';
+import { attachFiles, postJob, type SliceInput } from '../api/blobs';
 
 type Json = Record<string, unknown>;
 type Rows = number[][];
@@ -114,8 +115,8 @@ function volumeType(v: Json): { type: VolumeType; seamMode?: SeamMode } {
 
 export async function explodeProject(file: File): Promise<{ settings: Config; plates: { index: number; name: string; settings: Config; locked?: boolean; objects: PlateObject[]; events: LayerEvent[] }[] }> {
   const s = getState();
-  const fd = new FormData();
-  fd.append('operation', 'explode');
+  const fd = {} as SliceInput;
+  fd.operation = 'explode';
   await attachFiles(fd, [{ name: file.name, blob: file }]);
   appendLibrary(fd, s);
   const response = await postJob(fd);
@@ -128,7 +129,7 @@ export async function explodeProject(file: File): Promise<{ settings: Config; pl
     const objects = (record.objects ?? []) as Json[];
     const files: Record<string, Blob> = {};
     await Promise.all(objects.flatMap((o) => (o.volumes as Json[]).map(async (v) => {
-      const r = await fetch(`/api/jobs/${id}/exploded/${encodeURIComponent(String(v.file))}`);
+      const r = await fetch(appUrl(`/api/jobs/${id}/exploded/${encodeURIComponent(String(v.file))}`));
       if (!r.ok) throw await responseError(r);
       files[String(v.file)] = new File([await r.blob()], String(v.file));
     })));

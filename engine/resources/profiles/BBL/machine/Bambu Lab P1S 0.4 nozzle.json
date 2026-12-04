@@ -241,5 +241,6 @@
         "Bambu Lab H2C 0.4 nozzle",
         "Bambu Lab X2D 0.4 nozzle",
         "Bambu Lab A2L 0.4 nozzle"
-    ]
+    ],
+    "support_air_filtration": "1"
 }

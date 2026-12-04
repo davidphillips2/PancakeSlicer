@@ -97,15 +97,15 @@ export function useStandardData(): PreviewData | null {
 
 async function standardRequest() {
   const req = await jobRequest(getState());
-  const flat = { nonplanar_mode: jobValue('nonplanar_mode', 'off'), zaa_enabled: false };
+  const flat = { nonplanar_mode: jobValue('nonplanar_mode', 'off'), zaa_enabled: false, wave_overhangs: false };
   return {
     ...req,
     project: { ...req.project, process: { ...req.project.process, ...flat } },
     plate: req.plate && { objects: req.plate.objects.map((o) => {
-      const { nonplanar_mode: _, ...rest } = o.settings ?? {};
-      return { ...o, settings: { ...rest, zaa_enabled: '0' } };
+      const { nonplanar_mode: _, wave_overhangs: _w, ...rest } = o.settings ?? {};
+      return { ...o, settings: { ...rest, zaa_enabled: '0', wave_overhangs: '0' } };
     }) },
-    project_settings: req.plate ? undefined : { zaa_enabled: false },
+    project_settings: req.plate ? undefined : { zaa_enabled: false, wave_overhangs: false },
     force_planar: true,
     output: 'gcode' as const,
     priority: 'low' as const,

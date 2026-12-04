@@ -94,22 +94,22 @@ static ExtrusionPaths straight_path(const std::vector<double> &xs)
     return {path};
 }
 
-TEST_CASE("Scarf ramp ends on the next loop vertex instead of leaving a short stub", "[ExtrusionEntity]")
+TEST_CASE("Scarf ramp avoids short flat segments at the top of the slope", "[ExtrusionEntity]")
 {
     using Catch::Matchers::WithinAbs;
     const double slope_length = 20.;
     const double max_segment  = scale_(slope_length / 10);
 
-    SECTION("a 0.09 mm remainder extends the ramp to the vertex") {
+    SECTION("a short collinear remainder merges into the following flat segment") {
         ExtrusionPaths     paths = straight_path({0., 5., 10., 15., 20.09, 25., 30.});
         ExtrusionLoopSloped loop(paths, 0., slope_length, max_segment, 0.);
         REQUIRE(loop.starts.size() == 1);
         REQUIRE(loop.ends.size() == 1);
         REQUIRE(loop.paths.size() == 1);
-        CHECK_THAT(unscale_(loop.starts.front().polyline.last_point().x()), WithinAbs(20.09, 1e-3));
-        CHECK_THAT(unscale_(loop.ends.front().polyline.last_point().x()), WithinAbs(20.09, 1e-3));
-        CHECK_THAT(unscale_(loop.paths.front().polyline.first_point().x()), WithinAbs(20.09, 1e-3));
-        CHECK_THAT(unscale_(loop.paths.front().polyline.lines().front().length()), WithinAbs(4.91, 1e-3));
+        CHECK_THAT(unscale_(loop.starts.front().polyline.last_point().x()), WithinAbs(20., 1e-3));
+        CHECK_THAT(unscale_(loop.ends.front().polyline.last_point().x()), WithinAbs(20., 1e-3));
+        CHECK_THAT(unscale_(loop.paths.front().polyline.first_point().x()), WithinAbs(20., 1e-3));
+        CHECK_THAT(unscale_(loop.paths.front().polyline.lines().front().length()), WithinAbs(5., 1e-3));
     }
 
     SECTION("a remainder longer than half a step keeps the exact scarf length") {

@@ -156,6 +156,7 @@ public:
     double      smaller_width_ext_mm3_per_mm()   const { return m_ext_mm3_per_mm_smaller_width; }
     Polygons    lower_slices_polygons() const { return m_lower_slices_polygons; }
     ExPolygons  printable_slices(const ExPolygons &slices) const;
+    bool        outer_walls_first_for_brim() const;
 
 private:
     std::vector<Polygons>     generate_lower_polygons_series(float width);
@@ -174,6 +175,8 @@ private:
     Polygons    m_lower_slices_polygons;
     size_t      m_island_loops_begin = 0;
 };
+
+bool brim_puts_outer_walls_first(BrimType brim_type, double brim_width);
 
 }
 

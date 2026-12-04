@@ -1,7 +1,7 @@
 package main
 
 import (
-	"cmp"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +13,6 @@ import (
 	"log"
 	"math"
 	"mime"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -21,18 +20,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/OrcaSlicer/OrcaSlicer/server/resolve"
 )
 
 type Server struct {
 	cfg           Config
+	tokens        *tokenStore
+	compatJobs    sync.Map
 	jobs          *JobManager
 	catalog       *resolve.Catalog
 	library       *libraryStore
@@ -43,10 +42,26 @@ type Server struct {
 	fonts         []byte
 	fontsErr      error
 	filamentSlots *filamentSlotStore
+	userHeadsMu   sync.Mutex
 }
 
 func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handler {
 	s := &Server{cfg: c, jobs: jobs, catalog: catalog, library: &libraryStore{dir: c.DataDir}, sends: NewSendManager(c.PrinterStore), filamentSlots: newFilamentSlotStore(filepath.Join(c.DataDir, "printers"))}
+	var err error
+	s.tokens, err = newTokenStore(c.DataDir)
+	if err == nil && c.BearerToken != "" {
+		if os.Getenv("ORCA_DESKTOP_READY_NONCE") != "" || c.LocalRun {
+			s.tokens.addEphemeral("local service", c.BearerToken, []string{"admin"})
+		} else {
+			s.tokens.addConfigured(c.BearerToken)
+		}
+	}
+	if err != nil {
+		log.Printf("token store: %v", err)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fail(w, 503, "http_internal", "Token storage is unavailable.")
+		})
+	}
 	s.library.swap, s.library.catalog = catalog.Swap, catalog
 	s.library.extruders = func(variant string) int {
 		if v := catalog.VariantByID(variant); v != nil {
@@ -65,8 +80,7 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	}
 	s.reconcileStoredConnections("startup")
 	desktopReadyNonce := os.Getenv("ORCA_DESKTOP_READY_NONCE")
-	healthProbe := newEngineHealth(c)
-	jobs.cfg.NativeHealth = healthProbe
+	healthProbe := jobs.cfg.NativeHealth
 	mux := http.NewServeMux()
 	workspace := &workspaceStore{root: filepath.Join(c.DataDir, "workspace")}
 	workspace.register(mux)
@@ -74,6 +88,9 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	s.versionRoutes(mux)
 	s.blobs = &blobStore{root: filepath.Join(c.DataDir, "blobs"), limit: blobCacheBytes}
 	s.blobs.register(mux, c.MaxUploadSize)
+	s.tokenRoutes(mux)
+	s.v1Routes(mux)
+	mux.Handle(compatPrefix, s.compatHandler())
 	mux.HandleFunc("POST /api/imports/url", s.importFromURL)
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		q, n := jobs.Counts()
@@ -83,6 +100,8 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		health["status"], health["queued"], health["running"] = "ok", q, n
+		w.Header().Set("Cache-Control", "no-store")
+		health["access_required"] = s.tokens.required() && s.tokens.identify(r) == nil
 		health["library_schema"] = schemas.Library
 		health["workspace_schema"] = schemas.Workspace
 		health["server_revision"] = buildAbout(c).Revision
@@ -96,6 +115,8 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	mux.HandleFunc("GET /api/about", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, buildAbout(c))
 	})
+	mux.HandleFunc("POST /api/access", s.saveAccess)
+	mux.HandleFunc("DELETE /api/access", s.forgetAccess)
 	mux.HandleFunc("POST /api/jobs", s.createJob)
 	mux.HandleFunc("POST /api/patch-preview", s.createJob)
 	mux.HandleFunc("POST /api/top-surfaces", s.topSurfaces)
@@ -149,61 +170,70 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "unknown_api_endpoint") })
 	mux.HandleFunc("GET /api/boot", s.getBoot)
 	mux.HandleFunc("POST /api/slot-offer", s.postSlotOffer)
-	mux.Handle("/", spaFiles(c.StaticDir, c.Resources, s.bootScript))
+	mux.Handle("/", spaFiles(c.StaticDir, c.Resources, s.indexPage))
 	if c.Metrics {
 		mux.HandleFunc("GET /metrics", s.metrics)
 	}
-	return gzipJSON(s.middleware(revalidate(mux)))
+	return underBasePath(c.BasePath, gzipJSON(s.middleware(revalidate(mux))))
+}
+
+func underBasePath(base string, next http.Handler) http.Handler {
+	base = "/" + strings.Trim(base, "/")
+	if base == "/" {
+		return next
+	}
+	strip := http.StripPrefix(base, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == base:
+			target := base + "/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusPermanentRedirect)
+		case strings.HasPrefix(r.URL.Path, base+"/"):
+			strip.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), cookiePathKey{}, base+"/")))
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+type cookiePathKey struct{}
+
+func requestCookiePath(r *http.Request) string {
+	if p, _ := r.Context().Value(cookiePathKey{}).(string); p != "" {
+		return p
+	}
+	return "/"
+}
+
+func pageBase(p string) string {
+	clean := path.Clean("/" + p)
+	if strings.HasSuffix(p, "/") && clean != "/" {
+		clean += "/"
+	}
+	if depth := strings.Count(clean, "/") - 1; depth > 0 {
+		return strings.Repeat("../", depth)
+	}
+	return "./"
+}
+
+func (s *Server) indexPage(r *http.Request, page []byte) []byte {
+	if script := s.bootScript(r); script != nil {
+		page = withBoot(page, script)
+	}
+	return bytes.Replace(page, []byte("<head>"), []byte(`<head><base href="`+pageBase(r.URL.EscapedPath())+`">`), 1)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
+	if status >= 400 && versionedResponse(w) {
+		writeProblem(w, status, value)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(value)
-}
-
-func jobUsedSlots(r *http.Request, slots int, sent []int) ([]int, error) {
-	if plate := r.FormValue("plate"); plate != "" {
-		used, err := resolve.PlateUsedSlots([]byte(plate), slots)
-		if err != nil {
-			return nil, errors.New("The plate needs at least one model on it.")
-		}
-		return used, nil
-	}
-	var files []struct {
-		Name string `json:"name"`
-	}
-	json.Unmarshal([]byte(r.FormValue("files")), &files)
-	if len(files) > 0 && strings.EqualFold(filepath.Ext(files[0].Name), ".3mf") {
-		if len(sent) > 0 && !slices.ContainsFunc(sent, func(n int) bool { return n < 1 || n > slots }) {
-			return sent, nil
-		}
-		all := make([]int, slots)
-		for i := range all {
-			all[i] = i + 1
-		}
-		return all, nil
-	}
-	return []int{1}, nil
-}
-
-func (s *Server) jobPlateSettings(r *http.Request) []byte {
-	if plate := r.FormValue("plate"); plate != "" {
-		return []byte(plate)
-	}
-	var files []struct {
-		Name   string `json:"name"`
-		SHA256 string `json:"sha256"`
-	}
-	json.Unmarshal([]byte(r.FormValue("files")), &files)
-	if len(files) == 0 || !strings.EqualFold(filepath.Ext(files[0].Name), ".3mf") || !blobDigest.MatchString(files[0].SHA256) {
-		return nil
-	}
-	data, err := os.ReadFile(s.blobs.path(files[0].SHA256))
-	if err != nil {
-		return nil
-	}
-	return archivePlate(data)
 }
 
 func presetDisplayName(name string) string {
@@ -238,571 +268,29 @@ func (b *uploadBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
-	key, err := submissionKey(r.URL.Path, r.Header.Get("Idempotency-Key"))
-	if err != nil {
-		fail(w, 400, "http_invalid", err.Error())
-		return
+func (s *Server) ownsJob(r *http.Request, j *Job) bool {
+	if j == nil || !s.tokens.required() {
+		return true
 	}
-	existing, finish, err := s.jobs.reserve(r.Context(), key)
-	if err != nil {
-		fail(w, 408, "http_timeout", err.Error())
-		return
+	t := requestToken(r)
+	if t == nil {
+		t = s.tokens.identify(r)
 	}
-	if existing != nil {
-		w.Header().Set("Location", "/api/jobs/"+existing.ID)
-		writeJSON(w, 202, existing.View())
-		return
-	}
-	var accepted *Job
-	defer func() { finish(accepted) }()
-	j, err := s.jobs.NewJob(s.clientIP(r))
-	if err != nil {
-		admissionFailure(w, err)
-		return
-	}
-	j.IdempotencyKey = key
-	started := false
-	defer func() {
-		if started {
-			accepted = j
-		}
-		s.jobs.releaseUpload(j)
-		if !started {
-			os.RemoveAll(j.Dir)
-		}
-	}()
-
-	if r.ContentLength > s.cfg.MaxUploadSize {
-		fail(w, http.StatusRequestEntityTooLarge, "upload_larger_than_servers")
-		return
-	}
-	controller := http.NewResponseController(w)
-	deadline := time.Now().Add(uploadIdleTimeout)
-	if err := controller.SetReadDeadline(deadline); err != nil {
-		fail(w, 500, "couldnt_set_upload_timeout")
-		return
-	}
-	defer controller.SetReadDeadline(time.Time{})
-	r.Body = &uploadBody{ReadCloser: http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadSize),
-		controller: controller, rate: s.cfg.UploadMinRate, rateDeadline: deadline}
-	parseErr := r.ParseMultipartForm(8 << 20)
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	if err := parseErr; err != nil {
-		var tooLarge *http.MaxBytesError
-		var timeout net.Error
-		status := 400
-		if errors.As(err, &tooLarge) {
-			status = 413
-		}
-		if errors.As(err, &timeout) && timeout.Timeout() {
-			status = http.StatusRequestTimeout
-			w.Header().Set("Connection", "close")
-			fail(w, status, "upload_took_too_long")
-			return
-		}
-		fail(w, status, "invalid_file_upload", err.Error())
-		return
-	}
-	req := JobRequest{Orient: r.FormValue("operation") == "orient" || r.FormValue("operation") == "orient-scores", Output: r.FormValue("output"), Filename: r.FormValue("filename")}
-	if v := r.Header.Get(sessionHeader); len(v) <= 256 {
-		req.Session = v
-	}
-	if v := r.Header.Get("X-Slice-Group"); len(v) <= 256 {
-		req.SliceGroup = v
-	}
-	var resolved *resolve.SliceConfig
-	if raw := r.FormValue("library"); raw == "" {
-		fail(w, 400, "job_names_library_printer")
-		return
-	} else {
-		var in resolve.Request
-		lib, err := s.libraryDocument()
-		if err == nil {
-			err = json.Unmarshal([]byte(raw), &in)
-		}
-		if err == nil {
-			in.UsedSlots, err = jobUsedSlots(r, len(in.Filaments), in.UsedSlots)
-			in.Saving = r.FormValue("output") == "3mf" && r.FormValue("operation") == ""
-			in.PlateNonplanar = resolve.PlateNonplanar(s.jobPlateSettings(r))
-		}
-		meshing := len(in.Filaments) == 0 && r.FormValue("output") == "3mf" && r.FormValue("plate") == "" && r.FormValue("operation") == ""
-		if err == nil && meshing {
-			resolved, err = s.catalog.Meshing(lib, in)
-		} else if err == nil {
-			resolved, err = s.catalog.Job(lib, in)
-		}
-		if err != nil {
-			code := "resolve_failed"
-			if resolve.ErrorCode(err) == "slot_unpicked" {
-				code = "slot_unpicked"
-			}
-			libraryFailure(w, 422, code, err.Error(), "choose_profiles", 0)
-			return
-		}
-		req.Printer, req.Process, req.Filaments = resolved.Engine.Printer, resolved.Engine.Process, resolved.Engine.Filaments
-		req.Library = &in
-	}
-	switch op := r.FormValue("operation"); op {
-	case "", "orient":
-	case "orient-scores":
-		req.OrientScores = true
-	case "arrange":
-		req.Arrange, req.ArrangeNoRotation = true, r.FormValue("arrange_rotation") == "0"
-		if raw := r.FormValue("arrange_spacing"); raw != "" {
-			v, err := strconv.ParseFloat(raw, 64)
-			if err != nil || v < 0 || v > 100 || math.IsNaN(v) {
-				fail(w, 400, "object_spacing_must_between")
-				return
-			}
-			req.ArrangeSpacing = v
-		}
-		if raw := r.FormValue("arrange_multi_materials"); raw != "" {
-			if raw != "0" && raw != "1" {
-				fail(w, 400, "arrange_multi_materials_must")
-				return
-			}
-			req.ArrangeMaterials = raw
-		}
-	case "repair", "simplify":
-		req.MeshOp = r.FormValue("operation")
-		if req.MeshOp == "simplify" {
-			ratio, triangles, maxErr := r.FormValue("simplify_ratio"), r.FormValue("simplify_triangles"), r.FormValue("simplify_max_error")
-			v, errR := strconv.ParseFloat(ratio, 64)
-			n, errT := strconv.Atoi(triangles)
-			e, errE := strconv.ParseFloat(maxErr, 64)
-			switch {
-			case maxErr != "" && ratio == "" && triangles == "" && errE == nil && e > 0 && e <= 10:
-				req.SimplifyMaxError = e
-			case ratio != "" && triangles == "" && errR == nil && v > 0 && v <= 1:
-				req.SimplifyRatio = v
-			case triangles != "" && ratio == "" && errT == nil && n > 0:
-				req.SimplifyTriangles = n
-			default:
-				fail(w, 400, "simplify_needs_simplify_ratio")
-				return
-			}
-		}
-	case "export":
-		format := r.FormValue("export_format")
-		if format != "drc" && format != "generic3mf" {
-			fail(w, 400, "export_format_must_generic3mf")
-			return
-		}
-		req.MeshOp, req.ExportFormat = "export", format
-		if raw := r.FormValue("draco_bits"); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 0 || n > 30 || format != "drc" {
-				fail(w, 400, "draco_bits_must_drc")
-				return
-			}
-			req.DracoBits = n
-		}
-	case "boolean":
-		op := r.FormValue("boolean_op")
-		if op != "union" && op != "difference" && op != "intersection" {
-			fail(w, 400, "boolean_op_must_union")
-			return
-		}
-		req.MeshOp, req.BooleanOp = "boolean", op
-	case "svg":
-		args := []string{}
-		for _, f := range []struct {
-			key, flag string
-			lo, hi    float64
-		}{{"depth", "--depth", 0.01, 1000}, {"size", "--size", 0.1, 1000}} {
-			raw := r.FormValue(f.key)
-			if raw == "" && f.key == "size" {
-				continue
-			}
-			v, err := strconv.ParseFloat(raw, 64)
-			if err != nil || math.IsNaN(v) || v < f.lo || v > f.hi {
-				fail(w, 400, "must_v_v", f.key, f.lo, f.hi)
-				return
-			}
-			args = append(args, f.flag, strconv.FormatFloat(v, 'f', -1, 64))
-		}
-		req.MeshOp, req.Text = "svg", args
-		if r.FormValue("use_surface") == "1" {
-			surface, err := surfaceArgs(r)
-			if err != nil {
-				fail(w, 400, "http_invalid", err.Error())
-				return
-			}
-			req.TextSurface = surface
-		}
-	case "text":
-		args, err := textArgs(r)
-		if err != nil {
-			fail(w, 400, "http_invalid", err.Error())
-			return
-		}
-		req.MeshOp, req.Text = "text", args
-		if r.FormValue("use_surface") == "1" {
-			if req.TextSurface, err = surfaceArgs(r); err != nil {
-				fail(w, 400, "http_invalid", err.Error())
-				return
-			}
-		}
-	case "explode":
-		req.Explode = true
-	case "wipe-tower":
-		req.WipeTower = true
-	case "cut":
-		req.Cut, req.CutKeep, req.CutPlaceLower = r.FormValue("cut"), r.FormValue("cut_keep"), r.FormValue("cut_place_lower") == "1"
-		if req.CutKeep == "" {
-			req.CutKeep = "both"
-		}
-		if !validCutPlane(req.Cut) || (req.CutKeep != "upper" && req.CutKeep != "lower" && req.CutKeep != "both") {
-			fail(w, 400, "cut_needs_plane_z")
-			return
-		}
-		req.CutConnectors, req.CutDovetail = r.FormValue("cut_connectors"), r.FormValue("cut_dovetail")
-		if msg := cutJoinError(req); msg != "" {
-			fail(w, 400, "http_invalid", msg)
-			return
-		}
-	default:
-		fail(w, 400, "unrecognized_operation")
-		return
-	}
-	if strings.ContainsAny(req.Filename, "/\\\r\n") || len(req.Filename) > 240 || strings.IndexFunc(req.Filename, unicode.IsControl) >= 0 || req.Filename == "." || req.Filename == ".." {
-		fail(w, 400, "filename_must_basename_most")
-		return
-	}
-	if req.Output == "" {
-		req.Output = "gcode"
-	}
-	switch p := r.FormValue("priority"); p {
-	case "", "normal", "interactive":
-	case "low", "batch":
-		req.Priority = p
-	default:
-		fail(w, 400, "priority_must_interactive_normal")
-		return
-	}
-	if r.FormValue("force_planar") != "" {
-		req.ForcePlanar = true
-	}
-	if r.FormValue("floating") != "" {
-		req.Floating = true
-	}
-	if r.FormValue("allow_mixed_temperatures") != "" {
-		req.AllowMixedTemperatures = true
-	}
-	if r.URL.Path == "/api/patch-preview" {
-		budget, err := strconv.ParseFloat(cmp.Or(r.FormValue("budget"), "2"), 64)
-		if err != nil || !(budget >= 0.1 && budget <= 60) {
-			fail(w, 400, "budget_must_seconds")
-			return
-		}
-		req.Output, req.Priority, req.PreviewBudget = "patch-preview", "low", budget
-	} else if r.URL.Path == "/api/top-surfaces/plan" {
-		req.Output, req.Priority = "plan-tops", "low"
-	} else if req.Output != "gcode" && req.Output != "gcode.3mf" && req.Output != "3mf" {
-		fail(w, 400, "output_must_gcode_gcode")
-		return
-	}
-	presets, problem := s.resolveJobProfiles(&req)
-	if problem != nil {
-		problem.write(w)
-		return
-	}
-	values := resolved.EngineValues()
-	encoded, _ := json.Marshal(values)
-	if req.Overrides, err = overrides(string(encoded)); err != nil {
-		fail(w, 400, "http_invalid", err.Error())
-		return
-	}
-	if raw := r.FormValue("events"); raw != "" {
-		if json.Unmarshal([]byte(raw), &req.Events) != nil {
-			fail(w, 400, "events_must_array_strings")
-			return
-		}
-	}
-	if len(req.Events) > 0 {
-		rawHeight := presets.machine.Config["printable_height"]
-		heightText := stringValue(rawHeight)
-		if heightText == "" {
-			heightText = string(rawHeight)
-		}
-		maxHeight, _ := strconv.ParseFloat(heightText, 64)
-		for _, event := range req.Events {
-			text, _, hasType := strings.Cut(event, ":")
-			height, err := strconv.ParseFloat(text, 64)
-			if err != nil || !hasType || math.IsNaN(height) || math.IsInf(height, 0) || height <= 0 || !(height < maxHeight) {
-				fail(w, 400, "event_height_must_finite")
-				return
-			}
-		}
-	}
-	var files []struct {
-		Name   string `json:"name"`
-		SHA256 string `json:"sha256"`
-	}
-	if raw := r.FormValue("files"); raw != "" && json.Unmarshal([]byte(raw), &files) != nil {
-		fail(w, 400, "files_must_array_name")
-		return
-	}
-	if kind := r.FormValue("calib"); kind != "" {
-		params := r.FormValue("calib_params")
-		switch {
-		case !calibKinds[kind]:
-			fail(w, 400, "unrecognized_calibration_test_type")
-		case !calibParams.MatchString(params):
-			fail(w, 400, "calib_params_must_key")
-		case !calibHead.MatchString(r.FormValue("calib_head")):
-			fail(w, 400, "calib_head_must_head")
-		case len(files) > 0 || r.FormValue("plate") != "" || req.Output == "3mf" || req.Orient:
-			fail(w, 400, "calibration_takes_no_files")
-		default:
-			req.Calib, req.CalibParams, req.CalibHead = kind, params, r.FormValue("calib_head")
-			s.startJob(w, j, req, &started)
-		}
-		return
-	}
-	if req.MeshOp == "text" && len(req.TextSurface) == 0 {
-		if len(files) > 0 || r.FormValue("plate") != "" || req.Output == "3mf" {
-			fail(w, 400, "text_takes_no_files")
-			return
-		}
-		s.startJob(w, j, req, &started)
-		return
-	}
-	if len(files) == 0 {
-		fail(w, 400, "files_required")
-		return
-	}
-	names := map[string]bool{}
-	var missing []string
-	for _, f := range files {
-		name := f.Name
-		ext := strings.ToLower(filepath.Ext(name))
-		other := ext == ".step" || ext == ".stp" || ext == ".drc" || req.MeshOp == "svg" && ext == ".svg"
-		if name == "" || len(name) > 240 || strings.IndexFunc(name, unicode.IsControl) >= 0 || strings.ContainsAny(name, "/\\") || name != filepath.Base(name) || name == "." || name == ".." || (ext != ".stl" && ext != ".obj" && ext != ".3mf" && !other) || names[name] {
-			fail(w, 400, "each_uploaded_stl_obj")
-			return
-		}
-		if !blobDigest.MatchString(f.SHA256) {
-			fail(w, 400, "each_file_needs_lowercase")
-			return
-		}
-		names[name] = true
-		req.Files = append(req.Files, name)
-		if err := s.blobs.link(f.SHA256, filepath.Join(j.Dir, "input", name)); errors.Is(err, fs.ErrNotExist) {
-			missing = append(missing, f.SHA256)
-		} else if err != nil {
-			fail(w, 500, "http_internal", err.Error())
-			return
-		}
-	}
-	if len(missing) > 0 {
-		writeJSON(w, 409, map[string]any{"error": "Re-syncing your model files with the slicing service…", "code": "blob_missing", "missing": missing})
-		return
-	}
-	rawPlate := r.FormValue("plate")
-	if raw := rawPlate; raw != "" {
-		var plate map[string]json.RawMessage
-		var objects []map[string]json.RawMessage
-		if json.Unmarshal([]byte(raw), &plate) != nil || json.Unmarshal(plate["objects"], &objects) != nil || len(objects) == 0 {
-			fail(w, 400, "plate_needs_least_one")
-			return
-		}
-		for _, obj := range objects {
-			var file string
-			var volumes []struct {
-				File string `json:"file"`
-				Type string `json:"type"`
-			}
-			if obj["volumes"] != nil && json.Unmarshal(obj["volumes"], &volumes) != nil ||
-				(obj["file"] != nil || len(volumes) == 0) && (json.Unmarshal(obj["file"], &file) != nil || !names[file]) {
-				fail(w, 400, "every_object_plate_must")
-				return
-			}
-			for _, v := range volumes {
-				if !names[v.File] {
-					fail(w, 400, "every_part_volume_plate")
-					return
-				}
-			}
-		}
-		if err := validatePlatePlacement([]byte(raw), req.Output == "3mf"); err != nil {
-			fail(w, 400, "http_invalid", err.Error())
-			return
-		}
-		if err := os.WriteFile(filepath.Join(j.Dir, "input", "plate.json"), []byte(raw), 0600); err != nil {
-			fail(w, 500, "http_internal", err.Error())
-			return
-		}
-		req.Plate = true
-	} else if raw := r.FormValue("project_edits"); raw != "" {
-		if err := writeProjectEdits(filepath.Join(j.Dir, "input"), req.Files, names, raw); err != nil {
-			fail(w, 400, "http_invalid", err.Error())
-			return
-		}
-		req.Edits = true
-	} else if len(files) != 1 && req.MeshOp != "boolean" && req.MeshOp != "svg" {
-		fail(w, 400, "multiple_uploads_require_plate")
-		return
-	}
-	if raw := r.FormValue("plate_index"); raw != "" {
-		req.PlateIndex, err = strconv.Atoi(raw)
-		if err != nil || req.PlateIndex < 1 || req.Plate || req.Orient || len(req.Files) != 1 && !req.Edits || !strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-			fail(w, 400, "plate_index_requires_positive")
-			return
-		}
-	}
-	if req.Explode && (req.Plate || len(req.Files) != 1 || !strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") || req.PlateIndex > 0) {
-		fail(w, 400, "explode_requires_one_3mf")
-		return
-	}
-	if !req.Plate && !req.Explode && strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-		layout, layoutErr := readProjectLayout(filepath.Join(j.Dir, "input", req.Files[0]))
-		if layoutErr != nil {
-			fail(w, 400, "http_invalid", layoutErr.Error())
-			return
-		}
-		if req.PlateIndex > 0 && req.Output != "3mf" {
-			if layout.Width <= 0 || layout.Depth <= 0 {
-				fail(w, 400, "selected_project_doesnt_define")
-				return
-			}
-			for _, plate := range layout.Membership {
-				if plate == 0 {
-					fail(w, 400, "couldnt_match_every_object")
-					return
-				}
-			}
-		}
-		req.SourcePlates = layout.Plates
-		if req.PlateIndex > 0 && !layout.hasPlate(req.PlateIndex) {
-			fail(w, 400, "plate_number_doesnt_exist")
-			return
-		}
-		if req.Output != "3mf" && len(layout.Plates) > 1 && req.PlateIndex == 0 {
-			fail(w, 400, "multi_plate_project_pick")
-			return
-		}
-	}
-	if raw := r.FormValue("project_instances"); raw != "" {
-		if req.Plate || len(req.Files) != 1 && !req.Edits || !strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-			fail(w, 400, "project_instances_requires_one")
-			return
-		}
-		var instances []projectInstance
-		if json.Unmarshal([]byte(raw), &instances) != nil || len(instances) == 0 {
-			fail(w, 400, "project_instances_needs_non")
-			return
-		}
-		if err := projectTransformsWorkaround(filepath.Join(j.Dir, "input", req.Files[0]), instances); err != nil {
-			fail(w, 400, "http_invalid", err.Error())
-			return
-		}
-	}
-	if raw := r.FormValue("project_settings"); raw != "" {
-		if req.Plate || len(req.Files) != 1 && !req.Edits || !strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-			fail(w, 400, "project_settings_requires_one")
-			return
-		}
-		settings, err := overrides(raw)
-		if err != nil {
-			fail(w, 400, "project_settings", err.Error())
-			return
-		}
-		if err := patchProjectSettings(filepath.Join(j.Dir, "input", req.Files[0]), settings); err != nil {
-			fail(w, 400, "http_invalid", err.Error())
-			return
-		}
-		req.ProjectSettings = settings
-	}
-	if !req.Plate && strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-		machine := presets.machine
-		selected := make([][2]string, 0, len(machine.Config)+len(req.Overrides))
-		for key, raw := range machine.Config {
-			if resolve.OptionKind(key) == "" || resolve.HiddenSetting(key) {
-				continue
-			}
-			value, err := configValue(key, raw)
-			if err != nil {
-				fail(w, 500, "invalid_system_printer_setting", key)
-				return
-			}
-			selected = append(selected, [2]string{key, value})
-		}
-		req.Overrides = append(selected, req.Overrides...)
-	}
-	if req.MeshOp == "svg" {
-		want := map[bool]int{true: 2, false: 1}[len(req.TextSurface) > 0]
-		if req.Output != "gcode" || req.Plate || len(req.Files) != want || !strings.EqualFold(filepath.Ext(req.Files[0]), ".svg") || want == 2 && !allSTL(req.Files[1:]) {
-			fail(w, 400, "svg_takes_svg_use")
-			return
-		}
-	} else if want := map[bool]int{true: 2, false: 1}[req.MeshOp == "boolean"]; req.MeshOp != "" && (req.Output != "gcode" || req.Plate || len(req.Files) != want || !allSTL(req.Files) && !(req.MeshOp == "export" && strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf"))) {
-		fail(w, 400, "mesh_operation_takes_v", want)
-		return
-	}
-	if req.Cut != "" && (req.Output != "gcode" || req.Plate || len(req.Files) != 1 || !strings.EqualFold(filepath.Ext(req.Files[0]), ".stl")) {
-		fail(w, 400, "cut_requires_one_stl")
-		return
-	}
-	if (req.Arrange || req.WipeTower) && (!req.Plate || req.Output != "gcode") {
-		fail(w, 400, "arrange_prime_tower_estimate")
-		return
-	}
-	if req.Orient && (req.Output == "3mf" || req.Plate || len(req.Files) != 1 || !strings.EqualFold(filepath.Ext(req.Files[0]), ".stl")) {
-		fail(w, 400, "orient_requires_one_stl")
-		return
-	}
-	if !req.Orient && !req.Arrange && !req.WipeTower && !req.Explode && req.Cut == "" && req.MeshOp == "" && req.Output != "3mf" && !overlayOutput(req.Output) {
-		if err := validatePlateBounds(filepath.Join(j.Dir, "input"), req, presets.machine, rawPlate); err != nil {
-			var outside outsideBedError
-			if errors.As(err, &outside) {
-				fail(w, 400, "outside_build_plate", outside.name, outside.extent)
-			} else {
-				fail(w, 400, "http_invalid", err.Error())
-			}
-			return
-		}
-	}
-	s.startJob(w, j, req, &started)
-}
-
-var calibKinds = map[string]bool{"cornering": true, "flow-rate": true, "input-shaping-freq": true, "input-shaping-damp": true,
-	"max-volumetric-speed": true, "pa-line": true, "pa-pattern": true, "pa-tower": true, "retraction": true, "temp-tower": true, "vfa": true,
-	"nonplanar-clearance": true, "nonplanar-tilt-flow": true, "nonplanar-curved-top": true, "nonplanar-verifier": true}
-var calibHead = regexp.MustCompile(`^[a-z0-9_-]{0,64}$`)
-var calibParams = regexp.MustCompile(`^([a-z_]+=[A-Za-z0-9_.;-]*(,[a-z_]+=[A-Za-z0-9_.;-]*)*)?$`)
-
-func (s *Server) startJob(w http.ResponseWriter, j *Job, req JobRequest, started *bool) {
-	presets, problem := s.resolveJobProfiles(&req)
-	if problem != nil {
-		problem.write(w)
-		return
-	}
-	if problem := s.validateJobMethods(j, req, presets); problem != nil {
-		writeJSON(w, 409, problem)
-		return
-	}
-	if err := s.captureSubmission(j, &req, presets); err != nil {
-		fail(w, 500, "couldnt_save_print_settings")
-		return
-	}
-	j.Request = req
-	if err := s.jobs.Start(j); err != nil {
-		admissionFailure(w, err)
-		return
-	}
-	*started = true
-	w.Header().Set("Location", "/api/jobs/"+j.ID)
-	writeJSON(w, 202, map[string]string{"id": j.ID})
+	return t != nil && (t.allows("admin") || j.Owner == "" || j.Owner == t.ID)
 }
 
 func (s *Server) job(w http.ResponseWriter, r *http.Request) *Job {
-	j := s.jobs.Get(r.PathValue("id"))
+	id := r.PathValue("id")
+	j := s.jobs.Get(id)
+	if j != nil && !s.ownsJob(r, j) {
+		j = nil
+	}
 	if j == nil {
-		fail(w, 404, "couldnt_find_slice_job")
+		if versionedResponse(w) && s.jobs.Expired(id) {
+			writeJSON(w, 410, failure{Code: "expired", Error: "The slice has expired."})
+		} else {
+			fail(w, 404, "couldnt_find_slice_job")
+		}
 	}
 	return j
 }
@@ -811,7 +299,12 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	if j == nil {
 		return
 	}
+	if versionedResponse(w) {
+		s.writeSliceStatus(w, r, j, false)
+		return
+	}
 	v, echo := j.View(), r.URL.Query().Get("request") != "0"
+	v.Request.Session = ""
 	if echo {
 		writeJSON(w, 200, v)
 		return
@@ -1031,7 +524,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func spaFiles(dir, resources string, boot func(*http.Request) []byte) http.Handler {
+func spaFiles(dir, resources string, page func(*http.Request, []byte) []byte) http.Handler {
 	cache := &staticCache{files: map[string]staticEntry{}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1075,7 +568,7 @@ func spaFiles(dir, resources string, boot func(*http.Request) []byte) http.Handl
 			http.NotFound(w, r)
 			return
 		}
-		cache.serve(w, r, file, st, boot)
+		cache.serve(w, r, file, st, page)
 	})
 }
 
@@ -1128,82 +621,6 @@ func allSTL(files []string) bool {
 }
 
 var fontID = regexp.MustCompile(`^[A-Za-z0-9_ .-]{1,80}$`)
-
-func textArgs(r *http.Request) ([]string, error) {
-	text := r.FormValue("text")
-	if strings.TrimSpace(text) == "" || len(text) > 4000 {
-		return nil, errors.New("text must be 1 to 4000 bytes")
-	}
-	args := []string{"--text", text}
-	if font := r.FormValue("font"); font != "" {
-		if !fontID.MatchString(font) {
-			return nil, errors.New("font must be a bundled font id")
-		}
-		args = append(args, "--font-name", font)
-	}
-	number := func(key string, lo, hi, def float64) (string, error) {
-		raw := r.FormValue(key)
-		if raw == "" {
-			return strconv.FormatFloat(def, 'f', -1, 64), nil
-		}
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil || math.IsNaN(v) || v < lo || v > hi {
-			return "", fmt.Errorf("%s must be %g to %g", key, lo, hi)
-		}
-		return strconv.FormatFloat(v, 'f', -1, 64), nil
-	}
-	for _, f := range []struct {
-		key, flag   string
-		lo, hi, def float64
-	}{{"size", "--size", 0.1, 1000, 10}, {"depth", "--depth", 0.01, 1000, 1}, {"line_spacing", "--line-spacing", 0.1, 10, 1}, {"char_gap", "--char-gap", -100, 100, 0}} {
-		v, err := number(f.key, f.lo, f.hi, f.def)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, f.flag, v)
-	}
-	for _, flag := range []string{"bold", "italic"} {
-		if r.FormValue(flag) == "1" {
-			args = append(args, "--"+flag)
-		}
-	}
-	switch align := r.FormValue("align"); align {
-	case "", "center", "left", "right":
-		if align != "" {
-			args = append(args, "--align", align)
-		}
-	default:
-		return nil, errors.New("align must be left, center or right")
-	}
-	return args, nil
-}
-
-var vector3 = regexp.MustCompile(`^-?[0-9.]+(e-?[0-9]+)?,-?[0-9.]+(e-?[0-9]+)?,-?[0-9.]+(e-?[0-9]+)?$`)
-
-func surfaceArgs(r *http.Request) ([]string, error) {
-	args := []string{}
-	for _, k := range []string{"at", "normal", "up"} {
-		v := r.FormValue(k)
-		if v == "" && k == "up" {
-			continue
-		}
-		if !vector3.MatchString(v) {
-			return nil, fmt.Errorf("%s must be x,y,z", k)
-		}
-		args = append(args, "--"+k, v)
-	}
-	if v := r.FormValue("angle"); v != "" {
-		a, err := strconv.ParseFloat(v, 64)
-		if err != nil || math.IsNaN(a) || a < -360 || a > 360 {
-			return nil, errors.New("angle must be -360 to 360")
-		}
-		args = append(args, "--angle", strconv.FormatFloat(a, 'f', -1, 64))
-	}
-	if r.FormValue("outside") == "1" {
-		args = append(args, "--surface-outside")
-	}
-	return args, nil
-}
 
 func (s *Server) embossFonts(w http.ResponseWriter, r *http.Request) {
 	s.fontsOnce.Do(func() {
@@ -1269,12 +686,18 @@ func (s *Server) jobTransitions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	if j := s.job(w, r); j != nil {
 		s.jobs.Cancel(j)
-		writeJSON(w, 200, j.View())
+		if versionedResponse(w) {
+			s.writeSliceStatus(w, r, j, false)
+			return
+		}
+		v := j.View()
+		v.Request.Session = ""
+		writeJSON(w, 200, v)
 	}
 }
 
 func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
-	key, err := submissionKey(r.URL.Path, r.Header.Get("Idempotency-Key"))
+	key, err := submissionKey(idempotencyScope(r), r.Header.Get("Idempotency-Key"))
 	if err != nil {
 		fail(w, 400, "http_invalid", err.Error())
 		return
@@ -1285,12 +708,22 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing != nil {
+		if versionedResponse(w) {
+			s.writeSliceAccepted(w, r, existing)
+			return
+		}
 		w.Header().Set("Location", "/api/jobs/"+existing.ID)
-		writeJSON(w, 202, existing.View())
+		v := existing.View()
+		v.Request.Session = ""
+		writeJSON(w, 202, v)
 		return
 	}
 	var accepted *Job
-	defer func() { finish(accepted) }()
+	defer func() {
+		if finish != nil {
+			finish(accepted)
+		}
+	}()
 	parent := s.job(w, r)
 	if parent == nil {
 		return
@@ -1301,6 +734,9 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	j.IdempotencyKey = key
+	if t := requestToken(r); t != nil {
+		j.Owner = t.ID
+	}
 	req := j.Request
 	presets, problem := s.resolveJobProfiles(&req)
 	if problem != nil {
@@ -1329,8 +765,16 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accepted = j
+	if versionedResponse(w) {
+		finish(j)
+		finish = nil
+		s.writeSliceAccepted(w, r, j)
+		return
+	}
 	w.Header().Set("Location", "/api/jobs/"+j.ID)
-	writeJSON(w, 202, j.View())
+	v := j.View()
+	v.Request.Session = ""
+	writeJSON(w, 202, v)
 }
 
 type HealthState string

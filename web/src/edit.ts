@@ -123,14 +123,18 @@ export function renameObject(id: number, name: string) {
   if (trimmed && trimmed !== getState().objects.find((o) => o.id === id)?.name) updateObject(id, { name: trimmed }, 'Rename');
 }
 
-export function setFilament(id: number, extruder: number) {
-  const s = getState();
-  const saved = s.objects.find((o) => o.id === id)?.project?.saved?.object;
-  const hit = (o: PlateObject) => o.id === id || saved !== undefined && o.project?.saved?.object === saved;
+export function setFilaments(ids: number[], extruder: number) {
+  const s = getState(), picked = new Set(ids);
+  const saved = new Set(s.objects.filter((o) => picked.has(o.id) && o.project?.saved).map((o) => o.project!.saved!.object));
+  const hit = (o: PlateObject) => picked.has(o.id) || !!o.project?.saved && saved.has(o.project.saved.object);
   const set = (o: PlateObject) => (hit(o) ? { ...o, extruder } : o);
   undoable('Change Filament', () => setState((st) => ({
     objects: st.objects.map(set),
     projectPlates: st.projectPlates.map((p) => (p.index === st.plateIndex ? p : { ...p, objects: p.objects.map(set) })),
     job: markStale(st.job),
   })));
+}
+
+export function setFilament(id: number, extruder: number) {
+  setFilaments([id], extruder);
 }

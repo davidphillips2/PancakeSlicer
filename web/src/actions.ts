@@ -18,7 +18,7 @@ import { sliceProgress } from './api/progress';
 import { connect, surfaceConfigBlocker, type Api } from './api/client';
 import { validateProfileSubmission } from './profiles/submission';
 import { shortTime } from './preview/format';
-import { calibProject, firstLayer, jobFields, outputKind, plateSignature } from './slice-input';
+import { calibProject, firstLayer, hasPrintableObjects, jobFields, outputKind, plateSignature } from './slice-input';
 import { arrange, bakeStl, bedBounds, instanceBox, loadMesh, loadProject, nextFreeSpot, parsePoints, plateJson, outsideBed } from './plater/geometry';
 import { projectEdits } from './plater/projectTransforms';
 import { confirmDialog, numberDialog, promptDialog } from './components/Ask';
@@ -31,8 +31,10 @@ import { nativeSupportCapable } from './settings-env';
 import { preferredHeight } from './profiles/context';
 import { loadPreviewView } from './components/preview-loader';
 import { slotFilaments } from './profiles/slots';
+import { filamentColor } from './plater/filamentColor';
 import { DEMO } from './demo/config';
 import { recordWarnings } from './engine-warnings';
+import { pickFiles } from './file-picker';
 
 export async function init() {
   app.send({ type: 'BOOT' });
@@ -133,15 +135,16 @@ export async function printerBed(): Promise<THREE.Vector2[]> {
   return area;
 }
 
-export async function importFiles(files: FileList | File[], opts: { sourceUrl?: string } = {}): Promise<number> {
+export async function importFiles(files: FileList | File[], opts: { sourceUrl?: string; canImport?: () => boolean } = {}): Promise<number> {
   let list = [...files];
-  if (!list.length) return 0;
+  const canImport = opts.canImport ?? (() => true);
+  if (!list.length || !canImport()) return 0;
   setState({ tab: 'prepare' });
   const generation = documentGeneration();
   let imported = 0;
   for (const file of list.filter((f) => /\.3mf$/i.test(f.name))) {
-    imported += await (await import('./plater/import-project')).importObjects(file, false, opts.sourceUrl);
-    if (generation !== documentGeneration()) return imported;
+    imported += await (await import('./plater/import-project')).importObjects(file, false, opts.sourceUrl, canImport);
+    if (generation !== documentGeneration() || !canImport()) return imported;
   }
   list = list.filter((f) => !/\.3mf$/i.test(f.name));
   if (!list.length) return imported;
@@ -161,7 +164,7 @@ export async function importFiles(files: FileList | File[], opts: { sourceUrl?: 
     let busy: BusyToken | undefined;
     try {
       const { geometry, source } = step.test(f.name) ? await loadStep(f, task.signal)
-        : { geometry: await loadMesh(f, (pct) => { if (task.current()) { task.progress(pct, 'meshing'); const label = `Loading ${f.name} ${Math.round(pct)}%`; if (busy) busy.relabel(label); else busy = beginBusy(label, task.signal); } }), source: f };
+        : { geometry: await loadMesh(f, (pct) => { if (task.current()) { task.progress(pct, 'meshing'); const label = `Loading ${f.name} ${Math.round(pct)}%`; if (busy) busy.relabel(label); else busy = beginBusy(label, task.signal); } }, true), source: f };
       if (!task.current()) { geometry.dispose(); break; }
       added.push({
         id: newId(), name: source.name, geometry, simplification: geometry.userData.simplification, rotX: 0, rotY: 0, scale: [1, 1, 1], extruder: 1, source, settings: {}, ...(opts.sourceUrl ? { sourceUrl: opts.sourceUrl } : {}),
@@ -175,7 +178,7 @@ export async function importFiles(files: FileList | File[], opts: { sourceUrl?: 
       busy?.end();
     }
   }
-  if (!task.current()) { for (const o of added) o.geometry.dispose(); return imported; }
+  if (!task.current() || !canImport()) { for (const o of added) o.geometry.dispose(); task.done(); return imported; }
   if (!added.length) { task.done(); return imported; }
   let area: THREE.Vector2[];
   try { area = await printerBed(); }
@@ -184,7 +187,7 @@ export async function importFiles(files: FileList | File[], opts: { sourceUrl?: 
     if (task.current()) { task.fail(e); toast('couldnt_place', { value: added.map((o) => o.name).join(', '), detail: e instanceof Error ? e.message : String(e) }); }
     return imported;
   }
-  if (!task.current()) { for (const o of added) o.geometry.dispose(); return imported; }
+  if (!task.current() || !canImport()) { for (const o of added) o.geometry.dispose(); task.done(); return imported; }
   const simplified = added.flatMap((o) => o.simplification ? [o.simplification] : []);
   if (simplified.length) void import('./simplify/ui').then((m) => m.noteSimplified(simplified));
   undoable(added.length > 1 ? 'Add objects' : 'Add object', () => setState((s) => {
@@ -260,22 +263,13 @@ async function replacePlate(title: string, question: string): Promise<(() => voi
 }
 
 export function openProjectDialog() {
-  const input = document.createElement('input');
-  input.type = 'file';
-  input.accept = '.3mf,.3MF';
-  input.onchange = () => input.files?.[0] && void openProject(input.files[0]);
-  input.click();
+  pickFiles('.3mf,.3MF', (files) => openProject(files[0]));
 }
 
 export function openFileDialog() { pickModelFiles(importFiles); }
 
 export function pickModelFiles(onFiles: (files: FileList) => unknown) {
-  const input = document.createElement('input');
-  input.type = 'file';
-  input.multiple = true;
-  input.accept = ['stl', 'obj', '3mf', 'step', 'stp'].flatMap((e) => [`.${e}`, `.${e.toUpperCase()}`]).join(',');
-  input.onchange = () => input.files && void onFiles(input.files);
-  input.click();
+  pickFiles(['stl', 'obj', '3mf', 'step', 'stp'].flatMap((e) => [`.${e}`, `.${e.toUpperCase()}`]).join(','), onFiles, true);
 }
 
 export function arrangeAll(allPlates = true) {
@@ -367,15 +361,15 @@ export async function jobRequest(s = getState(), saving = false): Promise<JobReq
   if (!saving) {
     if(s.profileLibraryLoad.state!=='ready')throw new Error(s.profileLibraryLoad.state==='failed'?s.profileLibraryLoad.error:'Hang tight—finishing profile setup before slicing.');
     const {flushLibraryWrites}=await import('./profiles/library-writes');await flushLibraryWrites();
-    validateProfileSubmission(s);
+    const profiles = validateProfileSubmission(s);
     const [{methodAvailability},{methodSelectionProblem}]=await Promise.all([import('./profiles/method-context'),import('./profiles/capabilities')]);
     const availability=methodAvailability(s), global=effectiveConfig(s,'process');
     const effective=[global,...s.objects.flatMap(o=>[ {...global,...o.settings},...(o.volumes ?? []).map(v=>({...global,...o.settings,...v.settings})),...(o.ranges ?? []).flatMap(r=>(o.volumes?.filter(v=>v.type === 'part') ?? [undefined]).map(v=>({...global,...o.settings,...v?.settings,...r.settings})))])];
     for(const config of effective) {const problem=methodSelectionProblem(availability,config);if(problem) throw new Error(`That slicing method isn't available right now: ${problem.reason}`);}
-    const [{readLibrary},{getRecord,recordKey}]=await Promise.all([import('./persist/profile-library'),import('./profiles/records')]), remote=await readLibrary();
-    for(const [kind,key] of [['printer',s.printer],['process',s.process],...slotFilaments(s).map(key=>['filament',key])] as ['printer'|'process'|'filament',string][]) {
-      const local=getRecord(s.records,recordKey(kind,key)), persisted=getRecord(remote,recordKey(kind,key));
-      if(!local || !persisted || local.revision!==persisted.revision) throw new Error('Heads up: one of your selected profiles was updated elsewhere. Reload it or save your current edits before slicing.');
+    const [{readLibrary},{getRecord}]=await Promise.all([import('./persist/profile-library'),import('./profiles/records')]), remote=await readLibrary();
+    for (const { key, revision } of profiles) {
+      const persisted = getRecord(remote, key);
+      if (!persisted || revision !== persisted.revision) throw new Error('Heads up: one of your selected profiles was updated elsewhere. Reload it or save your current edits before slicing.');
     }
     const configs = [effectiveConfig(s, 'process'), ...s.objects.flatMap((o) =>
       [o.settings, ...o.volumes?.map((v) => v.settings) ?? [], ...o.ranges?.map((r) => r.settings) ?? []])];
@@ -490,7 +484,7 @@ export function runJob(api: Api, request: JobRequest, signature: string, sink: J
   };
 }
 
-export async function plateJob(s = getState(), ask = true): Promise<JobRequest | string | null> {
+export async function plateJob(s = getState(), ask = true, remap?: (apply: () => void) => State | null): Promise<JobRequest | string | null> {
   const offers = await import('./flow/project-slots');
   if (offers.offerUndecided()) return offers.OFFER_UNDECIDED;
   const outside = outsideVolumeWarning(s);
@@ -498,11 +492,19 @@ export async function plateJob(s = getState(), ask = true): Promise<JobRequest |
   const slots = await import('./printers/slot-check'), issues = slots.slotIssues(s);
   if (issues.missing.size) {
     const text = [`${slots.missingText(issues)}.`, ...(issues.empty.size ? [`${slots.emptyText(issues)}. Choose its filament under the printer.`] : [])].join('\n');
+    if (!slotFilaments(s).some(Boolean)) return text;
     if (!ask || !(await confirmDialog('Oops, that slot isn\'t available', text, ['Move to a free slot', 'Cancel']))) return ask ? null : text;
-    slots.remapMissing(issues);
-    return plateJob(getState(), ask);
+    const apply = () => slots.remapMissing(issues);
+    if (!remap) {
+      apply();
+      return plateJob(getState(), ask);
+    }
+    const next = remap(apply);
+    return next && plateJob(next, ask, remap);
   }
   if (issues.empty.size) return `${slots.emptyText(issues)}. Choose its filament under the printer first.`;
+  const finConflicts = (await import('./plater/supportFins')).supportFinsConflicts(s);
+  if (finConflicts) return finConflicts;
   if (nativeSupportCapable(s) && (String(effectiveConfig(s, 'process').support_style) === 'native' || s.objects.some((o) => o.settings.support_style === 'native'))) {
     const conflicts = (await import('./plater/nativeSupport')).nativeSupportConflicts(s);
     if (conflicts && !ask) return conflicts;
@@ -515,27 +517,39 @@ let cancelJob: (() => void) | null = null;
 
 export async function slice(calib?: { kind: string; params: string; head?: string }) {
   if (DEMO) return void toast('demo_no_engine');
-  const [{methodAvailability}, {methodSelectionProblem}] = await Promise.all([import('./profiles/method-context'), import('./profiles/capabilities')]);
-  const s = getState();
-  if (!s.api || !s.objects.length && !calib || s.job.state === 'running' || s.job.state === 'submitting') return;
-  const methodProblem = methodSelectionProblem(methodAvailability(s), effectiveConfig(s,'process'));
-  if(methodProblem) return void setState({job:{state:'failed',pct:0,stage:'',error:`That slicing method isn't available right now: ${methodProblem.reason}`,errorCode:'slice_refused'}});
+  let s = getState();
+  if (!s.api || (!calib && !hasPrintableObjects(s)) ||
+    s.job.state === 'running' || s.job.state === 'submitting') return;
+  const api = s.api;
   const generation = ++sliceGeneration, document = documentGeneration(), projectId = projectFlow.get().context.id, plate = s.plateIndex;
   const current = () => generation === sliceGeneration && document === documentGeneration() && projectId === projectFlow.get().context.id && plate === getState().plateIndex;
-  const signature = plateSignature(s);
+  let signature = plateSignature(s);
+  const unchanged = () => current() && getState().api === api && plateSignature(getState()) === signature;
+  const [{methodAvailability}, {methodSelectionProblem}] = await Promise.all([import('./profiles/method-context'), import('./profiles/capabilities')]);
+  if (!unchanged()) return;
+  const methodProblem = methodSelectionProblem(methodAvailability(s), effectiveConfig(s, 'process'));
+  if (methodProblem) return void setState({ job: { state: 'failed', pct: 0, stage: '', error: `That slicing method isn't available right now: ${methodProblem.reason}`, errorCode: 'slice_refused' } });
   const { library, output } = jobFields(s);
   const request = calib ? { library, project: calibProject(s, calib.kind), output, events: [], files: [], calib: calib.kind, calib_params: calib.params, calib_head: calib.head }
-    : await plateJob(s).catch((e: unknown) => String(e));
-  if (!current() || request === null) return;
+    : await plateJob(s, true, (apply) => {
+      if (!unchanged()) return null;
+      apply();
+      s = getState();
+      signature = plateSignature(s);
+      return s;
+    }).catch((e: unknown) => String(e));
+  if (!unchanged() || request === null) return;
   if (typeof request === 'string') return void setState({ job: { state: 'failed', pct: 0, stage: '', error: request, errorCode: 'slice_refused' } });
   const navigation = beginSlicePreview(signature);
   void loadPreviewView();
   setState({ tab: 'prepare', job: { state: 'submitting', pct: 0, stage: 'uploading', plateSignature: signature, calib: calib?.kind } });
-  cancelJob = runJob(s.api, request, signature, {
+  const colours = slotFilaments(s).map((_, i) => filamentColor(s, i + 1));
+  cancelJob = runJob(api, request, signature, {
     progress: ({ id, ...p }) => { if (!current()) return; bindSlicePreview(navigation, id); setState(st => id ? {job: {...st.job, id, state: 'running', ...p}} : st.job.state === 'submitting' ? {job: {...st.job, ...p}} : {}); },
-    done: (job) => { if (!current()) return; bindSlicePreview(navigation, job.id); setState({job: {...job, stale: plateSignature(getState()) !== signature}}); },
+    done: (job) => { if (!current()) return; bindSlicePreview(navigation, job.id); setState({job: {...job, colours, stale: plateSignature(getState()) !== signature}}); },
     failed: (error, errorCode) => { if (current()) setState(st => ({job: {...st.job, state: 'failed', error, errorCode}})); },
   }, calib?.kind);
+  return true;
 }
 
 export function cancelSlice() {

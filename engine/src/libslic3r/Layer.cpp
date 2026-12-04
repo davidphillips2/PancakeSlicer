@@ -443,11 +443,8 @@ LayerRegion::remove_nonplanar_slices(SurfaceCollection topNonplanar) {
     for (const Surface &s : this->slices.surfaces)
         (s.is_nonplanar() ? kept_nonplanar : planar).push_back(s);
 
-    Polygons removed = to_polygons(topNonplanar.surfaces);
-    polygons_append(removed, to_polygons(kept_nonplanar));
-
     this->slices.clear();
-    this->slices.append(diff_ex(union_ex(planar), removed, ApplySafetyOffset::No), stInternal);
+    this->slices.append(diff_ex(union_ex(planar), to_polygons(topNonplanar.surfaces), ApplySafetyOffset::No), stInternal);
     this->slices.append(std::move(kept_nonplanar));
 }
 

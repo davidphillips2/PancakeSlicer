@@ -1,9 +1,10 @@
+import { appUrl } from '../app-url';
 import { newKey, type ProjectMeta, type ProjectStore, type StoredDocBase, type ProjectCommandAck, type ProjectCommandStatus, type ProfileReferenceDocuments } from './backend';
 import { jsonWrite, putAsset, readAsset, routeKey } from './service';
 import type { NoticeOwner } from '../api/access';
 import { captureProjectWire, prepareOnce, projectJson as serviceJson, projectWrite } from './project-wire';
 interface ProjectRecord { meta: ProjectMeta; doc: StoredDocBase; jobReferences?: unknown }
-const projectPath = (id: string) => `/api/projects/${routeKey(id)}`;
+const projectPath = (id: string) => appUrl(`/api/projects/${routeKey(id)}`);
 const pendingSaves = new Map<string, Promise<{ request: RequestInit; savedAt: number }>>();
 async function required<T>(path: string, init?: RequestInit, owner?: NoticeOwner): Promise<T> {
   const value = await serviceJson<T>(path, init, false, owner);
@@ -86,7 +87,7 @@ async function projectCommand(command: Command) {
 }
 export const serviceStore: ProjectStore = {
   kind: 'service',
-  list: () => required<ProjectMeta[]>('/api/projects'),
+  list: () => required<ProjectMeta[]>(appUrl('/api/projects')),
   load: (id) => serviceJson<ProjectRecord>(projectPath(id), undefined, true),
   async save(id, meta, doc, thumbnail) {
     const capture = await captureProjectWire({ doc, name: meta.name, objects: meta.objects });
@@ -123,7 +124,7 @@ export const serviceStore: ProjectStore = {
     if (!found || found[1].status.state !== 'conflict' && !found[1].status.held || found[1].running) throw new Error('Wait until the save conflict finishes checking before discarding changes.');
     commands.delete(found[0]); publishCommands();
   },
-  referenceDocuments: () => required<ProfileReferenceDocuments>('/api/projects/references'),
+  referenceDocuments: () => required<ProfileReferenceDocuments>(appUrl('/api/projects/references')),
   async putBlob(_id, key, data) { await putAsset(key, data); },
   getBlob: (_id, key) => readAsset(key),
 };

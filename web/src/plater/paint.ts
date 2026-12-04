@@ -1,10 +1,12 @@
 import type * as THREE from 'three';
 import { T3 } from '../three-runtime';
-import { setState, type State } from '../state/store';
+import { effectiveConfig, setState, type LayerRange, type PlateObject, type State } from '../state/store';
+import { baseProfile, type SlicingParams } from './layerProfile';
+import { objectLayers } from './layerTexture';
 
 export type PaintKind = 'support' | 'seam' | 'fuzzy' | 'color';
 export const PAINT_KINDS = ['support', 'seam', 'fuzzy', 'color'] as const;
-export type BrushTool = 'circle' | 'sphere' | 'triangle' | 'height' | 'fill' | 'gap';
+export type BrushTool = 'circle' | 'sphere' | 'triangle' | 'height' | 'layer' | 'fill' | 'gap';
 export const EXTRUDERS_LIMIT = 16;
 export type PaintNode = number | PaintNode[];
 export type Painting = Map<number, PaintNode>;
@@ -92,14 +94,21 @@ interface CursorShape {
   touches(tri: Tri): boolean;
 }
 
+const HEIGHT_TOUCH_TOLERANCE = 1e-5;
+
 class HeightCursor implements CursorShape {
-  constructor(private readonly world: THREE.Matrix4, private readonly z0: number, private readonly height: number) {}
+  constructor(private readonly world: THREE.Matrix4, private readonly z0: number, private readonly z1: number, private readonly includeBoundary = false) {}
   private z = (p: THREE.Vector3) => p.clone().applyMatrix4(this.world).z;
-  inside = (p: THREE.Vector3) => { const z = this.z(p); return z > this.z0 - 0.02 && z < this.z0 + this.height + 0.02; };
+  inside = (p: THREE.Vector3) => {
+    const z = this.z(p);
+    return this.includeBoundary
+      ? z >= this.z0 - HEIGHT_TOUCH_TOLERANCE && z <= this.z1 + HEIGHT_TOUCH_TOLERANCE
+      : z > this.z0 - 0.02 && z < this.z1 + 0.02;
+  };
   faces = () => true;
   touches(tri: Tri) {
     const zs = tri.map(this.z);
-    return !(zs.every((z) => z < this.z0 - 1e-5) || zs.every((z) => z > this.z0 + this.height + 1e-5));
+    return !(zs.every((z) => z < this.z0 - HEIGHT_TOUCH_TOLERANCE) || zs.every((z) => z > this.z1 + HEIGHT_TOUCH_TOLERANCE));
   }
 }
 
@@ -167,10 +176,54 @@ export function brush(g: THREE.BufferGeometry, painting: Painting | null, hit: n
 
 export function heightRange(g: THREE.BufferGeometry, painting: Painting | null, hit: number, world: THREE.Matrix4, z0: number, height: number,
   state: number): Painting | null {
-  const cursor = new HeightCursor(world, z0, height);
+  const cursor = new HeightCursor(world, z0, z0 + height);
   const limit = 0.1 / world.getMaxScaleOnAxis(), limit2 = limit * limit;
   const tris = grow(g, hit, (t) => cursor.touches(vertices(g, t)));
   return update(painting, tris, (node, t) => brushNode(node, vertices(g, t), cursor, state, limit2, 0));
+}
+
+function rangeProfile(p: SlicingParams, ranges: readonly LayerRange[]): number[] {
+  const spans: { lo: number; hi: number; height: number }[] = [{ lo: 0, hi: p.first, height: p.first }];
+  for (const r of [...ranges].sort((a, b) => a.z[0] - b.z[0])) {
+    const lo = Math.max(r.z[0], spans[spans.length - 1].hi), hi = Math.min(r.z[1], p.height);
+    if (lo + 1e-4 < hi && r.layer_height > 0) spans.push({ lo, hi, height: r.layer_height });
+  }
+  const out: number[] = [], near = (a: number, b: number) => Math.abs(a - b) < 1e-4;
+  const append = (z: number, height: number) => {
+    const n = out.length;
+    if (n && near(out[n - 1], height)) {
+      if (near(out[n - 2], z)) return;
+      if (n >= 4 && near(out[n - 3], height)) { out[n - 2] = z; return; }
+    }
+    out.push(z, height);
+  };
+  for (const { lo, hi, height } of spans) {
+    const z = out.length ? out[out.length - 2] : 0;
+    if (lo > z + 1e-4) append(z, p.layer), append(lo, p.layer);
+    append(lo, height);
+    append(hi, height);
+  }
+  const z = out.length ? out[out.length - 2] : 0;
+  if (z < p.height) append(z, p.layer), append(p.height, p.layer);
+  return out.length >= 4 ? out : baseProfile(p);
+}
+
+export function layerBrushBand(p: SlicingParams, profile: number[], ranges: readonly LayerRange[] | undefined, z: number, count: number) {
+  const n = Math.floor(count);
+  if (!(p.first > 0 && p.height > 0 && n > 0 && Number.isFinite(z)) || z < -1e-7 || z > p.height + 1e-7) return null;
+  const layers = objectLayers(p, ranges !== undefined ? rangeProfile(p, ranges) : profile), countLayers = layers.length / 2;
+  if (countLayers < 1) return null;
+  let clicked = countLayers - 1;
+  for (let i = 0; i < countLayers; i++) if (z < layers[2 * i + 1]) { clicked = i; break; }
+  const first = Math.max(0, clicked - n + 1);
+  return { z0: layers[2 * first], z1: layers[2 * clicked + 1], first, clicked };
+}
+
+export function layerRange(g: THREE.BufferGeometry, painting: Painting | null, world: THREE.Matrix4, z0: number, z1: number,
+  state: number): Painting | null {
+  const cursor = new HeightCursor(world, z0, z1, true), tris: number[] = [];
+  for (let t = 0, T = triangleCount(g); t < T; t++) if (cursor.touches(vertices(g, t))) tris.push(t);
+  return update(painting, tris, (node, t) => brushNode(node, vertices(g, t), cursor, state, 0, 0));
 }
 
 export const paintTriangle = (painting: Painting | null, hit: number, state: number) => update(painting, [hit], () => state);
@@ -338,15 +391,9 @@ export function paintJson(o: Paintable): Record<string, Record<string, string>> 
   for (const kind of PAINT_KINDS) {
     const painting = paintOf(o, kind);
     if (!painting) continue;
-    const degenerate: number[] = [];
-    for (let t = 0, T = triangleCount(o.geometry); t < T; t++) {
-      const a = corner(o.geometry, t, 0), b = corner(o.geometry, t, 1), c = corner(o.geometry, t, 2);
-      if (a === b || b === c || a === c) degenerate.push(t);
-    }
-    const before = (t: number) => { let lo = 0, hi = degenerate.length; while (lo < hi) { const m = (lo + hi) >> 1; if (degenerate[m] < t) lo = m + 1; else hi = m; } return lo; };
     const map: Record<string, string> = {};
     for (const [t, node] of [...painting].sort((x, y) => x[0] - y[0]))
-      if (!degenerate.includes(t)) map[String(t - before(t))] = paintString(node);
+      map[String(t)] = paintString(node);
     if (Object.keys(map).length) out[kind] = map;
   }
   return Object.keys(out).length ? out : undefined;
@@ -354,15 +401,16 @@ export function paintJson(o: Paintable): Record<string, Record<string, string>> 
 
 export interface PaintTool {
   tool: BrushTool; radius: number; angle: number;
-  height: number; filament: number;
+  height: number; layers: number; filament: number;
   gapArea: number; highlight: number; overhangsOnly: boolean;
   edges: boolean;
 }
 export const RADIUS = { min: 0.4, max: 8, step: 0.2 } as const;
 export const ANGLE = { min: 0, max: 90, step: 5 } as const;
 export const HEIGHT = { min: 0.1, max: 8, step: 0.2 } as const;
+export const LAYERS = { min: 5, max: 100, step: 1 } as const;
 export const GAP_AREA = { min: 0, max: 5, step: 0.05 } as const;
-let tool: PaintTool = { tool: 'circle', radius: 1, angle: 30, height: 1, filament: 1, gapArea: 0, highlight: 0, overhangsOnly: false, edges: false };
+let tool: PaintTool = { tool: 'circle', radius: 1, angle: 30, height: 1, layers: 5, filament: 1, gapArea: 0, highlight: 0, overhangsOnly: false, edges: false };
 const listeners = new Set<() => void>();
 export const paintTool = () => tool;
 export function setPaintTool(patch: Partial<PaintTool>) {
@@ -372,12 +420,19 @@ export function setPaintTool(patch: Partial<PaintTool>) {
   tool.gapArea = Math.min(GAP_AREA.max, Math.max(GAP_AREA.min, tool.gapArea));
   tool.highlight = Math.min(90, Math.max(0, tool.highlight));
   tool.height = Math.min(HEIGHT.max, Math.max(HEIGHT.min, Math.round(tool.height * 100) / 100));
+  tool.layers = Math.min(LAYERS.max, Math.max(LAYERS.min, Math.round(tool.layers)));
   listeners.forEach((l) => l());
 }
 export const subscribePaintTool = (l: () => void) => (listeners.add(l), () => void listeners.delete(l));
 
 export const canPaint = (s: State) => !!s.selected && !s.selected.all &&
   !!s.objects.find((o) => o.id === s.selected!.object && (!o.project ? !s.project : canPaintProject(o)));
+
+export function canUseLayerBrush(s: State, o: PlateObject): boolean {
+  const process = effectiveConfig(s, 'process');
+  return String(o.settings.nonplanar_mode ?? process.nonplanar_mode ?? 'off') === 'off' &&
+    String(o.settings.nonplanar_wave ?? process.nonplanar_wave ?? 'off') === 'off';
+}
 
 const canPaintProject = (o: State['objects'][number]) => !!o.project?.paintable &&
   !o.project.placeholder && !o.volumes?.some((v) => v.type === 'part');
@@ -393,7 +448,7 @@ export const PAINT_STEP: Record<PaintKind, string> = {
 export const PAINT_TOOLS: Record<PaintKind, [BrushTool, string, string][]> = {
   support: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['fill', 'fill_paint', 'Fill'], ['gap', 'gap_fill', 'Gap Fill']],
   seam: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere']],
-  fuzzy: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['fill', 'fill_paint', 'Fill']],
+  fuzzy: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['layer', 'height_range_layer', 'Layers'], ['fill', 'fill_paint', 'Fill']],
   color: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['triangle', 'triangle_paint', 'Triangle'],
     ['height', 'height_range', 'Height Range'], ['fill', 'fill_paint', 'Fill'], ['gap', 'gap_fill', 'Gap Fill']],
 };

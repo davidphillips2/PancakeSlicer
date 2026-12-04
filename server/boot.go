@@ -19,16 +19,16 @@ type bootShape struct {
 	Slots     []bootSlot  `json:"slots"`
 	RailWidth json.Number `json:"railWidth,omitempty"`
 	Notice    *bootNotice `json:"notice,omitempty"`
-	Picker *bootPicker `json:"picker,omitempty"`
-	Projects int `json:"projects"`
-	Folders []string `json:"folders,omitempty"`
+	Picker    *bootPicker `json:"picker,omitempty"`
+	Projects  int         `json:"projects"`
+	Folders   []string    `json:"folders,omitempty"`
 }
 
 type bootPicker struct {
-	Vendor  string  `json:"vendor"`
-	Model   string  `json:"model"`
-	Variant string  `json:"variant"`
-	Nozzle  float64 `json:"nozzle,omitempty"`
+	Vendor  string    `json:"vendor"`
+	Model   string    `json:"model"`
+	Variant string    `json:"variant"`
+	Nozzle  float64   `json:"nozzle,omitempty"`
 	Nozzles []float64 `json:"nozzles,omitempty"`
 }
 
@@ -194,6 +194,12 @@ func materialDiffers(tray, filament string) bool {
 }
 
 func (s *Server) bootScript(r *http.Request) []byte {
+	if s.tokens.required() {
+		token := s.tokens.identify(r)
+		if token == nil || !token.allows("read") {
+			return nil
+		}
+	}
 	shape := s.bootShape(pageProject(r.URL.Path))
 	if shape == nil {
 		return nil

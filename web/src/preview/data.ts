@@ -237,6 +237,7 @@ export function prewarmMovesLoader() {
 
 export function loadMoves(src: WorkerIn, on: LoadHandlers, colours?: string[]): { data: PreviewData; cancel(): void } {
   const d = new PreviewData();
+  if (colours?.length) d.meta = { ...d.meta, extruder_colors: colours };
   d.sourceUrl = src.url?.split('?')[0];
   let worker: Worker;
   try {
@@ -247,16 +248,19 @@ export function loadMoves(src: WorkerIn, on: LoadHandlers, colours?: string[]): 
     queueMicrotask(() => on.error(d, d.error!));
     return { data: d, cancel() {} };
   }
+  let active = true;
+  const cancel = () => { active = false; worker.terminate(); };
   const fail = (message: string) => {
-    if (d.error) return;
+    if (!active) return;
     d.error = message;
-    worker.terminate();
+    cancel();
     on.error(d, message);
   };
   worker.onerror = (e) => { e.preventDefault(); fail(e.message || 'Oops! The 3D preview worker stopped'); };
   worker.onmessageerror = () => fail('Oops! Couldn\'t load the preview data into the 3D viewer');
   let frameWork = 0, frameWatched = false;
   worker.onmessage = (e: MessageEvent<WorkerOut>) => {
+    if (!active) return;
     try {
       const m = e.data;
       if (m.kind === 'header') {
@@ -273,21 +277,21 @@ export function loadMoves(src: WorkerIn, on: LoadHandlers, colours?: string[]): 
           requestAnimationFrame(() => { frameWatched = false; frameWork = 0; });
         }
         let ready = false;
-        const ack = () => { if (!ready) { ready = true; worker.postMessage({ kind: 'ready' }); } };
+        const ack = () => { if (active && !ready) { ready = true; worker.postMessage({ kind: 'ready' }); } };
         if (frameWork < 8) setTimeout(ack, 0);
         else {
           const timer = setTimeout(ack, 32);
           requestAnimationFrame(() => { clearTimeout(timer); ack(); });
         }
       } else if (m.kind === 'done') {
-        d.meta = colours ? { ...m.meta, extruder_colors: colours } : m.meta;
+        d.meta = colours?.length && !m.meta.extruder_colors?.length ? { ...m.meta, extruder_colors: colours } : m.meta;
         d.setLayers(m.layers);
         d.loadMs = m.ms;
         d.bytes = m.bytes;
         d.layerTableMatches = m.layerTableMatches;
         d.done = true;
-        worker.terminate();
         on.done(d);
+        cancel();
       } else {
         fail(m.message);
       }
@@ -296,5 +300,5 @@ export function loadMoves(src: WorkerIn, on: LoadHandlers, colours?: string[]): 
   try { worker.postMessage(src); } catch (err) {
     queueMicrotask(() => fail(String(err instanceof Error ? err.message : err)));
   }
-  return { data: d, cancel: () => worker.terminate() };
+  return { data: d, cancel };
 }

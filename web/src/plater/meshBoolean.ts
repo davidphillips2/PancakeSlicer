@@ -17,7 +17,7 @@ const partStl = (o: PlateObject, k: PartKey) => {
 
 function withMain(o: PlateObject, geometry: THREE.BufferGeometry, source: File, c: THREE.Vector3): PlateObject {
   const back = new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z);
-  const next: PlateObject = { ...o, geometry, source, paint: undefined, brimEars: undefined, volumes: o.volumes?.map((v) => ({ ...v, matrix: back.clone().multiply(new THREE.Matrix4().fromArray(v.matrix)).elements })) };
+  const next: PlateObject = { ...o, geometry, source, simplification: undefined, paint: undefined, brimEars: undefined, volumes: o.volumes?.map((v) => ({ ...v, matrix: back.clone().multiply(new THREE.Matrix4().fromArray(v.matrix)).elements })) };
   next.instances = o.instances.map((i) => {
     const was = c.clone().applyMatrix4(instanceMatrix(o, i)), now = new THREE.Vector3().applyMatrix4(instanceMatrix(next, i));
     return { ...i, x: i.x + was.x - now.x, y: i.y + was.y - now.y, z: (i.z ?? 0) + was.z - now.z };

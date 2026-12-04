@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { useEffect, useReducer } from 'react';
 import type { JobStatus } from '../api/types';
 import { RANGE_PALETTE, type RGB } from './colors';
@@ -47,11 +48,12 @@ export function loadSurfaceGrid(id: string): Promise<void> {
   if (loaded.has(id)) return Promise.resolve();
   let p = pending.get(id);
   if (!p) {
-    p = fetch(`/api/jobs/${id}/surface-grid`)
+    p = fetch(appUrl(`/api/jobs/${id}/surface-grid`))
       .then(async (r) => {
         if (!r.ok) throw new Error(`${r.status}`);
         const g = await r.json();
         loaded.set(id, g && typeof g === 'object' ? decode(g) : null);
+        if (loaded.size > 4) loaded.delete(loaded.keys().next().value!);
       })
       .finally(() => pending.delete(id));
     pending.set(id, p);

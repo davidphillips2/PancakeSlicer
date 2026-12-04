@@ -8,6 +8,7 @@
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/ConformalTravel.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/libslic3r.h"
 #include "CurvedTopsSurface.hpp"
@@ -72,6 +73,8 @@ NonplanarClearanceModel NonplanarClearanceModel::from_print(const PrintConfig &c
         }
     }
     for (const auto &[bottom, r] : radius) out.nozzle.push_back({bottom, r});
+    if (out.nozzle.empty())
+        out.nozzle.push_back({out.contact_allowance_mm, Nonplanar::nozzle_land(head).boxes.front().max.x()});
     return out;
 }
 
@@ -193,6 +196,13 @@ public:
     template<typename F> void visit_cells(double x, double y, double radius, F &&f) const {
         const int ix0 = std::max(index(x - radius), m_x0), ix1 = std::min(index(x + radius), m_x0 + m_nx - 1);
         const int iy0 = std::max(index(y - radius), m_y0), iy1 = std::min(index(y + radius), m_y0 + m_ny - 1);
+        for (int ix = ix0; ix <= ix1; ++ ix)
+            for (int iy = iy0; iy <= iy1; ++ iy)
+                f(slot(ix, iy));
+    }
+    template<typename F> void visit_cells_in(double x_lo, double y_lo, double x_hi, double y_hi, F &&f) const {
+        const int ix0 = std::max(index(x_lo), m_x0), ix1 = std::min(index(x_hi), m_x0 + m_nx - 1);
+        const int iy0 = std::max(index(y_lo), m_y0), iy1 = std::min(index(y_hi), m_y0 + m_ny - 1);
         for (int ix = ix0; ix <= ix1; ++ ix)
             for (int iy = iy0; iy <= iy1; ++ iy)
                 f(slot(ix, iy));
@@ -653,6 +663,19 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
             if (it != tops.begin())
                 earliest[i] = std::min(base[i], 2 * std::prev(it)->second + 1);
         }
+        for (size_t i = 0; i < all.size(); ++ i) {
+            const ExtrusionPath &path = *sampled[size_t(all[i].path)].path;
+            if (! path.nonplanar_source || path.distance_to_top < 0.001f)
+                continue;
+            double top = all[i].z;
+            if (i > 0 && all[i - 1].path == all[i].path)
+                top = std::max(top, 0.5 * (all[i - 1].z + all[i].z));
+            if (i + 1 < all.size() && all[i + 1].path == all[i].path)
+                top = std::max(top, 0.5 * (all[i].z + all[i + 1].z));
+            auto it = std::lower_bound(tops.begin(), tops.end(), std::make_pair(top - 5e-4, std::numeric_limits<int>::min()));
+            if (it != tops.begin())
+                earliest[i] = std::max(earliest[i], 2 * std::prev(it)->second);
+        }
     };
     compute_earliest();
     std::vector<std::pair<size_t, size_t>> spans;
@@ -778,18 +801,21 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
         };
         const double r = reach(t);
         if (r > 0.)
-            grid.visit_cells(s0.x, s0.y, r, [&](size_t cell) {
+            grid.visit_cells_in(std::max(s0.x - r, bounds.min.x()), std::max(s0.y - r, bounds.min.y()),
+                                std::min(s0.x + r, bounds.max.x()), std::min(s0.y + r, bounds.max.y()), [&](size_t cell) {
                 visit_group(fine_groups[cell], fine_samples, s0.z + block_dz_min, std::numeric_limits<double>::max(), check);
             });
         if (! model.boxes.empty()) {
             double lowest_floor = std::numeric_limits<double>::max();
             for (const NonplanarClearanceModel::Box &b : model.boxes)
                 lowest_floor = std::min(lowest_floor, s0.z + b.bottom - model.safety_mm + model.contact_tolerance);
+            const double cx_lo = std::max({ std::floor((s0.x + box_x_min - 0.5) / coarse_cell), double(coarse.x0()), double(coarse.index(bounds.min.x())) });
+            const double cx_hi = std::min({ std::floor((s0.x + box_x_max + 0.5) / coarse_cell), double(coarse.x1()), double(coarse.index(bounds.max.x())) });
+            const double cy_lo = std::max({ std::floor((s0.y + box_y_min - 0.5) / coarse_cell), double(coarse.y0()), double(coarse.index(bounds.min.y())) });
+            const double cy_hi = std::min({ std::floor((s0.y + box_y_max + 0.5) / coarse_cell), double(coarse.y1()), double(coarse.index(bounds.max.y())) });
             if (zmax > lowest_floor)
-                for (double cx = std::max(std::floor((s0.x + box_x_min - 0.5) / coarse_cell), double(coarse.x0()));
-                     cx <= std::min(std::floor((s0.x + box_x_max + 0.5) / coarse_cell), double(coarse.x1())); cx += 1.)
-                    for (double cy = std::max(std::floor((s0.y + box_y_min - 0.5) / coarse_cell), double(coarse.y0()));
-                         cy <= std::min(std::floor((s0.y + box_y_max + 0.5) / coarse_cell), double(coarse.y1())); cy += 1.) {
+                for (double cx = cx_lo; cx <= cx_hi; cx += 1.)
+                    for (double cy = cy_lo; cy <= cy_hi; cy += 1.) {
                         const int k = coarse_key((cx + 0.5) * coarse_cell, (cy + 0.5) * coarse_cell);
                         if (k < 0 || ! coarse_used[size_t(k)] || coarse_zmax[size_t(k)] <= lowest_floor)
                             continue;
@@ -830,7 +856,8 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
     bool reset_raw = false;
     std::vector<std::vector<int>> raw, old_raw, old_members;
     std::vector<std::vector<std::pair<int, int>>> unit_runs, old_unit_runs;
-    std::vector<char> raw_known, pending, old_known, changed;
+    std::vector<char> raw_known, pending, old_known, changed, eligible;
+    std::vector<int> changed_units;
     std::vector<int> old_unit_of;
     size_t refined_units = 0;
     std::set<std::pair<int, int>> dropped;
@@ -880,7 +907,7 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
                 }
                 for (size_t i = first; i < last; ++i) {
                     const Sampled &src = sampled[size_t(all[i].path)];
-                    if (edge_level[i] > 0 && ! (i > 0 && all[i - 1].path == all[i].path && edge_level[i - 1] > 0))
+                    if (edge_level[i] > 0 && ! (i > 0 && all[i - 1].path == all[i].path && edge_level[i - 1] > 0 && earliest[i - 1] == earliest[i]))
                         ++ edge_run;
                     if (i > 0 && edge_level[i] == 0 && edge_level[i - 1] == 0 &&
                         all[i].path == all[i - 1].path && earliest[i] == earliest[i - 1]) {
@@ -1006,6 +1033,11 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
             };
             group_cells(coarse, cell_groups, cell_samples);
             group_cells(grid, fine_groups, fine_samples);
+            eligible.assign(size_t(next), 0);
+            changed_units.clear();
+            for (int u = 0; u < next; ++ u)
+                if (changed[size_t(u)])
+                    changed_units.push_back(u);
             for (int u = 0; u < next; ++ u) {
                 if (changed[size_t(u)])
                     continue;
@@ -1082,15 +1114,25 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
             [&]() { return std::make_pair(std::vector<int>(collected_for.size(), -1), std::vector<int>()); });
         auto collect_dependents = [&](int u, bool only_changed, Slot from, Slot to, std::vector<int> &out) {
             work += members.size() + members[size_t(u)].size();
-            std::vector<char> eligible(members.size(), 0);
+            std::vector<int> picked;
+            struct Unpick {
+                std::vector<char> &eligible;
+                std::vector<int>  &picked;
+                ~Unpick() { for (int v : picked) eligible[size_t(v)] = 0; }
+            } unpick { eligible, picked };
             double material_top = -std::numeric_limits<double>::max();
-            for (size_t v = 0; v < members.size(); ++v) {
-                const Slot key {earliest[size_t(members[v].back())], unit_base[v]};
-                if (int(v) != u && key > from && key <= to && (!only_changed || changed[v])) {
-                    eligible[v] = 1;
-                    material_top = std::max(material_top, unit_zmax[v]);
+            const auto pick = [&](int v) {
+                const Slot key {earliest[size_t(members[size_t(v)].back())], unit_base[size_t(v)]};
+                if (v != u && key > from && key <= to) {
+                    eligible[size_t(v)] = 1;
+                    picked.push_back(v);
+                    material_top = std::max(material_top, unit_zmax[size_t(v)]);
                 }
-            }
+            };
+            if (only_changed)
+                for (int v : changed_units) pick(v);
+            else
+                for (int v = 0; v < int(members.size()); ++v) pick(v);
             if (material_top == -std::numeric_limits<double>::max()) return;
             for (int v : out) collected_for[size_t(v)] = u;
             std::fill(collected_for.begin() + members.size(), collected_for.end(), -1);
@@ -1108,8 +1150,9 @@ NonplanarDeferral plan_nonplanar_deferral(const PrintObject &object, const Nonpl
                     });
                 };
                 const double grow = max_half_width + model.bead_margin + model.safety_mm + model.sample_step;
-                for (size_t v = 0; v < changed.size(); ++v) {
-                    if (!eligible[v] || collected_for[v] == u) continue;
+                for (const int picked_unit : picked) {
+                    const size_t v = size_t(picked_unit);
+                    if (collected_for[v] == u) continue;
                     BoundingBoxf3 &box = unit_bounds[v];
                     if (!box.defined)
                         for (int m : members[v]) box.merge(Vec3d(all[size_t(m)].x, all[size_t(m)].y, all[size_t(m)].z));

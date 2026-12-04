@@ -55,6 +55,7 @@ public:
     bool is_smaller_width_perimeter;
     unsigned short                      depth;
     bool                                is_thin_wall_hole = false;
+    bool                                is_narrow_wall_hole = false;
     std::vector<PerimeterGeneratorLoop> children;
 
     PerimeterGeneratorLoop(const Polygon &polygon, unsigned short depth, bool is_contour, bool is_small_width_perimeter = false) :
@@ -499,7 +500,8 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                 assert(extrusion_loop.paths.front().first_point() == extrusion_loop.paths.back().last_point());
                 extrusion_coll.append(std::move(extrusion_loop));
                 const bool thin_wall_hole = !pg_extrusion.is_contour && pg_extrusions.size() == 2;
-                if (thin_wall_hole && perimeter_generator.config->wall_sequence != WallSequence::OuterInner)
+                if (thin_wall_hole && perimeter_generator.config->wall_sequence != WallSequence::OuterInner &&
+                    !perimeter_generator.outer_walls_first_for_brim())
                     std::reverse(extrusion_coll.entities.begin(), extrusion_coll.entities.end());
             }
             else {
@@ -1679,11 +1681,20 @@ void PerimeterGenerator::process_classic()
                 last = std::move(offsets);
 
                 if (i == 0 && ! holes[0].empty()) {
-                    const float    room  = float(0.5 * (ext_perimeter_spacing2 + gap_fill_min_width));
-                    const Polygons reach = to_polygons(offset2_ex(last, -room, room + float(SCALED_EPSILON)));
-                    for (PerimeterGeneratorLoop &hole : holes[0])
-                        hole.is_thin_wall_hole = intersection_pl(Polylines{ hole.polygon.split_at_first_point() },
-                            ClipperUtils::clip_clipper_polygons_with_subject_bbox(reach, get_extents(hole.polygon).inflated(SCALED_EPSILON))).empty();
+                    auto reach = [&last](double room) {
+                        return to_polygons(offset2_ex(last, -float(room), float(room) + float(SCALED_EPSILON)));
+                    };
+                    auto out_of_reach = [](const Polygon &hole, const Polygons &reach) {
+                        return intersection_pl(Polylines{ hole.split_at_first_point() },
+                            ClipperUtils::clip_clipper_polygons_with_subject_bbox(reach, get_extents(hole).inflated(SCALED_EPSILON))).empty();
+                    };
+                    const bool     narrow_holes_ordered = this->config->wall_sequence == WallSequence::InnerOuterInner;
+                    const Polygons gap_fill_reach       = reach(0.5 * (ext_perimeter_spacing2 + gap_fill_min_width));
+                    const Polygons inner_wall_reach     = narrow_holes_ordered ? reach(ext_perimeter_spacing2 + min_spacing / 2.) : Polygons();
+                    for (PerimeterGeneratorLoop &hole : holes[0]) {
+                        hole.is_thin_wall_hole   = out_of_reach(hole.polygon, gap_fill_reach);
+                        hole.is_narrow_wall_hole = narrow_holes_ordered && out_of_reach(hole.polygon, inner_wall_reach);
+                    }
                 }
 
                 if (i == 0 && i!=loop_number && only_one_wall_top && !surface.is_bridge() && this->upper_slices != NULL) {
@@ -1797,13 +1808,12 @@ void PerimeterGenerator::process_classic()
             }
 
             bool is_outer_wall_first = this->config->wall_sequence == WallSequence::OuterInner;
-            if (is_outer_wall_first ||
-                (this->layer_id == 0 &&
-                    (this->object_config->brim_type == BrimType::btOuterOnly ||
-                     this->object_config->brim_type == BrimType::btLeadingEdgeOnly) &&
-                    this->object_config->brim_width.value > 0))
+            const PerimeterGeneratorLoops &island_loops = contours.front();
+            const bool narrow_wall_hole_island = island_loops.size() == 1 && island_loops.front().children.size() == 1 &&
+                                                 island_loops.front().children.front().is_narrow_wall_hole;
+            if (is_outer_wall_first || this->outer_walls_first_for_brim())
                 entities.reverse();
-            else if ((this->config->wall_sequence == WallSequence::InnerOuterInner) && layer_id > 0){
+            else if ((this->config->wall_sequence == WallSequence::InnerOuterInner) && layer_id > 0 && !narrow_wall_hole_island){
                 entities.reverse();
                 if(entities.entities.size()>2){
                     int position = 0;
@@ -2214,6 +2224,90 @@ static bool arachne_lines_touch(const Arachne::ExtrusionLine &a, const Arachne::
     return one_way(a, b) || one_way(b, a);
 }
 
+static void renumber_inner_walls_by_depth(const Arachne::VariableWidthLines &outer_walls, std::vector<Arachne::VariableWidthLines> &inner_walls,
+                                          coord_t outer_touch, coord_t inner_touch)
+{
+    std::vector<Arachne::ExtrusionLine> lines;
+    for (Arachne::VariableWidthLines &group : inner_walls)
+        for (Arachne::ExtrusionLine &el : group)
+            if (!el.empty())
+                lines.emplace_back(std::move(el));
+    if (lines.empty())
+        return;
+
+    auto grown_bbox = [](const Arachne::ExtrusionLine &el) {
+        BoundingBox bbox;
+        coord_t     widest = 0;
+        for (const Arachne::ExtrusionJunction &j : el.junctions) {
+            bbox.merge(j.p);
+            widest = std::max(widest, j.w);
+        }
+        return bbox.inflated(widest);
+    };
+    std::vector<BoundingBox> line_bboxes;
+    line_bboxes.reserve(lines.size());
+    for (const Arachne::ExtrusionLine &el : lines)
+        line_bboxes.emplace_back(grown_bbox(el));
+    const double rounding        = double(scaled<coord_t>(0.001));
+    const double outer_threshold = double(outer_touch) + rounding;
+    const double inner_threshold = double(inner_touch) + rounding;
+    auto touch = [&lines, &line_bboxes, inner_threshold](size_t a, size_t b) {
+        return line_bboxes[a].overlap(line_bboxes[b]) && arachne_lines_touch(lines[a], lines[b], inner_threshold);
+    };
+
+    std::vector<size_t> depth(lines.size(), 0);
+    std::vector<size_t> frontier;
+    for (const Arachne::ExtrusionLine &outer : outer_walls) {
+        const BoundingBox outer_bbox = grown_bbox(outer);
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (depth[i] == 0 && lines[i].inset_idx == 1 && outer_bbox.overlap(line_bboxes[i]) && arachne_lines_touch(outer, lines[i], outer_threshold)) {
+                depth[i] = 1;
+                frontier.push_back(i);
+            }
+    }
+    std::vector<size_t> numbered = frontier;
+    for (size_t level = 1; !frontier.empty(); ++level) {
+        std::vector<size_t> next;
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (depth[i] == 0 && lines[i].inset_idx == level + 1)
+                for (size_t f : frontier)
+                    if (touch(f, i)) {
+                        depth[i] = level + 1;
+                        next.push_back(i);
+                        break;
+                    }
+        numbered.insert(numbered.end(), next.begin(), next.end());
+        frontier = std::move(next);
+    }
+
+    frontier = std::move(numbered);
+    while (!frontier.empty()) {
+        std::vector<size_t> next;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (depth[i] != 0)
+                continue;
+            size_t deepest = 0;
+            for (size_t f : frontier)
+                if (depth[f] > deepest && touch(f, i))
+                    deepest = depth[f];
+            if (deepest > 0) {
+                depth[i] = deepest + 1;
+                next.push_back(i);
+            }
+        }
+        frontier = std::move(next);
+    }
+
+    inner_walls.clear();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (depth[i] > 0)
+            lines[i].inset_idx = depth[i];
+        if (inner_walls.size() < lines[i].inset_idx)
+            inner_walls.resize(lines[i].inset_idx);
+        inner_walls[lines[i].inset_idx - 1].emplace_back(std::move(lines[i]));
+    }
+}
+
 std::vector<int> findAllTouchingPerimeters(const std::vector<PerimeterGeneratorArachneExtrusion>& entities, const std::unordered_set<int>& referenceIndices, size_t threshold_external, size_t threshold_internal , size_t considered_inset_idx) {
     std::unordered_set<int> touchingIndices;
 
@@ -2242,18 +2336,31 @@ std::vector<PerimeterGeneratorArachneExtrusion> reorderPerimetersByProximity(std
     std::unordered_set<int> includedIndices;
 
     auto reorderFromReference = [&](int referenceIndex) {
-        std::unordered_set<int> firstLevelIndices;
-        firstLevelIndices.insert(referenceIndex);
-
-        std::vector<int> firstLevelTouchingIndices = findAllTouchingPerimeters(entities, firstLevelIndices, threshold_external, threshold_internal, 1);
+        std::vector<int> outerIndices{referenceIndex};
+        std::vector<int> firstLevelTouchingIndices;
+        for (size_t next = 0; next < outerIndices.size(); ++next)
+            for (int idx : findAllTouchingPerimeters(entities, {outerIndices[next]}, threshold_external, threshold_internal, 1)) {
+                if (std::find(firstLevelTouchingIndices.begin(), firstLevelTouchingIndices.end(), idx) != firstLevelTouchingIndices.end())
+                    continue;
+                firstLevelTouchingIndices.push_back(idx);
+                for (size_t i = 0; i < entities.size(); ++i)
+                    if (entities[i].extrusion->inset_idx == 0 && includedIndices.count(int(i)) == 0 &&
+                        std::find(outerIndices.begin(), outerIndices.end(), int(i)) == outerIndices.end() &&
+                        arachne_lines_touch(*entities[i].extrusion, *entities[idx].extrusion, double(threshold_external)))
+                        outerIndices.push_back(int(i));
+            }
+        std::stable_partition(outerIndices.begin(), outerIndices.end(),
+                              [&entities](int idx) { return entities[idx].extrusion->is_closed && !entities[idx].is_contour; });
         if (!firstLevelTouchingIndices.empty()) {
             auto maxIt = std::max_element(firstLevelTouchingIndices.begin(), firstLevelTouchingIndices.end(), [&entities](int a, int b) {
                 return entities[a].extrusion->getLength() < entities[b].extrusion->getLength();
             });
             std::iter_swap(maxIt, firstLevelTouchingIndices.end() - 1);
         }
-        reordered.push_back(entities[referenceIndex]);
-        includedIndices.insert(referenceIndex);
+        for (int idx : outerIndices) {
+            reordered.push_back(entities[idx]);
+            includedIndices.insert(idx);
+        }
 
         for (int idx : firstLevelTouchingIndices) {
             if (includedIndices.count(idx) == 0) {
@@ -2469,6 +2576,12 @@ void PerimeterGenerator::process_arachne()
                         for (Arachne::ExtrusionLine &el : inner_perimeter)
                             ++el.inset_idx;
 
+                if (!clip_walls_over_top && perimeters.size() == 1)
+                    renumber_inner_walls_by_depth(perimeters.front(), inner_perimeters,
+                                                  apply_precise_outer_wall ? ext_perimeter_spacing + perimeter_spacing / 2
+                                                                           : (ext_perimeter_spacing + perimeter_spacing) / 2,
+                                                  perimeter_spacing);
+
                 perimeters.insert(perimeters.end(), inner_perimeters.begin(), inner_perimeters.end());
                 infill_contour = union_ex(top_expolygons, inner_wall_tool_paths.getInnerContour());
             } else {
@@ -2505,7 +2618,7 @@ void PerimeterGenerator::process_arachne()
         
         if (layer_id == 0){
         	is_outer_wall_first =
-            	this->config->wall_sequence == WallSequence::OuterInner;
+            this->config->wall_sequence == WallSequence::OuterInner || this->outer_walls_first_for_brim();
         }
         if (is_outer_wall_first) {
             start_perimeter = 0;
@@ -2740,6 +2853,16 @@ ExPolygons PerimeterGenerator::printable_slices(const ExPolygons &slices) const
         min_width = print_config->spiral_mode ? std::min(min_width, min_feature_size) : min_feature_size;
     }
     return min_width > EPSILON ? opening_ex(slices, float(scale_(min_width / 2.))) : slices;
+}
+
+bool PerimeterGenerator::outer_walls_first_for_brim() const
+{
+    return layer_id == 0 && brim_puts_outer_walls_first(object_config->brim_type.value, object_config->brim_width.value);
+}
+
+bool brim_puts_outer_walls_first(BrimType brim_type, double brim_width)
+{
+    return brim_width > 0 && (brim_type == btOuterOnly || brim_type == btOuterAndInner || brim_type == btLeadingEdgeOnly);
 }
 
 std::vector<Polygons> PerimeterGenerator::generate_lower_polygons_series(float width)

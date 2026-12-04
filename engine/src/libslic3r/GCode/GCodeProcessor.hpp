@@ -19,6 +19,7 @@
 #include "libslic3r/GCode/ClearanceVerifier.hpp"
 #include "libslic3r/Nonplanar/Report.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cassert>
 #include <cstdint>
@@ -1214,7 +1215,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         bool   m_marlin_junctions{ false };
 
         GCodeProcessorResult m_result;
-        static unsigned int s_result_id;
+        static std::atomic<unsigned int> s_result_id;
 
     public:
         GCodeProcessor();

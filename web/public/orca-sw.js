@@ -11,14 +11,17 @@ const CACHE = `orca-immutable-v${VERSION}`;
 const MAX_ENTRIES = 48;
 const IMMUTABLE = [/^\/api\/jobs\/[^/]+\/(?:moves|download)$/, /^\/api\/project-thumbnails\/[^/]+$/];
 const JOB = /^\/api\/jobs\/([^/]+)$/;
+const ROOT = new URL(self.registration.scope).pathname;
+const local = (pathname) => pathname.startsWith(ROOT) ? pathname.slice(ROOT.length - 1) : null;
+const pattern = (path) => ROOT.replace(/[\\:*?+(){}]/g, '\\$&') + path.slice(1);
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   if (!event.addRoutes || typeof URLPattern === 'undefined') return;
-  const fetchEvent = (pathname) => ({ condition: { urlPattern: new URLPattern({ pathname }) }, source: 'fetch-event' });
+  const fetchEvent = (pathname) => ({ condition: { urlPattern: new URLPattern({ pathname: pattern(pathname) }) }, source: 'fetch-event' });
   // First match wins: the job and thumbnail routes reach the handler, everything else the network.
   event.waitUntil(event.addRoutes([fetchEvent('/api/jobs/*'), fetchEvent('/api/project-thumbnails/*'),
-    { condition: { urlPattern: new URLPattern({ pathname: '/*' }) }, source: 'network' }]).catch(() => {}));
+    { condition: { urlPattern: new URLPattern({ pathname: pattern('/*') }) }, source: 'network' }]).catch(() => {}));
 });
 
 self.addEventListener('activate', (event) => {
@@ -31,14 +34,15 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
+  const path = local(url.pathname);
+  if (url.origin !== self.location.origin || path === null) return;
   // A deleted job's files go with it.
-  const job = request.method === 'DELETE' && JOB.exec(url.pathname);
+  const job = request.method === 'DELETE' && JOB.exec(path);
   if (job) {
-    event.waitUntil(forget(`/api/jobs/${job[1]}/`));
+    event.waitUntil(forget(`${ROOT}api/jobs/${job[1]}/`));
     return;
   }
-  if (request.method !== 'GET' || request.headers.has('range') || !IMMUTABLE.some((r) => r.test(url.pathname))) return;
+  if (request.method !== 'GET' || request.headers.has('range') || !IMMUTABLE.some((r) => r.test(path))) return;
   event.respondWith(cacheFirst(request));
 });
 

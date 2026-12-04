@@ -237,8 +237,12 @@ func (c *Catalog) Job(lib *Library, in Request) (*SliceConfig, error) {
 	}
 	set(printer.Machine, "record")
 	set(withoutPlateSetup(in.Project.Machine), "project")
-	if printer.Plate != "" {
-		out.put("curr_bed_type", must(json.Marshal(printer.Plate)), "record")
+	if plate := c.BedTypeOf(printer, in.Project.Machine); plate != "" {
+		layer := "base"
+		if plate == printer.Plate {
+			layer = "record"
+		}
+		out.put("curr_bed_type", must(json.Marshal(plate)), layer)
 	}
 	out.target = out.print
 	catalog(process)
@@ -263,6 +267,12 @@ func (c *Catalog) Job(lib *Library, in Request) (*SliceConfig, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if len(used) == 0 {
+		if len(printer.Nozzles) == 0 {
+			return nil, fmt.Errorf("%s has no nozzles configured.", printer.Name)
+		}
+		used = []int{0}
 	}
 	lo, hi, limit, err := heightRange(printer, sources, used)
 	if err != nil {
@@ -412,11 +422,19 @@ func (c *Catalog) Job(lib *Library, in Request) (*SliceConfig, error) {
 				claim(k, v, "project")
 			}
 		}
+		for _, t := range []string{"nozzle_temperature", "nozzle_temperature_initial_layer"} {
+			if raw := FirstConfigText(config[t]); raw != "" {
+				temp, parseErr := strconv.ParseFloat(raw, 64)
+				if parseErr != nil || temp < 0 || temp > 500 {
+					return nil, fmt.Errorf("%s: nozzle temperature %s °C is out of safe range (0–500 °C).", f.Name, raw)
+				}
+			}
+		}
 		filamentConfigs = append(filamentConfigs, config)
 	}
 	filamentConfig := map[string]json.RawMessage{}
 	if len(filamentConfigs) > 0 {
-		if filamentConfig, err = assembleFilamentConfig(filamentConfigs, optionDictionary); err != nil {
+		if filamentConfig, err = AssembleFilamentConfig(filamentConfigs, optionDictionary); err != nil {
 			return nil, err
 		}
 	}
@@ -722,7 +740,11 @@ func nozzleValues(machine *Preset, sources []*Preset, nozzles []Nozzle) map[stri
 		out[key] = must(json.Marshal(list))
 	}
 	each("nozzle_diameter", func(n Nozzle) string { return strconv.FormatFloat(n.Diameter, 'f', -1, 64) })
-	if list := ConfigList(machine.Config["max_layer_height"]); len(list) == len(nozzles) {
+	list := ConfigList(machine.Config["max_layer_height"])
+	if merged := ConfigList(out["max_layer_height"]); len(merged) == len(list) {
+		list = merged
+	}
+	if len(list) == len(nozzles) {
 		next, changed := slices.Clone(list), false
 		for i, n := range nozzles {
 			if !SameMm(n.Diameter, sources[i].Nozzle) {
@@ -733,17 +755,47 @@ func nozzleValues(machine *Preset, sources []*Preset, nozzles []Nozzle) map[stri
 			out["max_layer_height"] = must(json.Marshal(next))
 		}
 	}
-	if nozzles[0].Volume != "" {
-		each("nozzle_volume_type", func(n Nozzle) string { return n.Volume })
+	column := func(list []string, i int) (string, bool) {
+		if len(list) == len(nozzles) {
+			if i < len(list) {
+				return list[i], true
+			}
+			return "", false
+		}
+		for col, id := range ids {
+			if n, _ := strconv.Atoi(id); n == i+1 && col < len(list) {
+				return list[col], true
+			}
+		}
+		return "", false
 	}
-	if nozzles[0].Type != "" {
-		each("extruder_type", func(n Nozzle) string { return n.Type })
+	declared := func(key, dflt string, get func(Nozzle) (string, bool)) {
+		if !slices.ContainsFunc(nozzles, func(n Nozzle) bool { _, ok := get(n); return ok }) {
+			return
+		}
+		merged, base := ConfigList(out[key]), ConfigList(machine.Config[key])
+		list := make([]string, len(nozzles))
+		for i, n := range nozzles {
+			if v, ok := get(n); ok {
+				list[i] = v
+			} else if v, ok := column(merged, i); ok {
+				list[i] = v
+			} else if v, ok := column(base, i); ok {
+				list[i] = v
+			} else {
+				list[i] = dflt
+			}
+		}
+		out[key] = must(json.Marshal(list))
 	}
-	if nozzles[0].Offset != nil {
-		each("extruder_offset", func(n Nozzle) string {
-			return strconv.FormatFloat(n.Offset[0], 'f', -1, 64) + "x" + strconv.FormatFloat(n.Offset[1], 'f', -1, 64)
-		})
-	}
+	declared("nozzle_volume_type", "Standard", func(n Nozzle) (string, bool) { return n.Volume, n.Volume != "" })
+	declared("extruder_type", "Direct Drive", func(n Nozzle) (string, bool) { return n.Type, n.Type != "" })
+	declared("extruder_offset", "0x0", func(n Nozzle) (string, bool) {
+		if n.Offset == nil {
+			return "", false
+		}
+		return strconv.FormatFloat(n.Offset[0], 'f', -1, 64) + "x" + strconv.FormatFloat(n.Offset[1], 'f', -1, 64), true
+	})
 	return out
 }
 

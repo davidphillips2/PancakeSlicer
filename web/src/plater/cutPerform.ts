@@ -7,7 +7,7 @@ import { undoable } from '../state/history';
 import { getState, newId, setState, toast, type Instance, type PlateObject, type Volume } from '../state/store';
 import { bakeStl, centred, instanceBox, instanceMatrix, loadMesh, nearestFreeSpot, objectMatrix } from './geometry';
 import { canPerformCut, cutNormal, cutPoint, cutTarget } from './cut';
-import { attachFiles, postJob } from '../api/blobs';
+import { attachFiles, postJob, type SliceInput } from '../api/blobs';
 
 interface Piece { side: 'upper' | 'lower' | `dowel-${number}`; triangles: number; open_edges: number; volume_mm3: number }
 
@@ -29,12 +29,12 @@ export async function performCut() {
     const n = cutNormal(c).transformDirection(toStl);
     if (n.z < -1 + 1e-9) n.set(1e-5, 0, -1).normalize();
     const joints = c.mode === 'dovetail' || c.connectors?.length ? await import('./cutJoints') : null;
-    const fd = new FormData();
-    fd.append('operation', 'cut');
-    fd.append('cut', [p.x, p.y, p.z, n.x, n.y, n.z].map((v) => v.toFixed(6)).join(','));
-    fd.append('cut_keep', c.toParts || c.keepUpper && c.keepLower ? 'both' : c.keepUpper ? 'upper' : 'lower');
-    if (c.placeLower && !c.toParts) fd.append('cut_place_lower', '1');
-    for (const [k, v] of Object.entries(joints?.jointFields(s, c, toStl, p, n) ?? {})) fd.append(k, v);
+    const fd = {} as SliceInput;
+    fd.operation = 'cut';
+    fd.cut = [p.x, p.y, p.z, n.x, n.y, n.z].map((v) => v.toFixed(6)).join(',');
+    fd.cut_keep = c.toParts || c.keepUpper && c.keepLower ? 'both' : c.keepUpper ? 'upper' : 'lower';
+    if (c.placeLower && !c.toParts) fd.cut_place_lower = true;
+    for (const [k, v] of Object.entries(joints?.jointFields(s, c, toStl, p, n) ?? {})) fd[k] = v;
     await attachFiles(fd, [{ name: 'cut.stl', blob: await bakeStl(o) }]);
     appendLibrary(fd, s);
     const response = await postJob(fd);
@@ -69,7 +69,7 @@ export async function performCut() {
       if (!f) continue;
       const geometry = await loadMesh(f.file);
       const centre = new THREE.Vector3(...geometry.userData.sourceCentre as [number, number, number]);
-      const piece: PlateObject = { ...o, project: undefined, id: newId(), name: f.file.name.replace(/\.stl$/, ''), source: f.file, geometry, rotX: side === 'upper' && c.flipUpper ? 180 : 0, rotY: 0,
+      const piece: PlateObject = { ...o, project: undefined, id: newId(), name: f.file.name.replace(/\.stl$/, ''), source: f.file, geometry, simplification: undefined, rotX: side === 'upper' && c.flipUpper ? 180 : 0, rotY: 0,
         scale: [1, 1, 1], settings: { ...o.settings }, instances: [] };
       for (const i of o.instances) {
         const m = instanceMatrix(o, i).multiply(objectMatrix(o).invert()).multiply(new THREE.Matrix4().makeTranslation(centre.x, centre.y, centre.z));
@@ -88,7 +88,7 @@ export async function performCut() {
       created.push(piece);
       placed.push(piece);
     }
-    if (signature !== plateSignature(getState())) throw new Error('The plate changed while we were cutting the model. Please try the cut again.');
+    if (signature !== plateSignature(getState())) throw new Error('Heads up—the plate changed while we were cutting the model. Give the cut another try!');
     const pieces = created.slice().reverse();
     const objects = s.objects.flatMap((ob) => (ob.id === o.id ? pieces : [ob]));
     const open = files.filter((f) => f.piece.open_edges > 0);
@@ -116,14 +116,14 @@ async function cutToParts(o: PlateObject, files: { piece: Piece; file: File }[],
   const lower = await load('lower'), upper = await load('upper');
   const box = new THREE.Box3().setFromBufferAttribute(lower.geometry.attributes.position as THREE.BufferAttribute).applyMatrix4(lower.toWorld);
   const at = box.getCenter(new THREE.Vector3());
-  const base: PlateObject = { ...o, project: undefined, id: newId(), name: o.name.replace(/\.(stl|obj)$/i, ''), source: lower.f.file, geometry: lower.geometry,
+  const base: PlateObject = { ...o, project: undefined, id: newId(), name: o.name.replace(/\.(stl|obj)$/i, ''), source: lower.f.file, geometry: lower.geometry, simplification: undefined,
     rotX: 0, rotY: 0, scale: [1, 1, 1], settings: { ...o.settings }, volumes: undefined, paint: undefined, layerProfile: undefined,
     instances: [{ ...inst, id: newId(), x: at.x, y: at.y, z: 0 }] };
   const [geometry, back] = centred(upper.geometry);
   const part: Volume = { id: newId(), name: `${base.name}_A`, type: 'part', geometry, extruder: 0, settings: {},
     matrix: instanceMatrix(base, base.instances[0]).invert().multiply(upper.toWorld).multiply(back).elements };
   const object: PlateObject = { ...base, volumes: [part] };
-  if (signature !== plateSignature(getState())) throw new Error('The plate changed while we were cutting the model. Please try the cut again.');
+  if (signature !== plateSignature(getState())) throw new Error('Heads up—the plate changed while we were cutting the model. Give the cut another try!');
   undoable('Cut by Plane', () => setState({ objects: s.objects.flatMap((ob) => (ob.id === o.id ? [object] : [ob])),
     selected: { object: object.id, instance: object.instances[0].id, allInstances: true }, gizmo: 'none', cut: null, toast: null }));
 }

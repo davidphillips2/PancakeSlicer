@@ -54,7 +54,7 @@ export function demoBuild(): Plugin {
     async buildStart() { catalogSlice(); await benchyFixture(); await sampleSlice(benchyPath()); },
     transformIndexHtml: {
       order: 'pre',
-      handler: (html) => html.replace(/\s*<link rel="preload" href="\/api\/[^>]+>/g, '')
+      handler: (html) => html.replace(/\s*<link rel="preload" href="\.?\/api\/[^>]+>/g, '')
         .replace('/src/bootstrap.ts', '/src/demo/bootstrap.ts'),
     },
     transform(code, file) {

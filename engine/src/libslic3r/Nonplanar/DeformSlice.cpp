@@ -1203,10 +1203,9 @@ bool compute_deform_slice(const PrintObject &object, DeformSlice &out, std::stri
             }
             Flattener flat{ object.config().seam_position.value, layer, seam_gap, Point(0, 0), {} };
             for (const LayerRegion *layerm : layer->regions()) {
-                ExtrusionEntityCollection perimeters = layerm->perimeters, fills = layerm->fills, thin_fills = layerm->thin_fills;
+                ExtrusionEntityCollection perimeters = layerm->perimeters, fills = layerm->fills;
                 flat.add(&perimeters);
                 flat.add(&fills);
-                flat.add(&thin_fills);
             }
             for (const ExtrusionPath &p : flat.out) {
                 if (p.role() == erIroning)
@@ -2009,13 +2008,11 @@ template<class Proxy> void walk(Proxy &proxy, const PrintObject &object, const C
             if (i < slice->planar.size() && slice->planar[i]) {
                 proxy.add(slice->planar[i]->perimeters, layer->print_z);
                 proxy.add(slice->planar[i]->fills, layer->print_z);
-                proxy.add(slice->planar[i]->thin_fills, layer->print_z);
             }
         } else
             for (const LayerRegion *layerm : layer->regions()) {
                 proxy.add(layerm->perimeters, layer->print_z);
                 proxy.add(layerm->fills, layer->print_z);
-                proxy.add(layerm->thin_fills, layer->print_z);
             }
         std::stable_sort(hosted[i].begin(), hosted[i].end(), [](const ConformalPatch *a, const ConformalPatch *b) { return a->band < b->band; });
         for (const ConformalPatch *patch : hosted[i])

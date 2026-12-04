@@ -47,8 +47,9 @@ ThumbnailData render_thumbnail(const indexed_triangle_set &mesh, unsigned width,
     ThumbnailData thumb;
     thumb.set(width, height);
     std::fill(thumb.pixels.begin(), thumb.pixels.end(), 0);
-    const double c = top ? 0. : std::sqrt(0.5);
-    const Vec3d  right(1., 0., 0.), up = top ? Vec3d(0., 1., 0.) : Vec3d(0., c, c), toward = right.cross(up);
+    const Vec3d  toward = top ? Vec3d(0., 0., 1.) : Vec3d(Vec3d(0.45, -1., 0.8).normalized());
+    const Vec3d  right  = top ? Vec3d(1., 0., 0.) : Vec3d(Vec3d(0., 0., 1.).cross(toward).normalized());
+    const Vec3d  up     = toward.cross(right);
     const Vec3d  light = Vec3d(-0.3, -0.5, 1.).normalized();
     std::vector<Vec3d> p(mesh.vertices.size());
     BoundingBoxf       box;

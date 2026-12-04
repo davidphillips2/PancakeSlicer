@@ -9,6 +9,7 @@ import { SEP } from '../separator';
 
 const TITLE: Record<Issue['kind'], string> = {
   bed: 'Off the bed',
+  reach: 'Out of nozzle reach',
   overhang: 'Steep overhang (no supports)',
   contact: 'Tiny bed contact area',
   footprint: 'Small base footprint',
@@ -53,7 +54,7 @@ export default function IssuesChip() {
     const ctl = new AbortController();
     void (async () => {
       for (const i of plateIssues()) {
-        if (!i.fix.edit || ctl.signal.aborted) continue;
+        if (!i.fix?.edit || ctl.signal.aborted) continue;
         const next = await speculate(i.fix.edit, { signal: ctl.signal });
         if (!ctl.signal.aborted) setCosts((c) => ({ ...c, [i.key]: cost(currentResult(), next) }));
       }
@@ -76,11 +77,11 @@ export default function IssuesChip() {
           {issues.map((i) => (
             <div key={i.key} className="issue-row" role="listitem" onPointerEnter={() => hoverIssue(i.key)} onFocus={() => hoverIssue(i.key)}>
               <button type="button" className="issue-what" onClick={() => select(i.objectId)}>
-                <span className="issue-title">{TITLE[i.kind]}</span>
+                <span className="issue-title">{i.title ?? TITLE[i.kind]}</span>
                 <span className="issue-name">{i.name.replace(/\.(stl|obj|3mf|step|stp)$/i, '')}</span>
               </button>
-              <span className="issue-cost num">{i.fix.edit ? costs[i.key] ?? '…' : ''}</span>
-              <button type="button" className="btn-ghost issue-fix" onClick={() => { hoverIssue(null); i.fix.run(); }}>{i.fix.label}</button>
+              <span className="issue-cost num">{i.fix?.edit ? costs[i.key] ?? '…' : ''}</span>
+              {i.fix && <button type="button" className="btn-ghost issue-fix" onClick={() => { hoverIssue(null); i.fix?.run(); }}>{i.fix.label}</button>}
               <button type="button" className="icon-btn issue-dismiss" aria-label="Dismiss" onClick={() => dismissIssue(i.key)}><Glyph name="close" size={14} /></button>
             </div>
           ))}

@@ -304,5 +304,6 @@
 		"Bambu Lab X2D 0.4 nozzle",
 		"Bambu Lab A2L 0.4 nozzle"
 	],
-	"print_in_clockwise": "1"
+	"print_in_clockwise": "1",
+	"support_air_filtration": "1"
 }

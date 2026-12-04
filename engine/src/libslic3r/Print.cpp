@@ -88,6 +88,7 @@
 #include "GCode/WipeTowerEstimate.hpp"
 #include "Utils.hpp"
 #include "HeapTrim.hpp"
+#include "Support/SupportCommon.hpp"
 #include "PrintConfig.hpp"
 #include "MaterialType.hpp"
 #include "Model.hpp"
@@ -552,6 +553,16 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & , co
         for (PrintObject *object : m_objects)
             if (Nonplanar::deform_slice_considered(*object))
                 invalidated |= object->invalidate_step(posPerimeters);
+    if (std::any_of(opt_keys.begin(), opt_keys.end(), [](const t_config_option_key &key) {
+            return key == "nonplanar_collision_check" || key == "nonplanar_repair_iterations"; }))
+        for (PrintObject *object : m_objects)
+            if (object->m_nonplanar_repair || !object->m_curved_planar_surfaces.empty() || object->m_curved_fallback_off ||
+                object->m_curved_fallback_zaa) {
+                object->m_nonplanar_repair.reset();
+                object->m_curved_planar_surfaces.clear();
+                object->m_curved_fallback_off = object->m_curved_fallback_zaa = false;
+                invalidated |= object->invalidate_step(posSlice);
+            }
 
     return invalidated;
 }
@@ -1783,6 +1794,18 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     if (extruders.empty())
         return { L("No extrusions under current settings."), nullptr, "", STRING_EXCEPT_NOT_DEFINED, false, {}, { "no_printable_layers" } };
 
+    const auto &flow_ratios = m_config.filament_flow_ratio.values;
+    const auto &self_index = m_config.filament_self_index.values;
+    for (size_t column = 0; column < flow_ratios.size(); ++column) {
+        const unsigned int filament_id = self_index.size() == flow_ratios.size() ? self_index[column] - 1 : column;
+        if (!(flow_ratios[column] > 0.) && std::binary_search(extruders.begin(), extruders.end(), filament_id)) {
+            StringObjectException err;
+            err.string = Slic3r::format(L("The flow ratio of filament %1% must be greater than 0."), filament_id + 1);
+            err.opt_key = "filament_flow_ratio";
+            return err;
+        }
+    }
+
     if (m_config.is_imex.value && !m_objects.empty()) {
         const std::string& parallel_mode = m_objects.front()->config().imex_parallel_mode.value;
         if (!parallel_mode.empty() && parallel_mode != kImexPrimaryMode) {
@@ -2709,6 +2732,10 @@ void  PrintObject::clear_shared_object()
 void  PrintObject::copy_layers_from_shared_object()
 {
     if (m_shared_object) {
+        for (SupportLayer *layer : m_support_layers)
+            delete layer;
+        for (Layer *layer : m_layers)
+            delete layer;
         m_layers.clear();
         m_support_layers.clear();
 
@@ -2841,6 +2868,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     auto is_print_object_the_same = [](const PrintObject* object1, const PrintObject* object2) -> bool{
         if (object1->trafo().matrix() != object2->trafo().matrix())
             return false;
+        if (object1->center_offset() != object2->center_offset())
+            return false;
         const ModelObject* model_obj1 = object1->model_object();
         const ModelObject* model_obj2 = object2->model_object();
         if (model_obj1->volumes.size() != model_obj2->volumes.size())
@@ -2880,6 +2909,13 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         if (model_obj1->layer_height_profile.get() != model_obj2->layer_height_profile.get())
             return false;
         if (model_obj1->config.get() != model_obj2->config.get())
+            return false;
+        const t_layer_config_ranges &ranges1 = model_obj1->layer_config_ranges;
+        const t_layer_config_ranges &ranges2 = model_obj2->layer_config_ranges;
+        if (ranges1.size() != ranges2.size()
+            || !std::equal(ranges1.begin(), ranges1.end(), ranges2.begin(), [](const auto &range1, const auto &range2) {
+                   return range1.first == range2.first && range1.second.get() == range2.second.get();
+               }))
             return false;
         return true;
     };
@@ -3042,12 +3078,13 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             for (size_t i = 0; i < m_objects.size(); ++i)
                 sup_was_done[i] = m_objects[i]->is_step_done(posSupportMaterial) ? 1 : 0;
 
+        const SupportNeighborFootprints support_neighbors(m_objects);
         tbb::parallel_for(tbb::blocked_range<int>(0, int(m_objects.size())),
-            [this, need_slicing_objects](const tbb::blocked_range<int>& range) {
+            [this, &support_neighbors, need_slicing_objects](const tbb::blocked_range<int>& range) {
                 for (int i = range.begin(); i < range.end(); i++) {
                     PrintObject* obj = m_objects[i];
                     if (need_slicing_objects.count(obj) != 0) {
-                        obj->generate_support_material(false);
+                        obj->generate_support_material(false, &support_neighbors);
                     }
                     else {
                         if (obj->set_started(posSupportMaterial))
@@ -3084,7 +3121,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                     obj->contour_z();
                 else if (obj->set_started(posContouring))
                     obj->set_done(posContouring);
-                obj->generate_support_material(false);
+                const SupportNeighborFootprints updated_neighbors(m_objects);
+                obj->generate_support_material(false, &updated_neighbors);
             }
         for (PrintObject *obj : m_objects)
             obj->generate_belt_brim();
@@ -3134,10 +3172,16 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 obj->infill();
                 obj->ironing();
                 obj->nonplanar_shells();
-                obj->generate_support_material();
+            }
+        }
+        const SupportNeighborFootprints support_neighbors(m_objects);
+        for (PrintObject *obj : m_objects) {
+            if (re_slicing_objects.count(obj) != 0) {
+                obj->generate_support_material(true, &support_neighbors);
                 obj->detect_overhangs_for_lift();
                 obj->estimate_curled_extrusions();
-            }
+            } else if (!obj->get_shared_object())
+                obj->trim_support_paths_by_neighbors(support_neighbors);
         }
     }
 
@@ -4697,7 +4741,7 @@ void Print::_make_wipe_tower()
         using FlushMatrix = std::vector<std::vector<float>>;
         std::vector<FlushMatrix> multi_extruder_flush;
         for (size_t nozzle_id = 0; nozzle_id < nozzle_nums; ++nozzle_id) {
-            std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(m_config.flush_volumes_matrix.values, nozzle_id, nozzle_nums)));
+            std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(m_config.flush_volumes_matrix.values, nozzle_id, nozzle_nums, number_of_extruders)));
             std::vector<std::vector<float>> wipe_volumes;
             for (unsigned int i = 0; i < number_of_extruders; ++i)
                 wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * number_of_extruders, flush_matrix.begin() + (i + 1) * number_of_extruders));

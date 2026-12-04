@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { beginBusy } from '../state/busy';
 import { arrangeAll, importFiles } from '../actions';
 import { toast } from '../state/store';
@@ -34,7 +35,7 @@ export async function importFetched(label: string, sources: [url: string, name: 
   }
 }
 
-export const handyUrl = (name: string) => `/api/handy-models/${encodeURIComponent(name)}`;
+export const handyUrl = (name: string) => appUrl(`/api/handy-models/${encodeURIComponent(name)}`);
 
 export function addHandyModel(i: number) {
   const [label, names, arrange] = HANDY[i];

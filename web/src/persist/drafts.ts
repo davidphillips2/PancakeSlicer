@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import type { StoredDocBase } from './backend';
 import { putAsset, readAsset, requireWorkspaceService, routeKey, serviceRequest } from './service';
 import { captureProjectWire, prepareOnce, projectJson as serviceJson, projectWrite } from './project-wire';
@@ -52,7 +53,7 @@ function validMetadata(meta: ProjectDraftMeta | undefined): meta is ProjectDraft
     (meta.failure === null || !!meta.failure && ['conflict', 'deleted', 'quota', 'unavailable', 'interrupted', 'decode'].includes(meta.failure.kind) &&
       typeof meta.failure.name === 'string' && typeof meta.failure.message === 'string' && meta.failure.projectId === meta.projectId && Number.isSafeInteger(meta.failure.expectedRevision));
 }
-const draftPath = (key: string) => `/api/drafts/${routeKey(key)}`;
+const draftPath = (key: string) => appUrl(`/api/drafts/${routeKey(key)}`);
 const acknowledged = new Map<string, number>();
 const pendingDrafts = new Map<string, Promise<RequestInit>>();
 const serviceDraftStore: ProjectDraftStore = {
@@ -65,7 +66,7 @@ const serviceDraftStore: ProjectDraftStore = {
     }));
   },
   async listMetadata(projectId) {
-    const records = await serviceJson<ServiceDraft[]>('/api/drafts');
+    const records = await serviceJson<ServiceDraft[]>(appUrl('/api/drafts'));
     if (!Array.isArray(records)) throw new Error('Oops! Couldn\'t read the list of saved drafts from the server.');
     return records.map((record) => {
       if (!validMetadata(record.metadata) || record.metadata.id !== record.id || record.metadata.sequence !== record.sequence) throw new Error('Oops! A saved draft is missing some details.');

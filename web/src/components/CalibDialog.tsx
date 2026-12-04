@@ -21,7 +21,7 @@ interface Calib {
   run(v: Values, cfg: ReturnType<typeof printer>): string | { kind: string; params: Values };
 }
 
-const num = (v: string) => Number(v);
+const num = (v: string) => v.trim() === '' ? Number.NaN : Number(v);
 const first = (v: unknown) => String(Array.isArray(v) ? v[0] ?? '' : v ?? '');
 
 function printer() {
@@ -50,7 +50,7 @@ const firmwareNote = (flavor: string) => flavor === 'marlin2' || flavor === 'mar
   : 'Heads up: make sure your printer\'s firmware supports the calibration option you choose here.';
 
 const MODELS: [string, string][] = [['0', 'Ringing Tower'], ['1', 'Fast Tower']];
-const range = (start: string, end: string, step: string, v: Values) => num(v[start]) > 0 && num(v[step]) >= 0 && num(v[end]) > num(v[start]) + num(v[step]);
+const range = (start: string, end: string, step: string, v: Values) => num(v[start]) > 0 && num(v[step]) > 0 && num(v[end]) >= num(v[start]) + num(v[step]);
 
 const paDefaults = (method: string, bowden: boolean): Values => ({
   start: '0', end: bowden ? '1' : method === 'pa-pattern' ? '0.08' : '0.1',
@@ -65,15 +65,15 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
       preset: (t): Values => (TEMPS[t] ? { start: String(TEMPS[t][0]), end: String(TEMPS[t][1]) } : {}) }],
     fields: [{ key: 'start', label: 'Start temp: ', unit: '℃' }, { key: 'end', label: 'End temp: ', unit: '℃' }, { key: 'resize', label: 'Auto-scale for nozzle', check: true }],
     defaults: (p) => { const t = tempType(p.filament); return { type: t, start: String(TEMPS[t][0]), end: String(TEMPS[t][1]), resize: '1' }; },
-    run: (v) => num(v.start) > 500 || num(v.end) < 155 || num(v.start) < num(v.end) + 5
-      ? 'Please input valid values:\nStart temp: <= 500\nEnd temp: >= 155\nStart temp >= End temp + 5'
+    run: (v) => !(num(v.start) <= 500 && num(v.end) >= 155 && num(v.start) >= num(v.end) + 5)
+      ? 'Oops! Check those temperatures:\nStart temp ≤ 500 °C\nEnd temp ≥ 155 °C\nStart temp ≥ End temp + 5 °C'
       : { kind: 'temp-tower', params: { start: v.start, end: v.end, resize: v.resize } },
   },
   'max-flowrate': {
     title: 'Max volumetric speed test', settings: 'Settings', wiki: 'volumetric_speed_calib',
     fields: [{ key: 'start', label: 'Start volumetric speed: ', unit: 'mm³/s' }, { key: 'end', label: 'End volumetric speed: ', unit: 'mm³/s' }, { key: 'step', label: 'Step: ', unit: 'mm³/s' }],
     defaults: () => ({ start: '5', end: '20', step: '0.5' }),
-    run: (v) => range('start', 'end', 'step', v) ? { kind: 'max-volumetric-speed', params: v } : 'Please input valid values:\nstart > 0\nstep >= 0\nend > start + step',
+    run: (v) => range('start', 'end', 'step', v) ? { kind: 'max-volumetric-speed', params: v } : 'Oops! Check those speeds:\nStart > 0\nStep > 0\nEnd ≥ Start + Step',
   },
   'pressure-advance': {
     title: 'PA Calibration', settings: 'Settings', wiki: 'pressure_advance_calib',
@@ -89,8 +89,8 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
     ],
     defaults: (p) => ({ extruder: p.bowden ? 'bowden' : 'dde', method: 'pa-tower', accelerations: '', speeds: '', ...paDefaults('pa-tower', p.bowden) }),
     run: (v) => {
-      if (num(v.start) < 0 || num(v.step) < 0.001 || num(v.end) <= num(v.start) + num(v.step))
-        return 'Please input valid values:\nStart PA: >= 0.0\nEnd PA: > Start PA\nPA step: >= 0.001';
+      if (!(num(v.start) >= 0 && num(v.step) >= 0.001 && num(v.end) > num(v.start) + num(v.step)))
+        return 'Oops! Check those PA values:\nStart PA ≥ 0\nPA step ≥ 0.001\nEnd PA > Start PA + PA step';
       const list = (s: string) => s.split(/[,\s]+/).filter(Boolean).map(Number).filter((x) => x > 0).join(';');
       const params: Values = { start: v.start, end: v.end, step: v.step };
       if (v.method === 'pa-line') params.print_numbers = v.print_numbers;
@@ -110,7 +110,7 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
     title: 'Retraction', settings: 'Settings', wiki: 'retraction_calib',
     fields: [{ key: 'start', label: 'Start retraction length: ', unit: 'mm' }, { key: 'end', label: 'End retraction length: ', unit: 'mm' }, { key: 'step', label: 'Step: ', unit: 'mm' }],
     defaults: () => ({ start: '0', end: '2', step: '0.1' }),
-    run: (v) => num(v.start) >= 0 && num(v.step) >= 0 && num(v.end) > num(v.start) + num(v.step) ? { kind: 'retraction', params: v } : 'Please input valid values:\nstart > 0\nstep >= 0\nend > start + step',
+    run: (v) => num(v.start) >= 0 && num(v.step) > 0 && num(v.end) >= num(v.start) + num(v.step) ? { kind: 'retraction', params: v } : 'Oops! Check those retraction values:\nStart ≥ 0\nStep > 0\nEnd ≥ Start + Step',
   },
   cornering: {
     title: 'Cornering test', settings: 'Cornering settings', wiki: 'cornering_calib',
@@ -120,8 +120,8 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
     defaults: (p) => ({ model: '0', ...(p.junction ? { start: '0.000', end: '0.250' } : { start: '1.000', end: '15.000' }) }),
     run: (v, p) => {
       const max = p.junction ? 0.3 : 100;
-      return num(v.start) < 0 || num(v.end) > max || num(v.end) <= num(v.start)
-        ? `Please input valid values:\n(0 <= Cornering <= ${max.toFixed(3)})` : { kind: 'cornering', params: v };
+      return !(num(v.start) >= 0 && num(v.end) <= max && num(v.end) > num(v.start))
+        ? `Oops! Check those cornering values:\n0 ≤ Start < End ≤ ${max.toFixed(3)}` : { kind: 'cornering', params: v };
     },
   },
   'input-shaping-freq': {
@@ -137,8 +137,8 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
     run: (v, p) => {
       const axes = p.reprap ? ['x'] : ['x', 'y'];
       if (axes.some((a) => !(num(v[`freq_start_${a}`]) > 0 && num(v[`freq_start_${a}`]) < num(v[`freq_end_${a}`]) && num(v[`freq_end_${a}`]) < 500)))
-        return 'Please input valid values:\n(0 < FreqStart < FreqEnd < 500)';
-      if (!(num(v.damping) >= 0 && num(v.damping) <= 1)) return 'Enter a damping factor between 0 and 1 (0 < zeta <= 1).';
+        return 'Oops! Check those frequencies:\n0 < Start < End < 500 Hz';
+      if (!(num(v.damping) >= 0 && num(v.damping) < 1)) return 'Oops! Damp needs to be between 0 and 1 (0 ≤ Damp < 1).';
       const { freq_start_y, freq_end_y, ...rest } = v;
       return { kind: 'input-shaping-freq', params: p.reprap ? rest : { ...rest, freq_start_y, freq_end_y } };
     },
@@ -153,9 +153,9 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
     note: 'Tip: Enter the X and Y frequencies you found in the frequency test.',
     defaults: (p) => ({ model: '0', shaper: shapers(p.flavor)[0][0], freq_x: '30', freq_y: '30', damping_start: '0.000', damping_end: '0.400' }),
     run: (v, p) => {
-      if ([v.freq_x, ...(p.reprap ? [] : [v.freq_y])].some((f) => !(num(f) > 0 && num(f) < 500))) return 'Please input valid values:\n(0 < Freq < 500)';
+      if ([v.freq_x, ...(p.reprap ? [] : [v.freq_y])].some((f) => !(num(f) > 0 && num(f) < 500))) return 'Oops! Frequencies need to be between 0 and 500 Hz.';
       if (!(num(v.damping_start) >= 0 && num(v.damping_start) < num(v.damping_end) && num(v.damping_end) <= 1))
-        return 'Enter a valid damping range (0 <= Start < End <= 1).';
+        return 'Oops! Check that damping range: 0 ≤ Start < End ≤ 1.';
       const { freq_y, ...rest } = v;
       return { kind: 'input-shaping-damp', params: p.reprap ? rest : { ...rest, freq_y } };
     },
@@ -165,7 +165,7 @@ export const CALIBS: Record<Exclude<CalibMenu, 'nonplanar'>, Calib> = {
     fields: [{ key: 'start', label: 'Start speed: ', unit: 'mm/s' }, { key: 'end', label: 'End speed: ', unit: 'mm/s' }, { key: 'step', label: 'Step: ', unit: 'mm/s' },
       { key: 'resize', label: 'Auto-scale for nozzle', check: true }],
     defaults: () => ({ start: '40', end: '200', step: '10', resize: '1' }),
-    run: (v) => num(v.start) > 10 && num(v.step) >= 0 && num(v.end) > num(v.start) + num(v.step) ? { kind: 'vfa', params: v } : 'Please input valid values:\nstart > 10\nstep >= 0\nend > start + step',
+    run: (v) => num(v.start) > 10 && num(v.step) > 0 && num(v.end) >= num(v.start) + num(v.step) ? { kind: 'vfa', params: v } : 'Oops! Check those VFA speeds:\nStart > 10\nStep > 0\nEnd ≥ Start + Step',
   },
 };
 

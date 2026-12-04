@@ -434,6 +434,7 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
   for (const LayerRegion *layer_region : layer->regions()) {
     for (const ExtrusionEntity *ex_entity : layer_region->perimeters.entities) {
       if (ex_entity->is_collection()) {
+        const size_t collection_begin = polygons.size();
         for (const ExtrusionEntity *perimeter : static_cast<const ExtrusionEntityCollection*>(ex_entity)->entities) {
           ExtrusionRole role = perimeter->role();
           if (perimeter->is_loop()) {
@@ -442,6 +443,8 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
                 role = ExtrusionRole::erExternalPerimeter;
               }
             }
+            if (perimeter->inset_idx == 0)
+              role = ExtrusionRole::erExternalPerimeter;
           }
 
           if (projected(*perimeter))
@@ -453,7 +456,7 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
             corresponding_regions_out.push_back(layer_region);
           }
         }
-        if (polygons.empty()) {
+        if (polygons.size() == collection_begin) {
           Points p;
           for (const ExtrusionEntity *perimeter : static_cast<const ExtrusionEntityCollection *>(ex_entity)->entities)
             if (!projected(*perimeter))

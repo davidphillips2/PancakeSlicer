@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { Skeleton } from '../components/Skeleton';
 import { savePreferences, usePreference } from '../saved-preferences';
 import { ProfileLibraryNotice } from '../components/ProfileLibraryNotice';
@@ -9,7 +10,7 @@ import { FacetGroup, FacetsHead } from '../components/Facets';
 import { Caret } from '../components/Caret';
 import { ManagerProfileRow } from './ManagerProfileRow';
 import { recordProblems } from '../persist/profile-library';
-import { copyRecord, creationPending, commitRecords } from './transactions';
+import { copyRecord, creationPending, restoreProfile } from './transactions';
 import { newProfileNameError } from './save-to-profile';
 import { documentGeneration } from '../state/history';
 import { DetailPane, ProfileEditor, type ProfileDraft } from './ProfileEditor';
@@ -52,9 +53,9 @@ import { removeFromLibrary, undoRemoval } from '../flow/library-removal';
 
 const TYPES: [PresetType, string][] = [['machine', 'Printers'], ['filament', 'Filaments'], ['process', 'Print settings']];
 const first = (value: unknown) => String(Array.isArray(value) ? value[0] ?? '' : value ?? '');
-const coverOf = (vendor: string, model: string) => vendor && model ? `/profiles/${encodeURIComponent(vendor)}/${encodeURIComponent(model)}_cover.png` : undefined;
+const coverOf = (vendor: string, model: string) => vendor && model ? appUrl(`/profiles/${encodeURIComponent(vendor)}/${encodeURIComponent(model)}_cover.png`) : undefined;
 
-interface Item { base?:ProfileBase; key: string; name: string; mine: boolean; changed: number; slot?: number; record?: ProfileRecord; note: string; vendor: string; model:string; nozzle: string; material: string; family?: string; cover?: string|null;reason?: string; problem?: string; meta?: string; fullName?: string; child?: boolean; config: Config; variants?: Item[]; catalog?: CatalogModel | CatalogEntry; loaded?: string; remaining?: number | null; pinned?: boolean }
+interface Item { base?:ProfileBase; key: string; name: string; mine: boolean; changed: number; slot?: number; record?: ProfileRecord; note: string; vendor: string; model:string; nozzle: string; nozzleSizes?: string[]; material: string; family?: string; cover?: string|null;reason?: string; problem?: string; meta?: string; fullName?: string; child?: boolean; config: Config; variants?: Item[]; catalog?: CatalogModel | CatalogEntry; loaded?: string; remaining?: number | null; pinned?: boolean }
 const COMMON_MATERIALS = ['PLA', 'PETG', 'ABS', 'ASA', 'TPU'];
 const NOUNS: Record<PresetType,[string,string]> = {machine:['printer','printers'],filament:['filament','filaments'],process:['print setting','print settings']};
 const count = (n:number,[one,many]:[string,string]) => `${n} ${n === 1 ? one : many}`;
@@ -74,10 +75,10 @@ function items(s: State, type: PresetType, removed = false): Item[] {
   const list = (type === 'machine' ? s.records.printers : type === 'process' ? s.records.processes : s.records.filaments) as ProfileRecord[];
   const item = (record: ProfileRecord): Item => {
     const info = profileInfo(s, type, record.id), slots = slotsOf(s, type, record.id), resolved = resolvePreset(s, type, record.id);
-    const printer = type === 'machine' ? record as PrinterRecord : undefined, nozzle = printer ? String(printer.nozzles[0]?.diameter ?? '') : '';
-    const vendor = info.vendor ?? '', model = info.model ?? '', material = info.entry?.type ?? '';
+    const printer = type === 'machine' ? record as PrinterRecord : undefined, sizes = printer ? [...new Set(printer.nozzles.map((n) => String(n.diameter)))] : [];
+    const vendor = info.vendor ?? '', model = info.model ?? '', material = info.entry?.type ?? '', nozzle = sizes.join('/');
     const note = type === 'machine' ? [model, nozzle && `${nozzle} mm nozzle`].filter(Boolean).join(SEP) : type === 'filament' ? [material, vendor].filter(Boolean).join(SEP) : '';
-    return { key: record.id, name: record.name, mine: true, record, base: resolved.base, config: resolved.config, vendor, model, nozzle, material,
+    return { key: record.id, name: record.name, mine: true, record, base: resolved.base, config: resolved.config, vendor, model, nozzle, nozzleSizes: sizes.length ? sizes : undefined, material,
       cover: type === 'machine' ? coverOf(vendor, model) ?? null : undefined, slot: slots[0], note, changed: slots.reduce((n, i) => n + changeCount(s, type, i), 0),
       problem: recordProblems(s, type, record.id, record.name).join('; ') || undefined };
   };
@@ -125,12 +126,7 @@ function RemovedDetails({type,record}: {type:PresetType;record:ProfileRecord}) {
   const restore=async()=>{
     setBusy(true);
     try {
-      const kind=type === 'machine' ? 'printer' : type === 'process' ? 'process' : 'filament', s=getState();
-      const live=((kind === 'printer' ? s.records.printers : kind === 'process' ? s.records.processes : s.records.filaments) as ProfileRecord[]).filter(r=>!r.archived).map(r=>r.name);
-      let name=record.name;for(let n=2;live.includes(name);n++)name=`${record.name} (${n})`;
-      
-      const {archived:_archived,...rest}=record;
-      await commitRecords([{kind,record:{...rest,name} as never}],{label:'Restore'});
+      const name = await restoreProfile(type, record);
       (name===record.name ? toast('restored', { name }) : toast('brought_back_as_since', { name, name2: record.name }));
     } catch(e) {failed('Restore',e);} finally {setBusy(false);}
   };
@@ -263,12 +259,12 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
     const rows=flat.filter(i=>!vendorFilter.length || vendorFilter.includes(i.vendor));
     const machines=users.printers.filter(p=>!p.archived),contexts=machines.filter(p=>!modelFilter.length || modelFilter.includes(p.model));
     const unique=(values:string[])=>[...new Set(values.filter(Boolean))].sort();
-    return {vendors:unique(flat.map(i=>i.vendor)),models:unique(type === 'machine' ? rows.map(i=>i.model) : machines.map(p=>p.model)),nozzles:unique(type === 'machine' ? rows.filter(i=>!modelFilter.length || modelFilter.includes(i.model)).map(i=>i.nozzle) : contexts.flatMap(p=>p.nozzles.map(n=>String(n.diameter)))),materials:unique(rows.map(i=>i.material))};
+    return {vendors:unique(flat.map(i=>i.vendor)),models:unique(type === 'machine' ? rows.map(i=>i.model) : machines.map(p=>p.model)),nozzles:unique(type === 'machine' ? rows.filter(i=>!modelFilter.length || modelFilter.includes(i.model)).flatMap(i=>i.nozzleSizes ?? [i.nozzle].filter(Boolean)) : contexts.flatMap(p=>p.nozzles.map(n=>String(n.diameter)))),materials:unique(rows.map(i=>i.material))};
   },[list,type,users,vendorFilter,modelFilter]);
   useEffect(()=>{setNozzleFilter(prior=>{const next=prior.filter(n=>facets.nozzles.includes(n));return next.length === prior.length ? prior : next;});},[facets.nozzles]);
   const matching=useMemo(()=>{
     const materials=search.trim() && materialDefault ? [] : materialFilter;
-    const out=list.filter(i=>{const variants=i.variants ?? [i];return (loadedFilter.length !== 1 || onPrinter.has(i.key) === (loadedFilter[0] === 'loaded')) && (!vendorFilter.length || vendorFilter.includes(i.vendor)) && (!materials.length || materials.includes(i.material)) && (type === 'machine' ? (!modelFilter.length || modelFilter.includes(i.model)) && (!nozzleFilter.length || variants.some(v=>nozzleFilter.includes(v.nozzle))) : true);});
+    const out=list.filter(i=>{const variants=i.variants ?? [i];return (loadedFilter.length !== 1 || onPrinter.has(i.key) === (loadedFilter[0] === 'loaded')) && (!vendorFilter.length || vendorFilter.includes(i.vendor)) && (!materials.length || materials.includes(i.material)) && (type === 'machine' ? (!modelFilter.length || modelFilter.includes(i.model)) && (!nozzleFilter.length || variants.some(v=>nozzleFilter.includes(v.nozzle)) || (i.nozzleSizes?.some((n)=>nozzleFilter.includes(n)) ?? false)) : true);});
     const pinned=reveal.key && !out.some(i=>i.key === reveal.key) ? list.find(i=>i.key === reveal.key) : undefined;
     return pinned ? [...out,{...pinned,pinned:true}] : out;
   },[list,type,vendorFilter,materialFilter,materialDefault,search,modelFilter,nozzleFilter,loadedFilter,onPrinter,users,printer,process,dirty,filamentEdits,reveal.key]);

@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { useEffect, useState } from 'react';
 import { responseError } from '../api/access';
 
@@ -13,7 +14,7 @@ export function useSlicedMapping(job: string | undefined, enabled: boolean) {
     const abort = new AbortController();
     void (async () => {
       try {
-        const response = await fetch(`/api/jobs/${encodeURIComponent(job)}/bambu-mapping`, { signal: abort.signal });
+        const response = await fetch(appUrl(`/api/jobs/${encodeURIComponent(job)}/bambu-mapping`), { signal: abort.signal });
         if (!response.ok) throw await responseError(response);
         const mapping = await response.json() as SlicedMapping;
         if (!abort.signal.aborted) setResult({ job, mapping });

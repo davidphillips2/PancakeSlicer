@@ -441,6 +441,8 @@ bool ExtrusionLoop::is_smooth(double angle_threshold, double min_arm_length) con
     return true;
 }
 
+const double seam_path_tolerance = scale_(0.05);
+
 static void trim_seam_ends(ExtrusionPaths &paths, double tolerance)
 {
     const auto shorter = [tolerance](const Point3 &a, const Point3 &b) { return (b - a).cast<double>().norm() < tolerance; };
@@ -489,6 +491,20 @@ static void split_at_slope_end(const Polyline3 &polyline, double length, double 
         const double end_length = acc_length + line.length();
         if (end_length >= length) {
             if (end_length - length < snap_distance) {
+                const size_t after = line_idx + 2;
+                if (length >= SCALED_EPSILON && after < polyline.size()) {
+                    const Vec3d a = lerp(line.a, line.b, (length - acc_length) / line.length()).cast<double>();
+                    const Vec3d b = polyline.points[after].cast<double>();
+                    const Vec3d p = line.b.cast<double>();
+                    const double t = (b - a).squaredNorm() > 0. ? std::clamp((p - a).dot(b - a) / (b - a).squaredNorm(), 0., 1.) : 0.;
+                    if ((p - a - t * (b - a)).norm() <= seam_path_tolerance) {
+                        Polyline3 rest;
+                        polyline.split_at_length(length, &slope, &rest);
+                        polyline.split_at_index(after, &rest, &flat);
+                        flat.append_before(slope.last_point());
+                        return;
+                    }
+                }
                 polyline.split_at_index(line_idx + 1, &slope, &flat);
                 return;
             }
@@ -508,7 +524,7 @@ ExtrusionLoopSloped::ExtrusionLoopSloped(ExtrusionPaths&   original_paths,
                                          ExtrusionLoopRole role)
     : ExtrusionLoop(role)
 {
-    trim_seam_ends(original_paths, scale_(0.05));
+    trim_seam_ends(original_paths, seam_path_tolerance);
     double trimmed_length = 0.;
     for (const ExtrusionPath &path : original_paths)
         trimmed_length += unscale_(path.length());

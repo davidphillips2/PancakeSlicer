@@ -41,6 +41,8 @@ type storedPrinter struct {
 	URL         string `json:"url,omitempty"`
 	Auth        string `json:"auth,omitempty"`
 	Username    string `json:"username,omitempty"`
+	Slug        string `json:"slug,omitempty"`
+	WebUI       string `json:"web_ui,omitempty"`
 }
 
 func loadPrinterStore(dir, dataDir, resources string, hosts *hostPolicy) (*printerStore, error) {
@@ -102,7 +104,7 @@ func (st *printerStore) config(sp storedPrinter) (*PrinterConfig, error) {
 		return nil, errors.New("bad id")
 	}
 	p := &PrinterConfig{Printer: sp.Printer, Name: sp.Name, Kind: sp.Kind, Host: sp.Host, Serial: sp.Serial, TLS: sp.TLS, Fingerprint: sp.Fingerprint,
-		URL: sp.URL, Auth: sp.Auth, Username: sp.Username, CredentialFile: filepath.Join(st.dir, sp.ID+".code"), id: sp.ID, hosts: st.hosts, model: sp.Model}
+		URL: sp.URL, Auth: sp.Auth, Username: sp.Username, Slug: sp.Slug, WebUI: sp.WebUI, CredentialFile: filepath.Join(st.dir, sp.ID+".code"), id: sp.ID, hosts: st.hosts, model: sp.Model}
 	if p.Kind != "bambu-lan" && p.Kind != "bambu-connect" && p.Kind != "flashforge" {
 		u, err := hostURL(sp.URL)
 		if err != nil {
@@ -115,7 +117,7 @@ func (st *printerStore) config(sp storedPrinter) (*PrinterConfig, error) {
 
 func (st *printerStore) stored(p *PrinterConfig) storedPrinter {
 	return storedPrinter{ID: p.id, Printer: p.Printer, Name: p.Name, Kind: p.Kind, Host: p.Host, Serial: p.Serial, Model: p.model, TLS: p.TLS,
-		Fingerprint: p.Fingerprint, URL: p.URL, Auth: p.Auth, Username: p.Username}
+		Fingerprint: p.Fingerprint, URL: p.URL, Auth: p.Auth, Username: p.Username, Slug: p.Slug, WebUI: p.WebUI}
 }
 
 func (st *printerStore) save() error {
@@ -164,41 +166,51 @@ func (m *SendManager) watchTrust(p *PrinterConfig) {
 	if p.TLS != "tofu" {
 		return
 	}
-	p.trusted = func(mode string, fp []byte) {
+	p.trusted = func(mode string, fp []byte) error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		for _, q := range m.conns {
-			if q != p {
+			if q.id != p.id || q.Kind != p.Kind || q.Host != p.Host || q.Serial != p.Serial {
 				continue
 			}
-			next := *p
+			if q.TLS != "tofu" {
+				if q.TLS == mode && string(q.fingerprint) == string(fp) {
+					return nil
+				}
+				return errPinMismatch
+			}
+			next := *q
 			next.TLS, next.trusted, next.fingerprint, next.Fingerprint = mode, nil, fp, ""
 			if fp != nil {
 				next.Fingerprint = "sha256:" + hex.EncodeToString(fp)
 			}
-			if err := m.replace(p, &next); err != nil {
+			if err := m.replace(q, &next); err != nil {
 				logWarn("cannot record printer %q certificate: %v", p.Name, err)
-				return
+				return errors.New("couldn't save the printer's certificate")
 			}
 			m.hub.changed()
 			log.Printf("printer %q: trusted its %s certificate on first use", p.Name, map[string]string{"pin": "self-signed", "bambu-ca": "Bambu-signed"}[mode])
+			return nil
 		}
+		return errors.New("that printer's connection settings just changed")
 	}
 }
 
 type connectionEdit struct {
-	Printer    string `json:"printer"`
-	Kind       string `json:"kind"`
-	Name       string `json:"name"`
-	Host       string `json:"host"`
-	Serial     string `json:"serial"`
-	AccessCode string `json:"access_code"`
-	Model      string `json:"model"`
-	URL        string `json:"url"`
-	Auth       string `json:"auth"`
-	Username   string `json:"username"`
-	Key        string `json:"key"`
-	ClearKey   bool   `json:"clear_key"`
+	Printer    string  `json:"printer"`
+	Kind       string  `json:"kind"`
+	Name       string  `json:"name"`
+	Host       string  `json:"host"`
+	Serial     string  `json:"serial"`
+	AccessCode string  `json:"access_code"`
+	Model      string  `json:"model"`
+	URL        string  `json:"url"`
+	Auth       string  `json:"auth"`
+	Username   string  `json:"username"`
+	Slug       string  `json:"slug"`
+	Key        string  `json:"key"`
+	ClearKey   bool    `json:"clear_key"`
+	WebUI      *string `json:"web_ui"`
 }
 
 func (b *connectionEdit) secret() string {
@@ -249,11 +261,16 @@ func (s *Server) connectionBody(w http.ResponseWriter, r *http.Request) (*connec
 func (s *Server) editConfig(ctx context.Context, body *connectionEdit, sp storedPrinter) (*PrinterConfig, error) {
 	st := s.sends.store
 	sp.Kind, sp.Name = body.Kind, body.Name
+	if body.Kind == "bambu-lan" || body.Kind == "bambu-connect" {
+		sp.WebUI = ""
+	} else if body.WebUI != nil {
+		sp.WebUI = strings.TrimSpace(*body.WebUI)
+	}
 	var u *url.URL
 	switch body.Kind {
 	case "bambu-lan":
 		sp.Host, sp.Serial = body.Host, body.Serial
-		u = &url.URL{Scheme: "tcp", Host: body.Host + ":8883"}
+		u = &url.URL{Scheme: "tcp", Host: net.JoinHostPort(body.Host, "8883")}
 	case "flashforge":
 		sp.Host, sp.Serial = body.Host, body.Serial
 		u = &url.URL{Scheme: "tcp", Host: net.JoinHostPort(body.Host, "8899")}
@@ -264,6 +281,11 @@ func (s *Server) editConfig(ctx context.Context, body *connectionEdit, sp stored
 			return nil, err
 		}
 		sp.URL, sp.Auth, sp.Username = u.String(), body.Auth, body.Username
+		if body.Kind == "repetier" {
+			sp.Slug = body.Slug
+		} else {
+			sp.Slug = ""
+		}
 	}
 	p, err := st.config(sp)
 	if err != nil {
@@ -276,6 +298,15 @@ func (s *Server) editConfig(ctx context.Context, body *connectionEdit, sp stored
 				audit(map[string]any{"event": "printer_host_refused", "printer": body.Name, "reason": refused.reason})
 			}
 			return nil, err
+		}
+	}
+	if body.Kind == "moonraker" && u.Scheme == "http" && u.Port() == "" && !moonrakerAnswers(ctx, p, u) {
+		alt := &url.URL{Scheme: "http", Host: net.JoinHostPort(u.Hostname(), "7125")}
+		if moonrakerAnswers(ctx, p, alt) {
+			sp.URL = alt.String()
+			if p, err = st.config(sp); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return p, nil
@@ -320,9 +351,16 @@ func (s *Server) putConnection(w http.ResponseWriter, r *http.Request) {
 	}
 	m := s.sends
 	prev := m.printer(key)
-	sp := storedPrinter{Printer: key, TLS: map[bool]string{true: "tofu"}[body.Kind == "bambu-lan"], Model: body.Model}
+	model := ""
+	if body.Kind == "bambu-lan" || body.Kind == "elegoolink" {
+		model = body.Model
+	}
+	sp := storedPrinter{Printer: key, TLS: map[bool]string{true: "tofu"}[body.Kind == "bambu-lan"], Model: model}
 	if prev != nil {
 		sp.ID = prev.id
+		if prev.Kind == body.Kind {
+			sp.WebUI = prev.WebUI
+		}
 		if prev.Kind == "bambu-lan" && body.Kind == "bambu-lan" && prev.Host == body.Host && prev.Serial == body.Serial {
 			sp.TLS, sp.Fingerprint, sp.Model = prev.TLS, prev.Fingerprint, cmp.Or(body.Model, prev.model)
 		}
@@ -452,7 +490,7 @@ func (s *Server) adoptConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, next.view())
 }
 
-var legacyHostTypes = map[string]string{"prusalink": "prusalink", "octoprint": "octoprint", "moonraker": "moonraker", "duet": "duet", "flashforge": "flashforge"}
+var legacyHostTypes = map[string]string{"prusalink": "prusalink", "octoprint": "octoprint", "moonraker": "moonraker", "duet": "duet", "flashforge": "flashforge", "elegoolink": "elegoolink", "repetier": "repetier"}
 
 func (s *Server) importLegacyConnection(w http.ResponseWriter, r *http.Request) {
 	m := s.sends
@@ -481,7 +519,19 @@ func (s *Server) importLegacyConnection(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	edit := &connectionEdit{Kind: kind, Name: strings.TrimSpace(body.Name), URL: strings.TrimSpace(c["print_host"]), Key: c["printhost_apikey"]}
-	if kind == "flashforge" {
+	if u, err := webUIURL(c["print_host_webui"]); err == nil {
+		address := u.String()
+		edit.WebUI = &address
+	}
+	if kind == "elegoolink" {
+		// Upstream ElegooLink treats every printer outside the Centauri family as OctoPrint.
+		if edit.Model = c["printer_model"]; !strings.HasPrefix(edit.Model, "Elegoo Centauri") {
+			edit.Kind, edit.Model = "octoprint", ""
+		}
+	}
+	if kind == "repetier" {
+		edit.Slug = c["printhost_port"]
+	} else if kind == "flashforge" {
 		host := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(edit.URL, "http://"), "https://"), "/")
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
@@ -502,7 +552,7 @@ func (s *Server) importLegacyConnection(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, 409, map[string]any{"error": "This printer already has a network connection configured.", "code": "connection_exists", "connection": p.view()})
 		return
 	}
-	sp := storedPrinter{ID: newSendID(), Printer: key}
+	sp := storedPrinter{ID: newSendID(), Printer: key, Model: edit.Model}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	p, err := s.editConfig(ctx, edit, sp)
@@ -552,24 +602,26 @@ func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := s.sends.printer(body.Printer)
 	secret := body.secret()
-	if secret == "" && saved != nil && saved.Kind == body.Kind && !body.ClearKey {
-		secret, _ = saved.secret()
-	}
-	if secret == "" && secretRequired(body.Kind) {
-		fail(w, 400, map[bool]string{true: "enter_access_code", false: "enter_api_key_or_password"}[body.Kind == "bambu-lan"])
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	sp := storedPrinter{ID: "0000000000000000", Name: cmp.Or(body.Name, "the printer"), TLS: map[bool]string{true: "tofu"}[body.Kind == "bambu-lan"]}
+	sp := storedPrinter{ID: "0000000000000000", Name: cmp.Or(body.Name, "the printer"), Model: body.Model, TLS: map[bool]string{true: "tofu"}[body.Kind == "bambu-lan"]}
 	p, err := s.editConfig(ctx, body, sp)
 	if err != nil {
 		stage := map[bool]string{true: "address", false: "invalid"}[errors.Is(err, errHostRefused)]
 		writeJSON(w, 200, PrinterTest{Stage: stage, Message: err.Error()})
 		return
 	}
-	if saved != nil && saved.Kind == "bambu-lan" && saved.Host == p.Host && saved.Serial == p.Serial {
-		p = saved
+	if saved != nil && saved.Kind == p.Kind && saved.Host == p.Host && saved.Serial == p.Serial && saved.URL == p.URL {
+		if secret == "" && !body.ClearKey {
+			secret, _ = saved.secret()
+		}
+		if p.Kind == "bambu-lan" {
+			p = saved
+		}
+	}
+	if secret == "" && secretRequired(body.Kind) {
+		fail(w, 400, map[bool]string{true: "enter_access_code", false: "enter_api_key_or_password"}[body.Kind == "bambu-lan"])
+		return
 	}
 	var result PrinterTest
 	if p.Kind == "bambu-lan" {
@@ -674,6 +726,8 @@ func (s *Server) controlConnection(w http.ResponseWriter, r *http.Request) {
 	switch p.Kind {
 	case "duet":
 		err = controlDuet(ctx, p, secret, body.Action)
+	case "elegoolink":
+		err = controlElegoo(ctx, p, secret, body.Action)
 	case "flashforge":
 		err = controlFlashforge(ctx, p, body.Action)
 	default:

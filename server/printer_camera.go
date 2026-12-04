@@ -1,18 +1,29 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/big"
 	"mime"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,6 +94,9 @@ func (h *cameraHub) subscribe(p *PrinterConfig, camera cameraSource) (<-chan cam
 				}
 			}
 			err := runCamera(ctx, p, camera, emit)
+			if ctx.Err() == nil {
+				log.Printf("printer %s: camera %s stopped: %v", p.Printer, camera.ID, err)
+			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			if h.feeds[key] != f {
@@ -320,8 +334,19 @@ func runCamera(ctx context.Context, p *PrinterConfig, camera cameraSource, emit 
 		}
 		return jpegCamera(ctx, p, secret, emit)
 	}
-	return httpCamera(ctx, p, camera.upstream, emit)
+	err := httpCamera(ctx, p, camera.upstream, emit)
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		u, perr := url.Parse(uerr.URL)
+		if perr != nil {
+			u = &url.URL{}
+		}
+		uerr.URL = (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+	}
+	return err
 }
+
+const cameraRTSPPort = 322
 
 func cameraTLS(ctx context.Context, p *PrinterConfig, port int) (net.Conn, error) {
 	u := &url.URL{Scheme: "tcp", Host: net.JoinHostPort(p.Host, strconv.Itoa(port))}
@@ -329,20 +354,49 @@ func cameraTLS(ctx context.Context, p *PrinterConfig, port int) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
-	conn, err := dialTLS(ctx, target.Addr().String(), port, p.tlsConfig(p.Serial))
+	host := target.Addr().String()
+	config := p.tlsConfig(p.Serial)
+	if port == cameraRTSPPort && p.TLS == "bambu-ca" {
+		recoverCameraIntermediates(config, func(mqttConfig *tls.Config) (*tls.Conn, error) {
+			const mqttPort = 8883
+			if slices.Contains(p.hosts.ports, mqttPort) {
+				return nil, &hostRefusal{reason: "port 8883 is this service's own"}
+			}
+			conn, err := dialTLS(ctx, host, mqttPort, mqttConfig)
+			if err != nil {
+				return nil, err
+			}
+			conn.stop()
+			return conn.Conn, nil
+		})
+	}
+	conn, err := dialTLS(ctx, host, port, config)
 	if err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	return &cameraConn{Conn: conn, stop: stop}, nil
+	return conn, nil
 }
 
-type cameraConn struct {
-	net.Conn
-	stop func() bool
+func recoverCameraIntermediates(config *tls.Config, dialMQTT func(*tls.Config) (*tls.Conn, error)) {
+	mqttConfig := config.Clone()
+	verify := config.VerifyConnection
+	config.VerifyConnection = func(cs tls.ConnectionState) error {
+		err := verify(cs)
+		var unknown x509.UnknownAuthorityError
+		if !errors.As(err, &unknown) {
+			return err
+		}
+		// Some H2D firmware omits the intermediate on the camera port.
+		mqtt, err := dialMQTT(mqttConfig)
+		if err != nil {
+			return err
+		}
+		defer mqtt.Close()
+		cs.PeerCertificates = slices.Concat(cs.PeerCertificates, mqtt.ConnectionState().PeerCertificates[1:])
+		return verify(cs)
+	}
 }
 
-func (c *cameraConn) Close() error { c.stop(); return c.Conn.Close() }
 func jpegCamera(ctx context.Context, p *PrinterConfig, secret string, emit func([]byte, bool)) error {
 	if len(secret) > 32 {
 		return errors.New("Invalid camera access code.")
@@ -447,43 +501,186 @@ func httpCamera(ctx context.Context, p *PrinterConfig, typed string, emit func([
 	return ctx.Err()
 }
 
+func cameraTunnelTLS() (*tls.Config, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, key.Public(), key)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}, nil
+}
+
+func relayCameraRTSP(ctx context.Context, listener net.Listener, upstream net.Conn, authority string, config *tls.Config) {
+	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() { listener.Close() })
+	defer stop()
+	local, err := listener.Accept()
+	if err != nil {
+		return
+	}
+	listener.Close()
+	defer local.Close()
+	stopLocal := context.AfterFunc(ctx, func() { local.Close() })
+	defer stopLocal()
+	local.SetDeadline(time.Now().Add(15 * time.Second))
+
+	reader := bufio.NewReader(io.LimitReader(local, 16<<10))
+	request, err := http.ReadRequest(reader)
+	if err != nil || request.Method != http.MethodConnect || !strings.EqualFold(request.RequestURI, authority) ||
+		request.ContentLength != 0 || len(request.TransferEncoding) != 0 || reader.Buffered() != 0 {
+		return
+	}
+	if _, err := io.WriteString(local, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	tunnel := tls.Server(local, config)
+	if err := tunnel.HandshakeContext(ctx); err != nil {
+		return
+	}
+	local.SetDeadline(time.Time{})
+	go func() {
+		io.Copy(upstream, tunnel)
+		upstream.Close()
+	}()
+	io.Copy(tunnel, upstream)
+}
+
+func cameraRTSPCommand(ctx context.Context, executable string, target url.URL, proxyAddr string) *exec.Cmd {
+	env := systemLibraryPath(os.Environ())
+	args := []string{"-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-analyzeduration", "500000", "-probesize", "32768", "-timeout", "15000000"}
+	// Older demuxers rely on the TLS protocol's default and don't expose this option.
+	probe := exec.CommandContext(ctx, executable, "-hide_banner", "-h", "demuxer=rtsp")
+	probe.Env = env
+	if help, err := probe.Output(); err == nil && bytes.Contains(help, []byte("-tls_verify ")) {
+		args = append(args, "-tls_verify", "0")
+	}
+	args = append(args, "-i", target.String(), "-map", "0:v:0", "-an", "-c:v", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", "pipe:1")
+	cmd := exec.CommandContext(ctx, executable, args...)
+	cmd.WaitDelay = 5 * time.Second
+	// FFmpeg's RTSPS transport uses CONNECT. Keeping the printer URI in FFmpeg
+	// lets it sign the same target that reaches the printer. Go verifies upstream TLS.
+	cmd.Env = append(env, "http_proxy=http://"+proxyAddr, "no_proxy=")
+	return cmd
+}
+
+func systemLibraryPath(env []string) []string {
+	var bundled []string
+	if exe, err := os.Executable(); err == nil {
+		bundled = append(bundled, filepath.Dir(exe))
+	}
+	if dir := os.Getenv("APPDIR"); dir != "" {
+		bundled = append(bundled, dir)
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		value, ok := strings.CutPrefix(kv, "LD_LIBRARY_PATH=")
+		if !ok {
+			out = append(out, kv)
+			continue
+		}
+		kept := slices.DeleteFunc(filepath.SplitList(value), func(path string) bool {
+			return path == "" || slices.ContainsFunc(bundled, func(dir string) bool {
+				rel, err := filepath.Rel(dir, path)
+				return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+			})
+		})
+		if len(kept) > 0 {
+			out = append(out, "LD_LIBRARY_PATH="+strings.Join(kept, string(filepath.ListSeparator)))
+		}
+	}
+	return out
+}
+
 func rtspCamera(ctx context.Context, p *PrinterConfig, secret string, emit func([]byte, bool)) error {
 	executable, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		return errors.New("Streaming RTSPS camera video requires ffmpeg to be installed on the server.")
 	}
-	conn, err := cameraTLS(ctx, p, 322)
+	conn, err := cameraTLS(ctx, p, cameraRTSPPort)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	config, err := cameraTunnelTLS()
+	if err != nil {
+		return err
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	stop := context.AfterFunc(ctx, func() { listener.Close() })
-	defer stop()
-	go func() {
-		local, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer local.Close()
-		listener.Close()
-		go func() { io.Copy(conn, local); conn.Close() }()
-		io.Copy(local, conn)
-	}()
-	target := url.URL{Scheme: "rtsp", Host: listener.Addr().String(), User: url.UserPassword("bblp", secret), Path: "/streaming/live/1"}
-	cmd := exec.CommandContext(ctx, executable, "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-analyzeduration", "500000", "-probesize", "32768", "-timeout", "15000000", "-i", target.String(), "-map", "0:v:0", "-an", "-c:v", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", "pipe:1")
+	target := url.URL{Scheme: "rtsps", Host: net.JoinHostPort(p.Host, strconv.Itoa(cameraRTSPPort)), User: url.UserPassword(bambuUser, secret), Path: "/streaming/live/1"}
+	go relayCameraRTSP(ctx, listener, conn, target.Host, config)
+	cmd := cameraRTSPCommand(ctx, executable, target, listener.Addr().String())
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
+	stderr := &tailBuffer{}
+	cmd.Stderr = stderr
 	if err = cmd.Start(); err != nil {
 		return err
 	}
-	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	err = readCameraMP4(pipe, emit)
+	cmd.Process.Kill()
+	waitErr := cmd.Wait()
+	if ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return cameraFFmpegError(msg, target, secret)
+		}
+		if waitErr != nil {
+			return fmt.Errorf("ffmpeg: %v", waitErr)
+		}
+	}
+	return err
+}
+
+func cameraFFmpegError(stderr string, target url.URL, secret string) error {
+	stderr = strings.ReplaceAll(stderr, target.String(), target.Redacted())
+	_, escaped, _ := strings.Cut(target.User.String(), ":")
+	for _, s := range []string{secret, escaped, url.QueryEscape(secret)} {
+		stderr = redact(stderr, s)
+	}
+	return fmt.Errorf("ffmpeg: %s", stderr)
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > 4<<10 {
+		t.buf = t.buf[len(t.buf)-4<<10:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
+func readCameraMP4(pipe io.Reader, emit func([]byte, bool)) (err error) {
 	var init, fragment []byte
 	for {
 		header := make([]byte, 8)

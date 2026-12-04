@@ -65,13 +65,8 @@ type headReach struct {
 	marked bool
 }
 
-type topSurfaces struct {
-	mu      sync.Mutex
-	running map[string]*sync.Mutex
-	slots   chan struct{}
-}
-
-var surfaceCache = topSurfaces{running: map[string]*sync.Mutex{}, slots: make(chan struct{}, 2)}
+var surfaceLocks [256]sync.Mutex
+var surfaceSlots = make(chan struct{}, 2)
 
 func validHeadID(id string) bool {
 	if id == "" || len(id) > 96 {
@@ -359,8 +354,9 @@ func (s *Server) surfaceAnalysis(ctx context.Context, sum, head string) (*surfac
 	if st, err := os.Stat(s.cfg.Tool); err == nil {
 		h.Write([]byte(s.cfg.Tool + "\x00" + st.ModTime().String() + "\x00"))
 	}
-	h.Write([]byte("v1\x00" + head + "\x00" + sum))
-	key := hex.EncodeToString(h.Sum(nil))
+	h.Write([]byte("v2\x00" + s.cfg.Engine.Resources + "\x00" + head + "\x00" + sum))
+	digest := h.Sum(nil)
+	key := hex.EncodeToString(digest)
 	path := filepath.Join(s.surfaceDir(), key+".json")
 	read := func() *surfaceAnalysis {
 		var a surfaceAnalysis
@@ -372,21 +368,15 @@ func (s *Server) surfaceAnalysis(ctx context.Context, sum, head string) (*surfac
 	if a := read(); a != nil {
 		return a, nil
 	}
-	surfaceCache.mu.Lock()
-	lock := surfaceCache.running[key]
-	if lock == nil {
-		lock = &sync.Mutex{}
-		surfaceCache.running[key] = lock
-	}
-	surfaceCache.mu.Unlock()
+	lock := &surfaceLocks[digest[0]]
 	lock.Lock()
 	defer lock.Unlock()
 	if a := read(); a != nil {
 		return a, nil
 	}
 	select {
-	case surfaceCache.slots <- struct{}{}:
-		defer func() { <-surfaceCache.slots }()
+	case surfaceSlots <- struct{}{}:
+		defer func() { <-surfaceSlots }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -411,7 +401,7 @@ func (s *Server) measureSurfaces(ctx context.Context, sum, head string) (*surfac
 	}
 	defer os.RemoveAll(dir)
 	mesh := filepath.Join(dir, "input.stl")
-	if err := s.blobs.link(sum, mesh); err != nil {
+	if err := s.blobs.stage(sum, mesh, false); err != nil {
 		return nil, err
 	}
 	input, err := readBinarySTL(mesh)
@@ -423,8 +413,12 @@ func (s *Server) measureSurfaces(ctx context.Context, sum, head string) (*surfac
 	if err := run("--repair-mesh", mesh, repaired); err != nil {
 		return nil, err
 	}
+	datadir := filepath.Join(dir, "datadir")
+	if err := copyUserHeads(s.cfg, datadir); err != nil {
+		return nil, err
+	}
 	if err := run("--detect-regions", regions, repaired, "--profiles", filepath.Join(s.cfg.Resources, "profiles"),
-		"--datadir", filepath.Join(dir, "datadir"), "--set", "nonplanar_head="+head); err != nil {
+		"--datadir", datadir, "--set", "nonplanar_head="+head); err != nil {
 		return nil, err
 	}
 	tool, err := readBinarySTL(repaired)

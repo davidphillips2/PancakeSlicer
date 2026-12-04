@@ -1,3 +1,4 @@
+import { appUrl } from './app-url';
 import { brand } from './brand';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { quick, removed } from 'virtual:option-bootstrap';
@@ -82,7 +83,7 @@ function applyTooltips() {
 }
 function loadTooltips(url: string | null | undefined) {
   if (!url) { settleTooltips(); return; }
-  void fetch(url).then((r) => r.ok ? r.json() as Promise<Record<string, string>> : null).then((map) => {
+  void fetch(appUrl(url)).then((r) => r.ok ? r.json() as Promise<Record<string, string>> : null).then((map) => {
     if (!map) return;
     tooltips = map; applyTooltips(); tooltipsRevision++;
     for (const listener of [...tooltipListeners, ...listeners]) listener();

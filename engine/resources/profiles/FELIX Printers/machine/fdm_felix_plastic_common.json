@@ -1,0 +1,24 @@
+{
+    "type": "machine",
+    "name": "fdm_felix_plastic_common",
+    "inherits": "fdm_all_machines_common",
+    "from": "system",
+    "instantiation": "false",
+    "shape": "rectangular",
+    "extruder_offset": [
+        "0x0",
+        "0x0"
+    ],
+    "machine_max_speed_e": [
+        "60"
+    ],
+    "machine_max_speed_x": [
+        "300"
+    ],
+    "machine_max_speed_y": [
+        "300"
+    ],
+    "machine_max_speed_z": [
+        "20"
+    ]
+}

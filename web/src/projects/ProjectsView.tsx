@@ -91,7 +91,7 @@ function Item({p,view,trash,current,selected,selecting,focused,favorite,canFavor
   setRenaming(on:boolean):void;select(event:SelectionEvent):void;onMenu(at:{x:number;y:number}):void;onFavorite():void;onRestore():void;onDrag(e:DragEvent):void;onDragEnd():void;
 }) {
   const committed=useRef(false),[renameError,setRenameError]=useState<string|null>(null),[renameSaving,setRenameSaving]=useState(false);
-  const commit=async(name:string)=>{if(committed.current)return;if(!name.trim()){setRenameError('Please enter a name.');return;}if(name.trim()===p.name){setRenaming(false);return;}committed.current=true;setRenameSaving(true);try{await (await import('../flow/project')).renameProject(p.id,name.trim());setRenameError(null);setRenaming(false);}catch(error){setRenameError(message(error));committed.current=false;}finally{setRenameSaving(false);}};
+  const commit=async(name:string)=>{if(committed.current)return;if(!name.trim()){setRenameError('Give it a name!');return;}if(name.trim()===p.name){setRenaming(false);return;}committed.current=true;setRenameSaving(true);try{await (await import('../flow/project')).renameProject(p.id,name.trim());setRenameError(null);setRenaming(false);}catch(error){setRenameError(message(error));committed.current=false;}finally{setRenameSaving(false);}};
   useEffect(()=>{if(renaming)committed.current=false;},[renaming]);
   const click=(e:MouseEvent<HTMLElement>)=>{
     if(renaming || (e.target as Element).closest('button,input,.pj-check'))return;
@@ -245,7 +245,7 @@ function Projects() {
         const run=await flow.deleteProject(command.id);projectUndos.set(command.id,{id:command.id,name:list?.find(p=>p.id===command.id)?.name ?? command.id,run});
       }else if(projectUndos.has(command.id))await restoreEntries([projectUndos.get(command.id)!]);
       else if(trashRestores.has(command.id)){await flow.restoreArchivedProject(command.id,trashRestores.get(command.id));trashRestores.delete(command.id);}
-      else throw new Error('Please try undoing again from the original notification.');
+      else throw new Error('Try undoing from the original notification.');
     }catch(error){setError(message(error));}
     finally{void loadTrash();}
   },command.operationId);

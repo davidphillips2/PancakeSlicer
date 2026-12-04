@@ -228,10 +228,11 @@ indexed_triangle_set cgal_to_indexed_triangle_set(const _Mesh &cgalmesh)
 
     const auto &faces = cgalmesh.faces();
     const auto &vertices = cgalmesh.vertices();
-    int vsize = int(vertices.size());
+    std::vector<int> vertex_indices(cgalmesh.num_vertices(), -1);
 
     for (const auto &vi : vertices) {
         auto &v = cgalmesh.point(vi);
+        vertex_indices[vi.idx()] = int(its.vertices.size());
         its.vertices.emplace_back(to_vec3f(v));
     }
 
@@ -241,9 +242,8 @@ indexed_triangle_set cgal_to_indexed_triangle_set(const _Mesh &cgalmesh)
         int i = 0;
         Vec3i32 facet;
         for (auto v : vtc) {
-            int iv = v;
-            if (i > 2 || iv < 0 || iv >= vsize) { i = 0; break; }
-            facet(i++) = iv;
+            if (i > 2 || v.idx() >= vertex_indices.size() || vertex_indices[v.idx()] < 0) { i = 0; break; }
+            facet(i++) = vertex_indices[v.idx()];
         }
 
         if (i == 3)
@@ -265,6 +265,8 @@ triangle_mesh_to_cgal(const std::vector<stl_vertex> &V,
 {
     std::unique_ptr<CGALMesh, CGALMeshDeleter> out(new CGALMesh{});
     triangle_mesh_to_cgal(V, F, out->m);
+    if (CGALProc::remove_isolated_vertices(out->m) != 0)
+        out->m.collect_garbage();
     return out;
 }
 
@@ -612,6 +614,7 @@ bool repair(TriangleMesh& mesh, RepairedMeshErrors* repaired_errors, std::string
             polygons.push_back({size_t(f[0]), size_t(f[1]), size_t(f[2])});
 
         PMP::repair_polygon_soup(points, polygons);
+        PMP::orient_polygon_soup(points, polygons);
 
         _EpicMesh cgal_mesh;
         PMP::polygon_soup_to_polygon_mesh(points, polygons, cgal_mesh);
@@ -621,10 +624,6 @@ bool repair(TriangleMesh& mesh, RepairedMeshErrors* repaired_errors, std::string
 
         PMP::duplicate_non_manifold_vertices(cgal_mesh);
 
-        _EpicMesh tmp;
-        if (PMP::corefine_and_compute_union(cgal_mesh, cgal_mesh, tmp)) {
-            cgal_mesh = std::move(tmp);
-        }
         if (!CGAL::is_closed(cgal_mesh)) {
             using halfedge_descriptor = boost::graph_traits<_EpicMesh>::halfedge_descriptor;
 
@@ -642,8 +641,12 @@ bool repair(TriangleMesh& mesh, RepairedMeshErrors* repaired_errors, std::string
             return false;
         }
 
-        if (!PMP::does_bound_a_volume(cgal_mesh))
-            PMP::orient_to_bound_a_volume(cgal_mesh);
+        if (cgal_mesh.is_empty() || PMP::does_self_intersect(cgal_mesh)) {
+            if (error)
+                *error = "Repair failed: mesh is empty or self-intersecting after hole filling.";
+            return false;
+        }
+        PMP::orient_to_bound_a_volume(cgal_mesh);
 
         indexed_triangle_set its = cgal_to_indexed_triangle_set(cgal_mesh);
 

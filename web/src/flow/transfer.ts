@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { mutation, responseError } from '../api/access';
 import { getState, subscribeStore } from '../state/store';
 import { assertNever, createMachine, useMachine } from './fsm';
@@ -67,7 +68,7 @@ export function createPrinterSend() {
     if (body !== undefined || machine.get().value !== 'sending') machine.send({ type: 'START', jobId, target });
     rememberRecovery({ send: { jobId, target } });
     try {
-      const path = `/api/jobs/${encodeURIComponent(jobId)}/send`;
+      const path = appUrl(`/api/jobs/${encodeURIComponent(jobId)}/send`);
       const r = body !== undefined ? await mutation(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...body, printer: target }) }) : await fetch(path);
       if (body === undefined && r.status === 404) { if (mine === epoch) machine.send({ type: 'RESET' }); return; }
@@ -85,7 +86,7 @@ export function createPrinterSend() {
   transferEffects.set(machine, {
     cancel: () => {
       const { jobId } = machine.get().context, mine = epoch;
-      if (jobId) void mutation(`/api/jobs/${encodeURIComponent(jobId)}/send/cancel`, { method: 'POST' }).then(async (r) => {
+      if (jobId) void mutation(appUrl(`/api/jobs/${encodeURIComponent(jobId)}/send/cancel`), { method: 'POST' }).then(async (r) => {
         if (!r.ok && r.status !== 409) { const error = (await responseError(r)).message; if (mine === epoch) machine.send({ type: 'FAIL', error }); }
       });
     },

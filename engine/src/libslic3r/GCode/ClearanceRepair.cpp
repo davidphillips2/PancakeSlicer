@@ -1327,6 +1327,7 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
             throw Slic3r::SlicingError("Curved tops: head clearance still fails after its surface repair passes; export blocked.");
         bool angled = false, repaired = false;
         std::vector<CurvedHit> hits;
+        std::set<SurfaceKey> walled;
         for (size_t i = 0; i < result.moves.size() && i < report.per_move.size(); ++i) {
             const auto &move = result.moves[i];
             if (report.per_move[i] >= -1e-5f || move.extrusion_role == erCustom) continue;
@@ -1354,16 +1355,35 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
                 }
             }
             if (owner == nullptr) continue;
+            if (move.type == EMoveType::Extrude && is_perimeter(move.extrusion_role) && result.state(move).nonplanar_patch_shell != 0xFF)
+                walled.insert({ owner, surface_id });
             hits.push_back({ owner, surface_id, owner_shift, tip, tip_of(result, i == 0 ? i : i - 1), report.per_move[i] });
         }
         std::map<SurfaceKey, size_t> surface_hits;
         for (const CurvedHit &hit : hits)
             ++surface_hits[{ hit.owner, hit.surface_id }];
         for (const auto &key : m_curved_roads_last)
-            if (surface_hits[key] > 0 && surface_hits[key] >= m_curved_hits_last[key])
-                m_curved_roads_stalled.insert(key);
+            if (surface_hits[key] > 0 && surface_hits[key] >= m_curved_hits_last[key] && m_curved_roads_stalled.insert(key).second) {
+                const std::vector<CurvedHit> &before = m_curved_road_hits[key];
+                if (key.first->m_nonplanar_repair) {
+                    auto &roads = key.first->m_nonplanar_repair->ordered_roads;
+                    roads.erase(std::remove_if(roads.begin(), roads.end(), [&before](const RepairHints::Disc &road) {
+                        return std::any_of(before.begin(), before.end(), [&road](const CurvedHit &hit) {
+                            return road.z == hit.tip.z() && road.p == Vec2d(hit.tip.head<2>() - hit.shift); });
+                    }), roads.end());
+                }
+                hits.erase(std::remove_if(hits.begin(), hits.end(), [&key](const CurvedHit &hit) {
+                    return hit.owner == key.first && hit.surface_id == key.second; }), hits.end());
+                hits.insert(hits.end(), before.begin(), before.end());
+            }
         std::set<SurfaceKey> ordered_now;
         std::set<SurfaceKey> roads_now;
+        for (const PrintObject *object : m_print.objects()) {
+            std::vector<size_t> &ends = m_curved_disc_passes[object];
+            const size_t         discs = object->m_nonplanar_repair ? object->m_nonplanar_repair->planar.size() : 0;
+            if (!ends.empty() && ends.back() > discs) ends.clear();
+            if (discs > (ends.empty() ? 0 : ends.back())) ends.push_back(discs);
+        }
         auto repair_hit = [&](const CurvedHit &hit) {
             PrintObject *owner       = hit.owner;
             const int    surface_id  = hit.surface_id;
@@ -1378,13 +1398,16 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
                         if (hints.ordered_road_passes[surface_id] < 3) {
                             roads_now.insert({ owner, surface_id });
                             ++hints.ordered_road_passes[surface_id];
+                            m_curved_road_hits[{ owner, surface_id }].clear();
                         } else {
                             hints.ordered_surfaces.insert(surface_id);
                             ordered_now.insert({ owner, surface_id });
                         }
                     }
-                    if (roads_now.count({ owner, surface_id }) != 0)
+                    if (roads_now.count({ owner, surface_id }) != 0) {
                         hints.ordered_roads.push_back({ tip.head<2>() - owner_shift, 0.6, tip.z() });
+                        m_curved_road_hits[{ owner, surface_id }].push_back(hit);
+                    }
                 }
                 if (roads_now.count({ owner, surface_id }) != 0 || ordered_now.count({ owner, surface_id }) != 0) {
                     if (std::find(m_repick.begin(), m_repick.end(), owner) == m_repick.end()) m_repick.push_back(owner);
@@ -1397,8 +1420,14 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
                     disc_pass = 0;
                     if (owner->m_nonplanar_repair) {
                         const Vec2d xy = tip.head<2>() - owner_shift;
-                        for (const RepairHints::Disc &disc : owner->m_nonplanar_repair->planar)
-                            disc_pass += (disc.p - xy).norm() < disc.radius + 2.5 && std::abs(disc.z - tip.z()) < disc.radius + 2.5;
+                        const auto &discs = owner->m_nonplanar_repair->planar;
+                        size_t      k     = 0;
+                        for (const size_t end : m_curved_disc_passes[owner]) {
+                            bool struck = false;
+                            for (; k < end; ++k)
+                                struck |= (discs[k].p - xy).norm() < discs[k].radius + 2.5 && std::abs(discs[k].z - tip.z()) < discs[k].radius + 2.5;
+                            disc_pass += struck;
+                        }
                     }
                 }
                 double radius = 2.5 * (std::max(0, disc_pass) + 1);
@@ -1427,8 +1456,12 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
         std::map<std::pair<PrintObject *, int>, std::vector<CurvedHit>> angled_now;
         for (const CurvedHit &hit : hits) {
             PrintObject *owner = hit.owner;
-            if (owner->printing_region(0).config().nonplanar_top_direction.value <= -2. &&
-                (!owner->m_nonplanar_repair || owner->m_nonplanar_repair->top_angle_settled.count(hit.surface_id) == 0)) {
+            const bool   picks = owner->printing_region(0).config().nonplanar_top_direction.value <= -2.;
+            if (picks && walled.count({ owner, hit.surface_id }) != 0) {
+                if (!owner->m_nonplanar_repair) owner->m_nonplanar_repair = std::make_shared<RepairHints>();
+                owner->m_nonplanar_repair->top_angle_settled.insert(hit.surface_id);
+            }
+            if (picks && (!owner->m_nonplanar_repair || owner->m_nonplanar_repair->top_angle_settled.count(hit.surface_id) == 0)) {
                 angled_now[{ owner, hit.surface_id }].push_back(hit);
                 angled = true;
                 continue;

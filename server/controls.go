@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +32,13 @@ func admissionFailure(w http.ResponseWriter, err error) {
 		if e.retry > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(e.retry))
 		}
-		fail(w, e.status, "admission_refused", e.message)
+		if versionedResponse(w) && e.message == "job queue is full" {
+			writeJSON(w, 429, failure{Code: "queue_full", Error: e.message})
+		} else if versionedResponse(w) && e.status == 429 {
+			writeJSON(w, 429, failure{Code: "rate_limited", Error: e.message})
+		} else {
+			fail(w, e.status, "admission_refused", e.message)
+		}
 	} else {
 		fail(w, 500, "controls_internal", err.Error())
 	}
@@ -272,6 +277,8 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 type requestWriter struct {
+	problem bool
+	private bool
 	http.ResponseWriter
 	status int
 	bytes  uint64
@@ -286,6 +293,15 @@ func (w *requestWriter) WriteHeader(code int) {
 	}
 	if w.status == 0 {
 		w.status = code
+		if w.private {
+			h := w.Header()
+			switch cc := h.Get("Cache-Control"); {
+			case cc == "":
+				h.Set("Cache-Control", "no-store")
+			case strings.Contains(cc, "public"):
+				h.Set("Cache-Control", strings.Replace(cc, "public", "private", 1))
+			}
+		}
 		w.ResponseWriter.WriteHeader(code)
 	}
 }
@@ -319,22 +335,28 @@ func logFailure(r *http.Request, recorder *requestWriter) {
 		detail = logPrefix(body.Error, 160)
 	}
 	if recorder.status >= 500 {
-		logError("%s %s -> %d %s", logPrefix(r.Method, 32), logPrefix(r.URL.Path, 256), recorder.status, detail)
+		logError("%s %s -> %d %s", logPrefix(r.Method, 32), logPrefix(logRequestPath(r.URL.Path), 256), recorder.status, detail)
 	} else {
-		logWarn("%s %s -> %d %s", logPrefix(r.Method, 32), logPrefix(r.URL.Path, 256), recorder.status, detail)
+		logWarn("%s %s -> %d %s", logPrefix(r.Method, 32), logPrefix(logRequestPath(r.URL.Path), 256), recorder.status, detail)
 	}
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
+	lockHost := len(s.cfg.TrustedProxies) == 0 && loopbackHost(s.cfg.Listen)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder := &requestWriter{ResponseWriter: w}
+		canonical, versioned := apiPath(r.URL.Path)
+		if versioned {
+			r = r.Clone(r.Context())
+			r.URL.Path, r.URL.RawPath = canonical, ""
+		}
+		recorder := &requestWriter{ResponseWriter: w, problem: versioned}
 		w = recorder
 		defer func() {
 			if v := recover(); v != nil {
 				if v == http.ErrAbortHandler {
 					panic(v)
 				}
-				logError("%s %s panic: %v\n%s", logPrefix(r.Method, 32), logPrefix(r.URL.Path, 256), v, debug.Stack())
+				logError("%s %s panic: %v\n%s", logPrefix(r.Method, 32), logPrefix(logRequestPath(r.URL.Path), 256), v, debug.Stack())
 				if recorder.status == 0 {
 					fail(recorder, 500, "Oops! Something went wrong on the server.")
 				}
@@ -375,18 +397,31 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				if id == "" {
 					id = strings.TrimPrefix(w.Header().Get("Location"), "/api/jobs/")
 				}
-				b, _ := json.Marshal(map[string]any{"ts": time.Now().UTC().Format(time.RFC3339Nano), "level": "info", "method": logPrefix(r.Method, 32), "path": logPrefix(r.URL.Path, 1024), "status": status, "duration_ms": float64(time.Since(started).Microseconds()) / 1000, "client": s.clientIP(r), "job_id": logPrefix(id, 128)})
+				b, _ := json.Marshal(map[string]any{"ts": time.Now().UTC().Format(time.RFC3339Nano), "level": "info", "method": logPrefix(r.Method, 32), "path": logPrefix(logRequestPath(r.URL.Path), 1024), "status": status, "duration_ms": float64(time.Since(started).Microseconds()) / 1000, "client": s.clientIP(r), "job_id": logPrefix(id, 128)})
 				log.Writer().Write(append(b, '\n'))
 			}()
 		}
-		protected := r.Method == "DELETE" || (r.Method == "POST" && (r.URL.Path == "/api/jobs" || strings.HasPrefix(r.URL.Path, "/api/jobs/"))) || ((r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH") && (r.URL.Path == "/api/library" || r.URL.Path == "/api/dev/reset" || r.URL.Path == "/api/session" || r.URL.Path == "/api/preferences" || strings.HasPrefix(r.URL.Path, "/api/projects/") || strings.HasPrefix(r.URL.Path, "/api/folders") || strings.HasPrefix(r.URL.Path, "/api/drafts/") || strings.HasPrefix(r.URL.Path, "/api/assets/") || strings.HasPrefix(r.URL.Path, "/api/blobs/") || r.URL.Path == "/api/user-heads" || strings.HasPrefix(r.URL.Path, "/api/printer-connections")))
-		if s.cfg.BearerToken != "" && protected {
-			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") || subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.BearerToken)) != 1 {
+		if lockHost && r.Host != "" && !loopbackHost(r.Host) && s.tokens.required() {
+			fail(w, http.StatusMisdirectedRequest, "host_not_allowed")
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" && !sameOrigin(r) {
+			fail(w, 403, "cross_site_request")
+			return
+		}
+		if scope := routeScope(r); scope != "" && s.tokens.required() {
+			recorder.private = true
+			token := s.tokens.identify(r)
+			if token == nil {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				fail(w, 401, "access_token_required")
 				return
 			}
+			if !token.allows(scope) {
+				fail(w, 403, "scope_required", scope)
+				return
+			}
+			r = withToken(r, token)
 		}
 		headerBytes := len(r.Method) + len(r.RequestURI) + len(r.Host) + 32
 		for name, values := range r.Header {

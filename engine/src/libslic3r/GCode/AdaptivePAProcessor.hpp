@@ -32,6 +32,7 @@ private:
     double m_max_next_feedrate;
     double m_next_feedrate;
     double m_current_feedrate;
+    double m_modal_feedrate;
     int m_last_config_index;
     bool m_enabled{false};
 

@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { useSyncExternalStore } from 'react';
 import { refreshProjects } from '../flow/project';
 import { projectId } from '../persist/identity';
@@ -18,7 +19,7 @@ let reads = 0;
 export function loadFolders(fresh = false): Promise<void> {
   if (loading && !fresh) return loading;
   const mine = ++reads;
-  const read: Promise<void> = serviceJson<{ revision: number; folders: Folder[] }>('/api/folders').then((remote) => {
+  const read: Promise<void> = serviceJson<{ revision: number; folders: Folder[] }>(appUrl('/api/folders')).then((remote) => {
     if (!remote || !Number.isSafeInteger(remote.revision) || !Array.isArray(remote.folders)) throw new Error('Oops! Couldn\'t load your folders.');
     if (mine === reads) publish({ state: 'ready', revision: remote.revision, folders: remote.folders, error: null });
   }).catch((error: unknown) => {
@@ -62,13 +63,13 @@ async function writeOnce(method: 'POST' | 'PATCH', path: string, body: Record<st
 
 export async function createFolder(name: string, parentId: string | null): Promise<string> {
   const id = projectId();
-  await write('POST', '/api/folders', { id, name, parentId });
+  await write('POST', appUrl('/api/folders'), { id, name, parentId });
   return id;
 }
-export const renameFolder = (id: string, name: string) => write('PATCH', `/api/folders/${encodeURIComponent(id)}`, { name });
-export const moveFolder = (id: string, parentId: string | null) => write('PATCH', `/api/folders/${encodeURIComponent(id)}`, { parentId });
-export const deleteFolder = (id: string) => write('POST', `/api/folders/${encodeURIComponent(id)}/delete`, {}, true);
-export const moveProjects = (projectIds: readonly string[], folderId: string | null) => write('POST', '/api/folders/move', { projectIds, folderId }, true);
+export const renameFolder = (id: string, name: string) => write('PATCH', appUrl(`/api/folders/${encodeURIComponent(id)}`), { name });
+export const moveFolder = (id: string, parentId: string | null) => write('PATCH', appUrl(`/api/folders/${encodeURIComponent(id)}`), { parentId });
+export const deleteFolder = (id: string) => write('POST', appUrl(`/api/folders/${encodeURIComponent(id)}/delete`), {}, true);
+export const moveProjects = (projectIds: readonly string[], folderId: string | null) => write('POST', appUrl('/api/folders/move'), { projectIds, folderId }, true);
 
 export const childFolders = (folders: readonly Folder[], parent: string | null) =>
   folders.filter((f) => (f.parentId ?? null) === parent).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));

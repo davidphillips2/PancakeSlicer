@@ -7,6 +7,7 @@ import { bakeStl, bedBounds, nextFreeSpot } from './geometry';
 import { meshJob } from './meshOps';
 import { placeVolume } from './volumes';
 import { inFrame, surfaceFields } from './text';
+import { pickFiles } from '../file-picker';
 
 const NEW = { depth: 2, size: 30 };
 
@@ -14,17 +15,11 @@ const fields = (t: SvgSpec) => ({ depth: String(t.depth), ...(t.size ? { size: S
 const svgBlob = (t: SvgSpec) => new Blob([t.svg], { type: 'image/svg+xml' });
 const warn = (record: Record<string, unknown>, name: string) => {
   const w = (record.warnings as string[] | undefined) ?? [];
-  if (w.length || record.best_effort) toast('svg_failed', { name, value: w.length ? w.join('; ') : 'best effort result' });
+  if (w.length || record.best_effort) toast('svg_failed', { name, value: w.length ? w.join('; ') : 'partial result' });
 };
 
 function pick(): Promise<File | null> {
-  return new Promise((resolve) => {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.svg,image/svg+xml';
-    input.onchange = () => resolve(input.files?.[0] ?? null);
-    input.click();
-  });
+  return new Promise((resolve) => pickFiles('.svg,image/svg+xml', (files) => resolve(files[0])));
 }
 
 let busy = false;

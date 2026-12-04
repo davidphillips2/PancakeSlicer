@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { CameraViews } from '../plater/CameraViews';
 import { getState, isSelected } from '../state/store';
 import type { PrinterPreset } from '../state/store';
-import { bedKey, buildBed, sceneColors, showBedFor } from '../plater/Bed';
+import { bedKey, buildBed, sceneColors, showBedFor, type Bed } from '../plater/Bed';
 import { subscribeTheme } from '../theme';
 import { pixelRatio, watchPixelRatio } from '../plater/pixelRatio';
 import { instanceBox, instanceMatrix, parsePoints } from '../plater/geometry';
@@ -32,10 +32,12 @@ export class PreviewScene {
   private spare: SegmentRenderer | null = null;
   private removed: { mesh: THREE.InstancedMesh; z: Float32Array } | null = null;
   private overlay = new THREE.Group();
+  private disposed = false;
+  private resizeObserver: ResizeObserver;
   private hostW = 0;
   private hostH = 0;
   private diffVisible = false;
-  private bed: THREE.Group | null = null;
+  private bed: Bed | null = null;
   private bedKey = '';
   private machine: PrinterPreset | undefined;
   private unsubTheme = subscribeTheme(() => {
@@ -101,12 +103,14 @@ export class PreviewScene {
     this.segments = new SegmentRenderer(this.renderer);
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     this.timer.ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
-    this.renderer.domElement.addEventListener('webglcontextlost', (event) => { event.preventDefault(); this.onLost?.(); });
-    new ResizeObserver(() => this.resize()).observe(host);
+    this.renderer.domElement.addEventListener('webglcontextlost', (event) => { if (!this.disposed) { event.preventDefault(); this.onLost?.(); } });
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.resizeObserver.observe(host);
     this.resize();
   }
 
   resize() {
+    if (this.disposed) return;
     const w = (this.hostW = this.host.clientWidth), h = (this.hostH = this.host.clientHeight);
     if (!w || !h) return;
     const size = this.renderer.getSize(new THREE.Vector2());
@@ -125,8 +129,9 @@ export class PreviewScene {
     const key = bedKey(machine);
     if (key === this.bedKey) return;
     this.bedKey = key;
-    if (this.bed) this.scene.remove(this.bed);
-    this.bed = buildBed(machine, () => this.request());
+    const bed = buildBed(machine, () => this.request());
+    this.bed?.dispose();
+    this.bed = bed;
     this.scene.add(this.bed);
     this.area = parsePoints(machine?.config.printable_area);
     this.views.setBed(this.area);
@@ -150,10 +155,11 @@ export class PreviewScene {
   }
 
   setData(d: PreviewData) {
+    this.segments.reset(d);
     this.data = d;
     this.uploaded = 0;
     this.colorKeyed = null;
-    this.segments.reset(d);
+    this.colorCtx = null;
     this.request();
   }
 
@@ -265,6 +271,13 @@ export class PreviewScene {
 
   clear() {
     this.dropBack();
+    this.spare?.clear();
+    this.segments.clear();
+    if (this.recoloring) cancelAnimationFrame(this.recoloring.frame);
+    this.recoloring = null;
+    this.colorCtx = null;
+    this.setSurface(null);
+    this.setRemoved(null);
     this.data = null;
     this.uploaded = 0;
     this.tool.visible = false;
@@ -431,7 +444,7 @@ export class PreviewScene {
   }
 
   request() {
-    if (this.frame || !this.hostW) return;
+    if (this.disposed || this.frame || !this.hostW) return;
     this.frame = requestAnimationFrame(() => {
       this.frame = 0;
       if (this.hostW) this.renderNow();
@@ -451,10 +464,10 @@ export class PreviewScene {
     const scale = (this.scale = !this.moving ? 1 : cost > FRAME_BUDGET_MS * 1.5 ? 0.5 : this.scale);
     const w = this.hostW, h = this.hostH;
     if (scale < 1) this.renderer.setViewport(0, 0, w * scale, h * scale);
-    const timing = tq.ext && !tq.query;
+    const timing = tq.ext && !tq.query ? gl.createQuery() : null;
     if (timing) {
-      tq.query = gl.createQuery();
-      gl.beginQuery(tq.ext.TIME_ELAPSED_EXT, tq.query!);
+      tq.query = timing;
+      gl.beginQuery(tq.ext.TIME_ELAPSED_EXT, timing);
     }
     this.shells.visible = false;
     this.overlay.visible = false;
@@ -496,17 +509,20 @@ export class PreviewScene {
         return sh;
       };
       const prog = gl.createProgram()!;
-      gl.attachShader(prog, shader(gl.VERTEX_SHADER, `#version 300 es
+      const vertex = shader(gl.VERTEX_SHADER, `#version 300 es
 out vec2 uv;
-void main() { uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }`));
-      gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `#version 300 es
+void main() { uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0); }`);
+      const fragment = shader(gl.FRAGMENT_SHADER, `#version 300 es
 precision mediump float;
 uniform sampler2D tex;
 uniform vec2 scale;
 in vec2 uv;
 out vec4 frag;
-void main() { frag = texture(tex, uv * scale); }`));
+void main() { frag = texture(tex, uv * scale); }`);
+      gl.attachShader(prog, vertex);
+      gl.attachShader(prog, fragment);
       gl.linkProgram(prog);
+      for (const shader of [vertex, fragment]) { gl.detachShader(prog, shader); gl.deleteShader(shader); }
       u = this.upscale = { prog, vao: gl.createVertexArray()!, tex: gl.createTexture()!, scale: gl.getUniformLocation(prog, 'scale'), w: 0, h: 0 };
     }
     gl.activeTexture(gl.TEXTURE0);
@@ -541,8 +557,9 @@ void main() { frag = texture(tex, uv * scale); }`));
     const intervals: number[] = [], cpu: number[] = [], gpu: number[] = [];
     let last = 0, i = 0;
     this.moving = true;
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const step = (t: number) => {
+        if (this.disposed) { reject(new Error('Preview closed')); return; }
         if (last) intervals.push(t - last);
         last = t;
         const a = (i / frames) * Math.PI * 2;
@@ -570,6 +587,16 @@ void main() { frag = texture(tex, uv * scale); }`));
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.resizeObserver.disconnect();
+    this.bed?.dispose();
+    this.setSurface(null);
+    this.shellMat.dispose();
+    this.tool.geometry.dispose();
+    (this.tool.material as THREE.Material).dispose();
+    if (this.timer.query) (this.renderer.getContext() as WebGL2RenderingContext).deleteQuery(this.timer.query);
+    if (this.recoloring) cancelAnimationFrame(this.recoloring.frame);
     clearTimeout(this.still);
     window.removeEventListener('camera-fit', this.onFit);
     if (this.upscale) {
@@ -587,6 +614,7 @@ void main() { frag = texture(tex, uv * scale); }`));
     this.setRemoved(null);
     this.views.dispose();
     this.renderer.dispose();
+    this.renderer.forceContextLoss();
     this.host.removeChild(this.renderer.domElement);
   }
 }

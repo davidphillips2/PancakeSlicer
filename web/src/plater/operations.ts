@@ -9,15 +9,15 @@ import { undoable } from '../state/history';
 import { bakeStl, centred, instanceBox, instanceMatrix, loadMesh, objectMatrix, plateJson, request } from './geometry';
 import { bedArea } from '../actions';
 import { axisAngle, withRotation } from './rotation';
-import { attachFiles, postJob } from '../api/blobs';
+import { attachFiles, postJob, type SliceInput } from '../api/blobs';
 
 let busy = false;
 
 export async function orientJob(o: PlateObject, operation: 'orient' | 'orient-scores'): Promise<Record<string, unknown> | undefined> {
   const s = getState();
   if (!s.api || s.api.mock) throw new Error('Auto-orient requires a connection to the slicing service.');
-  const fd = new FormData();
-  fd.append('operation', operation);
+  const fd = {} as SliceInput;
+  fd.operation = operation;
   await attachFiles(fd, [{ name: 'orient.stl', blob: await bakeStl(o) }]);
   appendLibrary(fd, s, Object.fromEntries(Object.entries(o.settings).map(([key, value]) => [key, jobValue(key, value)])));
   const response = await postJob(fd);
@@ -67,7 +67,7 @@ async function splitObject(o: PlateObject): Promise<PlateObject[]> {
       const c = box.getCenter(new Vector3());
       return { ...i, id: newId(), x: c.x, y: c.y, z: 0 };
     });
-    result.push({ ...o, id: newId(), name, source, geometry, rotX: 0, rotY: 0, scale: [1, 1, 1], instances, settings: { ...o.settings } });
+    result.push({ ...o, id: newId(), name, source, geometry, simplification: undefined, rotX: 0, rotY: 0, scale: [1, 1, 1], instances, settings: { ...o.settings } });
   }
   return result;
 }
@@ -90,7 +90,7 @@ async function splitParts(o: PlateObject): Promise<PlateObject[]> {
     return { id: newId(), name: `${base}_${k + 2}`, type: 'part', geometry,
       matrix: new Matrix4().makeTranslation(...centre(g).sub(c0).toArray()).multiply(back).elements, extruder: 0, settings: {} };
   });
-  const next: PlateObject = { ...o, geometry: pieces[0], source: files[0], volumes, paint: undefined };
+  const next: PlateObject = { ...o, geometry: pieces[0], source: files[0], simplification: undefined, volumes, paint: undefined };
   return [{ ...next, instances: o.instances.map((i) => {
     const before = c0.clone().applyMatrix4(instanceMatrix(o, i)), after = new Vector3().applyMatrix4(instanceMatrix(next, i));
     return { ...i, x: i.x + before.x - after.x, y: i.y + before.y - after.y, z: (i.z ?? 0) + before.z - after.z };
@@ -130,17 +130,17 @@ export async function run(operation: 'orient' | 'split' | 'split-parts', all: bo
   }
 }
 
-export async function plateForm(s: State, operation: string): Promise<FormData> {
+export async function plateForm(s: State, operation: string): Promise<SliceInput> {
   const { plate, files } = await plateJson(s.objects, firstLayer(s));
-  const fd = new FormData();
-  fd.append('operation', operation);
+  const fd = {} as SliceInput;
+  fd.operation = operation;
   await attachFiles(fd, files);
-  fd.append('plate', JSON.stringify(plate));
+  fd.plate = plate;
   appendLibrary(fd, s);
   return fd;
 }
 
-interface ArrangeResult { schema: string; plates: number; unplaced: number; objects: { instances: { plate: number | null; x?: number; y?: number; rot?: number }[] }[] }
+interface ArrangeResult { schema: string; plates: number; unplaced: number; warnings?: { code?: string; message: string }[]; objects: { instances: { plate: number | null; x?: number; y?: number; rot?: number }[] }[] }
 
 export async function arrangeNative() {
   const s = getState();
@@ -150,9 +150,9 @@ export async function arrangeNative() {
   try {
     const fd = await plateForm(s, 'arrange');
     const { distance, rotation, multiMaterials } = arrangeSettings();
-    if (distance > 0) fd.append('arrange_spacing', String(distance));
-    fd.append('arrange_rotation', rotation ? '1' : '0');
-    fd.append('arrange_multi_materials', multiMaterials ? '1' : '0');
+    if (distance > 0) fd.arrange_spacing = distance;
+    fd.arrange_rotation = rotation;
+    fd.arrange_multi_materials = multiMaterials;
     const response = await postJob(fd);
     if (!response.ok) throw await responseError(response);
     const { id } = await response.json() as { id: string };
@@ -182,6 +182,11 @@ export async function arrangeNative() {
     }) }));
     undoable('Arrange', () => setState({ objects }));
     if (away) toast('copyx_couldnt_fit_plate', { away, value: away > 1 ? 's do' : ' does' });
+    const clearance = (result.warnings ?? []).filter((w) => w.code === 'nonplanar_head_clearance' && w.message);
+    if (clearance.length) {
+      const detail = clearance[0].message + (clearance.length > 1 ? `\n…and ${clearance.length - 1} more clearance warning${clearance.length > 2 ? 's' : ''}.` : '');
+      toast('arrange_nonplanar_clearance', { detail });
+    }
   } catch (e) {
     toast('couldnt_auto_arrange_plate', { detail: e instanceof Error ? e.message : e });
   } finally {

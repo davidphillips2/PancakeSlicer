@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { newProfileNameError } from './save-to-profile';
 import { useEffect, useState } from 'react';
 import type { ProcessRecord } from './records';
@@ -11,7 +12,7 @@ export interface PrintMaster { id: string; name: string; description: string; la
 
 let read: Promise<PrintMaster[]> | null = null;
 export function printMasters(): Promise<PrintMaster[]> {
-  read ??= fetch('/api/print-catalog').then(async (r) => { if (!r.ok) throw await responseError(r); return await r.json() as PrintMaster[]; })
+  read ??= fetch(appUrl('/api/print-catalog')).then(async (r) => { if (!r.ok) throw await responseError(r); return await r.json() as PrintMaster[]; })
     .catch((e) => { read = null; throw e; });
   return read;
 }

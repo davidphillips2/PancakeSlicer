@@ -412,5 +412,6 @@
 	],
 	"upward_compatible_machine": [
 		"Bambu Lab H2D 0.4 nozzle"
-	]
+	],
+	"support_air_filtration": "1"
 }

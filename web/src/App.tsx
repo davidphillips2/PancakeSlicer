@@ -135,6 +135,8 @@ export default function App() {
   const tab = useStore((s) => s.tab);
   const [libraryOpened, setLibraryOpened] = useState(false);
   useEffect(() => { if (tab === 'library') setLibraryOpened(true); }, [tab]);
+  const [deviceOpened, setDeviceOpened] = useState(false);
+  useEffect(() => { if (tab === 'device') setDeviceOpened(true); }, [tab]);
   const gizmo = useStore((s) => s.gizmo);
   const loading = useStore((s) => s.loading);
   const [platerLoaded, setPlaterLoaded] = useState(false);
@@ -311,7 +313,7 @@ export default function App() {
       {!projects && <Suspense fallback={null}><HeldProjectBanner/><ProjectBanner /></Suspense>}
       {setupOpen && <Suspense fallback={null}><Setup /></Suspense>}
       {projects && <PageScope page="projects"><Suspense fallback={null}><ProjectsView /></Suspense></PageScope>}
-      {tab === 'device' && <PageScope page="device"><Suspense fallback={<div role="status">Loading devices…</div>}><DeviceView /></Suspense></PageScope>}
+      {(deviceOpened || tab === 'device') && <PageScope page="device"><Suspense fallback={tab === 'device' ? <div role="status">Loading devices…</div> : null}><DeviceView hidden={tab !== 'device'} /></Suspense></PageScope>}
       {libraryOpened && <PageScope page="library"><Suspense fallback={null}><LibraryPage hidden={tab !== 'library' || projects} /></Suspense></PageScope>}
       <div style={{ display: projects || tab === 'device' || tab === 'library' ? 'none' : undefined }} className={`main ${sidebarHidden ? 'sidebar-hidden' : ''} ${dragOver ? 'drag-over' : ''}`}>
         <Suspense fallback={<SidebarSkeleton />}><WorkspaceRail><Suspense fallback={<SidebarSkeleton />}><Sidebar /></Suspense></WorkspaceRail></Suspense>

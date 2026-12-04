@@ -7,7 +7,7 @@ import { Modal, ModalBody, ModalFooter, ModalTitle } from './Modal';
 const decimal = (n: number) => { const r = Math.round(n * 1e6) / 1e6; return String(r === 0 ? 0 : r); };
 function number(text: string) {
   const v = Number(text.trim());
-  if (text.trim() === '' || !Number.isFinite(v)) throw new Error('Please enter a valid number.');
+  if (text.trim() === '' || !Number.isFinite(v)) throw new Error('Oops! Enter a number here.');
   return v;
 }
 

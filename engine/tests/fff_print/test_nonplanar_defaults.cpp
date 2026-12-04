@@ -60,9 +60,9 @@ std::string slice_part(const std::string &part, const DynamicPrintConfig &config
 TEST_CASE("Default non-planar settings leave G-code commands unchanged", "[Nonplanar][Regression]")
 {
     const auto [part, reference] = GENERATE(table<std::string, std::string>({
-        { "20mm_cube", "85f9f67088de9aa2" },
-        { "overhang",  "ccc4fcbb503f1788" },
-        { "pyramid",   "d06bc0518e4529ce" },
+        { "20mm_cube", "1dc37ed1495a6b22" },
+        { "overhang",  "73946d8a4a37aa84" },
+        { "pyramid",   "b49c27bbb77f3b5b" },
     }));
     CAPTURE(part);
 

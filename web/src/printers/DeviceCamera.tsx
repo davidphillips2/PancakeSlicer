@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { useEffect, useRef, useState } from 'react';
 import { responseError } from '../api/access';
 import { Icon } from '../components/Icon';
@@ -5,18 +6,34 @@ import { Glyph } from '../components/Glyph';
 
 export interface Camera { id: string; name: string; format: 'mjpeg' | 'mp4'; url: string }
 
+type ManagedMediaSourceCtor = typeof MediaSource;
+
+function mediaSourceCtor(): { Ctor: ManagedMediaSourceCtor; managed: boolean } | null {
+  if (typeof globalThis.MediaSource === 'function') return { Ctor: globalThis.MediaSource, managed: false };
+  const managed = (globalThis as { ManagedMediaSource?: ManagedMediaSourceCtor }).ManagedMediaSource;
+  if (typeof managed === 'function') return { Ctor: managed, managed: true };
+  return null;
+}
+
 function MP4Camera({ url, onError, onRatio }: { url: string; onError(message: string): void; onRatio(ratio: number): void }) {
   const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
+    const support = mediaSourceCtor();
+    const element = video.current;
+    if (!support || !element) {
+      onError('Live camera streaming isn\'t supported in this browser.');
+      return;
+    }
+    const { Ctor, managed } = support;
     const abort = new AbortController();
-    const media = new MediaSource(), objectURL = URL.createObjectURL(media);
-    const element = video.current!;
-    element.src = objectURL;
+    let media: MediaSource;
+    let objectURL = '';
     const run = async () => {
       try {
         const response = await fetch(url, { signal: abort.signal });
         if (!response.ok) throw await responseError(response);
-        const reader = response.body!.getReader();
+        if (!response.body) throw new Error('Live camera streaming isn\'t supported in this browser.');
+        const reader = response.body.getReader();
         let init = new Uint8Array(0), codec = '';
         while (!codec) {
           const chunk = await reader.read();
@@ -30,31 +47,60 @@ function MP4Camera({ url, onError, onRatio }: { url: string; onError(message: st
           }
         }
         const mime = `video/mp4; codecs="${codec}"`;
-        if (!MediaSource.isTypeSupported(mime)) throw new Error('Your browser or device doesn\'t support decoding this camera\'s H.264 video stream.');
+        if (!Ctor.isTypeSupported(mime)) throw new Error('Your browser or device doesn\'t support decoding this camera\'s H.264 video stream.');
+        if (abort.signal.aborted) return;
+        if (media.readyState !== 'open') throw new Error('Camera stream disconnected');
         const buffer = media.addSourceBuffer(mime);
-        const append = (data: Uint8Array) => new Promise<void>((resolve, reject) => {
+        const waitUpdate = (work: () => void) => new Promise<void>((resolve, reject) => {
+          if (abort.signal.aborted) { reject(abort.signal.reason); return; }
           const done = () => { cleanup(); resolve(); }, failed = () => { cleanup(); reject(new Error('Oops! Couldn\'t decode the live video stream from the camera.')); };
           const cleanup = () => { buffer.removeEventListener('updateend', done); buffer.removeEventListener('error', failed); abort.signal.removeEventListener('abort', failed); };
           buffer.addEventListener('updateend', done, { once: true }); buffer.addEventListener('error', failed, { once: true }); abort.signal.addEventListener('abort', failed, { once: true });
-          try { buffer.appendBuffer(data as Uint8Array<ArrayBuffer>); } catch (error) { cleanup(); reject(error); }
+          try { work(); } catch (error) { cleanup(); reject(error); }
         });
+        const append = (data: Uint8Array) => waitUpdate(() => buffer.appendBuffer(data as Uint8Array<ArrayBuffer>));
         await append(init);
+        void element.play().catch(() => {});
         while (!abort.signal.aborted) {
           const { done, value } = await reader.read();
           if (done) throw new Error('Camera stream disconnected');
+          if (abort.signal.aborted) return;
+          if (media.readyState !== 'open') throw new Error('Camera stream disconnected');
           await append(value);
           if (buffer.buffered.length) {
             const end = buffer.buffered.end(buffer.buffered.length - 1);
             if (end - element.currentTime > 3) element.currentTime = Math.max(buffer.buffered.start(0), end - 0.5);
             if (end > 20 && buffer.buffered.start(0) < end - 20) {
-              await new Promise<void>((resolve) => { buffer.addEventListener('updateend', () => resolve(), { once: true }); buffer.remove(0, end - 15); });
+              await waitUpdate(() => buffer.remove(0, end - 15));
             }
           }
         }
       } catch (error) { if (!abort.signal.aborted) onError(error instanceof Error ? error.message : 'Camera unavailable'); }
+      finally { abort.abort(); }
     };
-    media.addEventListener('sourceopen', () => void run(), { once: true });
-    return () => { abort.abort(); element.removeAttribute('src'); element.load(); URL.revokeObjectURL(objectURL); };
+    try {
+      media = new Ctor();
+      media.addEventListener('sourceopen', () => void run(), { once: true });
+      if (managed) {
+        element.disableRemotePlayback = true;
+        element.srcObject = media as unknown as MediaProvider;
+      } else {
+        objectURL = URL.createObjectURL(media);
+        element.src = objectURL;
+      }
+    } catch (error) {
+      abort.abort();
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      onError(error instanceof Error ? error.message : 'Live camera streaming isn\'t supported in this browser.');
+      return;
+    }
+    return () => {
+      abort.abort();
+      element.srcObject = null;
+      element.removeAttribute('src');
+      element.load();
+      if (objectURL) URL.revokeObjectURL(objectURL);
+    };
   }, [url, onError]);
   return <video ref={video} autoPlay muted playsInline aria-label="Live printer camera" onResize={(e) => { const v = e.currentTarget; if (v.videoWidth && v.videoHeight) onRatio(v.videoWidth / v.videoHeight); }} />;
 }
@@ -69,18 +115,27 @@ export function DeviceCamera({ printer, cover, light, lightLabel, cameraLabel, b
   const [ratio, setRatio] = useState(16 / 9);
   const [fullscreenError, setFullscreenError] = useState('');
   const fullscreen = () => {
-    const action = document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen();
-    void action?.catch(() => setFullscreenError('Fullscreen isn\'t available right now'));
+    const el = frame.current;
+    const video = el?.querySelector('video') as (HTMLVideoElement & { webkitEnterFullscreen?(): void }) | null;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => setFullscreenError('Fullscreen isn\'t available right now'));
+    } else if (typeof el?.requestFullscreen === 'function') {
+      void el.requestFullscreen().catch(() => setFullscreenError('Fullscreen isn\'t available right now'));
+    } else if (typeof video?.webkitEnterFullscreen === 'function') {
+      try { video.webkitEnterFullscreen(); } catch { setFullscreenError('Fullscreen isn\'t available right now'); }
+    } else {
+      setFullscreenError('Fullscreen isn\'t available right now');
+    }
   };
   const [cameras, setCameras] = useState<Camera[]>([]), [selected, select] = useState('');
   const [error, setError] = useState(''), [watching, watch] = useState(true), [attempt, retry] = useState(0), [loading, setLoading] = useState(true);
   useEffect(() => {
     const abort = new AbortController();
     setLoading(true); setCameras([]); setError(''); select('');
-    void fetch(`/api/printer-connections/${encodeURIComponent(printer)}/camera`, { signal: abort.signal }).then(async (r) => {
+    void fetch(appUrl(`/api/printer-connections/${encodeURIComponent(printer)}/camera`), { signal: abort.signal }).then(async (r) => {
       if (!r.ok) throw await responseError(r);
       const result = await r.json() as { cameras: Camera[] };
-      if (!abort.signal.aborted) { setCameras(result.cameras); select(result.cameras[0]?.id ?? ''); }
+      if (!abort.signal.aborted) { setCameras(result.cameras.map((c) => ({ ...c, url: appUrl(c.url) }))); select(result.cameras[0]?.id ?? ''); }
     }).catch((e: unknown) => { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Camera unavailable'); }).finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
   }, [printer, attempt]);
@@ -96,7 +151,7 @@ export function DeviceCamera({ printer, cover, light, lightLabel, cameraLabel, b
       : <><div className="device-camera-frame" style={{ aspectRatio: ratio }}>
         {loading ? <p role="status">Connecting camera…</p>
           : !camera ? <p>No LAN camera set up</p>
-          : camera.format === 'mjpeg' ? <img key={`${camera.url}:${attempt}`} src={camera.url} alt="Live printer camera" onLoad={(e) => { const img = e.currentTarget; if (img.naturalWidth && img.naturalHeight) setRatio(img.naturalWidth / img.naturalHeight); }} onError={() => setError('Couldn\'t connect to the camera. Double-check your printer\'s access code and make sure LAN Liveview is turned on.')} />
+          : camera.format === 'mjpeg' ? <img key={`${camera.url}:${attempt}`} src={camera.url} alt="Live printer camera" onLoad={(e) => { const img = e.currentTarget; if (img.naturalWidth && img.naturalHeight) setRatio(img.naturalWidth / img.naturalHeight); }} onError={() => setError('Oops! Couldn\'t connect to the camera—check your printer\'s access code and make sure LAN Liveview is turned on.')} />
           : <MP4Camera key={`${camera.url}:${attempt}`} url={camera.url} onError={setError} onRatio={setRatio} />}
       </div><div className="device-camera-toolbar">
         <span className="device-camera-label">{cameraLabel ?? camera?.name ?? 'Camera'}</span>

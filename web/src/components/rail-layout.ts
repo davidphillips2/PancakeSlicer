@@ -1,6 +1,6 @@
 import { getState } from '../state/store';
 
-const KEY = 'pancake.rail-layout.v1';
+const KEY = 'pancake.rail-layout.v2';
 export interface RailRow { top: number; height: number; head?: string; group?: 'slots' | 'printer' }
 export interface RailSectionBox { height: number; rows: RailRow[] }
 export interface RailLayout { printer: string; slots: number; width: number; railWidth: number | null; sections: RailSectionBox[] }

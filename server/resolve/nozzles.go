@@ -137,6 +137,11 @@ func scaleAcross(rows []Scale, printer *Printer, used []int, height float64) (ma
 				out[k] = strconv.FormatFloat(roundRule(a/first*100), 'f', -1, 64) + "%"
 				continue
 			}
+			if i := slices.IndexFunc(rows, func(r Scale) bool { return r.Key == k }); isLineWidth(k) && i >= 0 && rows[i].Basis == "nozzle" {
+				factor := math.Min(profileRules.LineWidthOfNozzle[1], math.Max(profileRules.LineWidthOfNozzle[0], rows[i].Factor))
+				out[k] = strconv.FormatFloat(roundRule(factor*100), 'f', -1, 64) + "%"
+				continue
+			}
 			return nil, fmt.Errorf("%s comes out to %g mm on the %s and %g mm on the %s, and one setting can't be both! Base its formula on the nozzle diameter, or give it a fixed value.",
 				k, a, nozzleName(printer, used[0]), b, nozzleName(printer, e))
 		}

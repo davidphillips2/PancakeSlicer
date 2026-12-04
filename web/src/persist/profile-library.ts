@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { mutation, responseError } from '../api/access';
 import { LIBRARY_SCHEMA, type LibraryRecords } from '../profiles/records';
 import { setState, type State } from '../state/store';
@@ -41,14 +42,14 @@ function checked(doc: LibraryRecords): LibraryRecords {
 }
 
 export async function readLibrary(): Promise<LibraryRecords> {
-  const response = await fetch('/api/library');
+  const response = await fetch(appUrl('/api/library'));
   if (!response.ok) throw await responseError(response);
   return adopted(await response.json() as LibraryAnswer);
 }
 export const encodeLibraryWrite = (operationId: string, expectedRevision: number, document: LibraryRecords): string =>
   JSON.stringify({ operationId, expectedRevision, document });
 export async function putLibrary(body: string): Promise<LibraryRecords> {
-  const response = await mutation('/api/library', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body }, false, undefined, undefined, true);
+  const response = await mutation(appUrl('/api/library'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body }, false, undefined, undefined, true);
   if (!response.ok) throw await responseError(response);
   return adopted(await response.json() as LibraryAnswer);
 }

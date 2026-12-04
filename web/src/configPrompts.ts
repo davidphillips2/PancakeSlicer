@@ -29,10 +29,10 @@ async function checkSpiral() {
     && first(c.enforce_support_layers) === 0 && !bool(c.detect_thin_wall) && !bool(c.overhang_reverse) && String(c.timelapse_type ?? '0') === '0'
     && !bool(c.enable_wrapping_detection);
   if (ok) return;
-  let msg = 'Spiral Vase mode prints a single continuous outer wall—it sets wall loops to 1, top shell layers to 0, infill to 0%, turns off supports and clumping detection, and sets timelapse to standard.';
-  if (effectiveConfig(s, 'machine').printer_structure === 'i3') msg += ' But machines with I3 structure will not generate timelapse videos.';
-  msg += '\n\nChange these settings automatically?\nYes - Change these settings and enable spiral/vase mode automatically\nNo  - Cancel enabling spiral mode';
-  if (await confirmDialog(TITLE, msg, ['Yes', 'No'])) setOptions('process', SPIRAL, 'Enable spiral vase');
+  let msg = 'Spiral Vase mode prints one continuous outer wall—it sets wall loops to 1, top shell layers to 0, infill to 0%, turns off supports and clumping detection, and switches timelapse to standard.';
+  if (effectiveConfig(s, 'machine').printer_structure === 'i3') msg += ' Heads up: bed-slinger (i3) printers skip timelapse videos in vase mode.';
+  msg += '\n\nUpdate those settings and turn on Spiral Vase mode?';
+  if (await confirmDialog(TITLE, msg, ['Update settings', 'Cancel'])) setOptions('process', SPIRAL, 'Enable spiral vase');
   else setOptions('process', { spiral_mode: '0' }, 'Cancel spiral vase');
 }
 
@@ -48,8 +48,8 @@ async function checkLayerHeight() {
   }
   const to = max > EPS && h > max + EPS ? max : min > EPS && h < min - EPS ? min : null;
   if (to === null) return;
-  const msg = 'Layer height is outside the limits set in Printer Settings -> Extruder -> Layer height limits, this may cause printing quality issues.'
-    + `\n\nAdjust it to the limit (${to} mm) automatically?`;
+  const msg = `That layer height is outside your printer's limits (${to} mm is the closest limit under Printer Settings › Extruder).`
+    + `\n\nSnap it to ${to} mm?`;
   if (await confirmDialog(TITLE, msg, ['Adjust', 'Ignore'])) setOptions('process', { layer_height: String(to) }, 'Change setting "Layer height"');
 }
 
@@ -76,15 +76,14 @@ async function checkRecommendedRange(slot: number) {
   if (high > max) msg += `We recommend a maximum temperature below ${max} °C for ${type}.
 `;
   if (low > high) msg += 'The minimum temperature can\'t be higher than the maximum temperature.\n';
-  if (msg) await messageDialog(TITLE, msg + 'Please double-check this setting.\n');
+  if (msg) await messageDialog(TITLE, `Heads up!\n${msg.trimEnd()}`);
 }
 
 async function checkAlternateExtraWall() {
   const c = effectiveConfig(getState(), 'process');
   if (!bool(c.alternate_extra_wall) || String(c.ensure_vertical_shell_thickness) !== 'ensure_all') return;
-  const msg = 'Alternate extra wall works best when \'Ensure vertical shell thickness\' is set to Moderate instead of All.\n\nWould you like to update both automatically?\n'
-    + 'Yes — switch vertical shell thickness to Moderate and turn on Alternate extra wall\nNo — keep current settings';
-  if (await confirmDialog(TITLE, msg, ['Yes', 'No'])) setOptions('process', { ensure_vertical_shell_thickness: 'ensure_moderate', alternate_extra_wall: '1' }, 'Change setting "Alternate extra wall"');
+  const msg = 'Alternate extra wall works best with "Ensure vertical shell thickness" set to Moderate instead of All.\n\nSwitch it to Moderate and turn on Alternate extra wall?';
+  if (await confirmDialog(TITLE, msg, ['Update settings', 'Keep as is'])) setOptions('process', { ensure_vertical_shell_thickness: 'ensure_moderate', alternate_extra_wall: '1' }, 'Change setting "Alternate extra wall"');
   else setOptions('process', { ensure_vertical_shell_thickness: 'ensure_all', alternate_extra_wall: '0' }, 'Change setting "Alternate extra wall"');
 }
 
@@ -93,7 +92,7 @@ async function checkSeamSlope() {
   const h = Number(c.layer_height), v = String(c.seam_slope_start_height ?? '0');
   const start = v.endsWith('%') ? (parseFloat(v) / 100) * h : parseFloat(v);
   if (String(c.seam_slope_type ?? 'none') === 'none' || !(start >= h)) return;
-  await messageDialog(TITLE, 'seam_slope_start_height needs to be smaller than layer_height.\nReset to 0.');
+  await messageDialog(TITLE, 'Scarf start height needs to be smaller than your layer height, so we reset it to 0.');
   setOptions('process', { seam_slope_start_height: '0' }, 'Change setting "Scarf start height"');
 }
 

@@ -1,3 +1,4 @@
+import { appUrl } from './app-url';
 import { getState, setState, type HeadInfo } from './state/store';
 import { mutation } from './api/access';
 
@@ -24,8 +25,8 @@ const userHeads = new Map<string, Record<string, unknown>>();
 
 export function loadHeadIndex(): Promise<HeadInfo[]> {
   index ??= Promise.all([
-    fetch('/nonplanar/heads/index.json').then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status} ${r.statusText}`)))),
-    fetch('/api/user-heads').then((r) => (r.ok ? r.json() : [])).catch(() => []),
+    fetch(appUrl('/nonplanar/heads/index.json')).then((r) => (r.ok ? r.json() : Promise.reject(new Error(`${r.status} ${r.statusText}`)))),
+    fetch(appUrl('/api/user-heads')).then((r) => (r.ok ? r.json() : [])).catch(() => []),
   ])
     .then(([bundled, user]: [HeadInfo[], Record<string, unknown>[]]) => {
       userHeads.clear();
@@ -47,11 +48,11 @@ export async function loadHeadJson(id: string): Promise<Record<string, unknown> 
   if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
   await loadHeadIndex().catch(() => undefined);
   if (userHeads.has(id)) return structuredClone(userHeads.get(id)!);
-  return fetch(`/nonplanar/heads/${id}.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  return fetch(appUrl(`/nonplanar/heads/${id}.json`)).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 }
 
 export async function saveUserHead(head: Record<string, unknown>) {
-  await mutation('/api/user-heads', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(head, null, 2) }, false, undefined, undefined, true);
+  await mutation(appUrl('/api/user-heads'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(head, null, 2) }, false, undefined, undefined, true);
   index = null;
   heads.delete(head.id as string);
   await loadHeadIndex();

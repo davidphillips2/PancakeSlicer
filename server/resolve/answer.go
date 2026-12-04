@@ -85,8 +85,8 @@ type askedProfile struct {
 	Setup *answerSetup `json:"setup,omitempty"`
 }
 
-func (c *Catalog) setupOf(printer *Printer, flushing *resolvedFlushing) *answerSetup {
-	plates := c.PlatesOf(printer.Nozzles[0].Variant)
+func (c *Catalog) setupOf(printer *Printer, project map[string]json.RawMessage, flushing *resolvedFlushing) *answerSetup {
+	plates := c.PlatesOf(printer, project)
 	if plates == nil {
 		plates = &Plates{Plates: []BuildPlate{}}
 	}
@@ -95,7 +95,7 @@ func (c *Catalog) setupOf(printer *Printer, flushing *resolvedFlushing) *answerS
 	}
 	setup := &answerSetup{Plates: *plates, Flushing: flushing}
 	if len(plates.Plates) > 0 {
-		setup.Plate = cmp.Or(printer.Plate, plates.Default)
+		setup.Plate = c.BedTypeOf(printer, project)
 	}
 	return setup
 }
@@ -133,7 +133,7 @@ func (c *Catalog) Answer(lib *Library, in Query) Answer {
 	job, err := c.Job(view, req)
 	if job != nil {
 		if printer := view.Printers[req.Printer]; printer != nil {
-			response.Setup = c.setupOf(printer, job.flushing)
+			response.Setup = c.setupOf(printer, in.Project.Machine, job.flushing)
 		}
 		response.Printer = resolvedProfile{ProfileValues: listed(job.printer, "machine"), Status: ok}
 		response.Print = resolvedProfile{ProfileValues: listed(job.print, "process"), Status: ok, Heights: job.heights, Nozzles: job.Nozzles}
@@ -188,7 +188,11 @@ func (c *Catalog) Answer(lib *Library, in Query) Answer {
 		}
 		answer := askedProfile{resolvedProfile{ProfileValues: listed(values, ask.Type), Status: ok}, ask, nil}
 		if p := view.Printers[ask.ID]; ask.Type == "machine" && p != nil {
-			answer.Setup = c.setupOf(p, nil)
+			var project map[string]json.RawMessage
+			if ask.ID == in.Printer {
+				project = in.Project.Machine
+			}
+			answer.Setup = c.setupOf(p, project, nil)
 		}
 		if ask.Type == "process" {
 			if lib, req := c.askSelection(view, printer, ask.ID, in.Request); lib != nil {

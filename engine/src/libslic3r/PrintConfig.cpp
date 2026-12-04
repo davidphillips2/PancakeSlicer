@@ -2685,7 +2685,7 @@ void PrintConfigDef::init_fff_params()
                     "If expressed as a percentage (for example: 80%), it will be calculated on the support or support interface speed setting above. "
                     "Set to zero for auto.");
     def->sidetext = L("mm/s or %");
-    def->ratio_over = "outer_wall_speed";
+    def->ratio_over = "support_speed";
     def->min = 1;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(50, true)});
@@ -4550,6 +4550,24 @@ void PrintConfigDef::init_fff_params()
     def->max      = 10;
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
+
+    def           = this->add("z_rivets", coBool);
+    def->label    = L("Z rivets");
+    def->category = L("Strength");
+    def->tooltip  = L("Fill the small closed cells of the sparse infill with single pours of plastic, a few layers at a time, so each "
+                      "poured cell is solid across the layers it fills. Neighbouring cells change pour layer so the seams are staggered.");
+    def->mode     = comSimple;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def           = this->add("z_rivet_span", coInt);
+    def->label    = L("Z rivet span");
+    def->category = L("Strength");
+    def->tooltip  = L("Number of layers each pour fills.");
+    def->sidetext = L("layers");
+    def->min      = 2;
+    def->max      = 20;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(16));
 
     def           = this->add("sparse_infill_rotate_template", coString);
     def->label    = L("Sparse infill rotation template");
@@ -6759,8 +6777,8 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Wave overhangs");
     def->category = L("Strength");
     def->tooltip = L("Print overhangs too steep for flat layers as rings that grow outward from the supported edge, each "
-                     "anchored to the one before, so 90° ledges print without support. Applies when non-planar mode is not "
-                     "off; where non-planar Auto bends a curved overhang skin under a ledge, that skin prints instead. "
+                     "anchored to the one before, so 90° ledges print without support. Applies in every mode except "
+                     "Smooth morph; where non-planar Auto bends a curved overhang skin under a ledge, that skin prints instead. "
                      "With supports on, support only fills what the waves leave uncovered.");
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionBool(true));
@@ -10677,11 +10695,14 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         }
     }
     else if(opt_key == "ensure_vertical_shell_thickness") {
-        if(value == "1") {
+        if(value == "1" || value == "enabled") {
             value = "ensure_all";
         }
-        else if (value == "0"){
+        else if (value == "0" || value == "partial"){
             value = "ensure_moderate";
+        }
+        else if (value == "disabled") {
+            value = "none";
         }
     } else if (opt_key == "rotate_solid_infill_direction") {
         opt_key = "solid_infill_rotate_template";

@@ -650,7 +650,7 @@ ModelObject *ringing_test(Model &model, DynamicPrintConfig &config, int test_mod
     config.set_key_value("slow_down_layer_time", new ConfigOptionFloats{ 0.0 });
     config.set_key_value("slow_down_min_speed", new ConfigOptionFloats{ 0.0 });
     config.set_key_value("slow_down_for_layer_cooling", new ConfigOptionBools{ false });
-    set_all_values<bool, ConfigOptionBools>(config, "enable_overhang_speed", false);
+    set_all_values<bool, ConfigOptionBoolsNullable>(config, "enable_overhang_speed", false);
     config.set_key_value("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
     config.set_key_value("wall_loops", new ConfigOptionInt(1));
     config.set_key_value("top_shell_layers", new ConfigOptionInt(0));

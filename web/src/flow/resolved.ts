@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import type { Config, ConfigValue, PresetType } from '../api/types';
 import { createMachine, type Machine } from './fsm';
 import { normalizeConfig } from '../config-values';
@@ -56,7 +57,7 @@ const late = {} as const;
 async function post(m: ResolvedSnapshot, request: number, body: ResolveRequest) {
   const started = performance.now();
   try {
-    const r = await fetch('/api/resolve', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, revision: undefined }) });
+    const r = await fetch(appUrl('/api/resolve'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, revision: undefined }) });
     if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? ([502, 503, 504].includes(r.status) ? 'Oops! Couldn\'t read the settings — the service is unreachable.' : `Oops! Couldn't read the settings (${r.status}).`));
     const answer = await r.json() as ResolveResponse;
     resolveTimings.push(performance.now() - started);

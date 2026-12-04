@@ -214,8 +214,8 @@ func placeRecordKeys(doc map[string]json.RawMessage, catalog *resolve.Catalog) (
 func catalogMachineValue(catalog *resolve.Catalog, p map[string]json.RawMessage, key string) (json.RawMessage, bool) {
 	var nozzles []resolve.Nozzle
 	json.Unmarshal(p["nozzles"], &nozzles)
-	if len(nozzles) > 0 {
-		if v := catalog.VariantByID(nozzles[0].Variant); v != nil {
+	for _, n := range nozzles {
+		if v := catalog.VariantByID(n.Variant); v != nil {
 			if value, ok := v.Values[key]; ok {
 				return must(json.Marshal(value)), true
 			}

@@ -31,7 +31,7 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	defer controller.SetWriteDeadline(time.Time{})
-	heartbeat := time.NewTicker(time.Second)
+	heartbeat := time.NewTicker(1 * time.Second)
 	defer heartbeat.Stop()
 	if _, err := io.WriteString(w, "retry: 600000\n\n"); err != nil {
 		return
@@ -78,22 +78,27 @@ func (s *Server) liveEvents(w http.ResponseWriter, r *http.Request) {
 				tick = time.After(250 * time.Millisecond)
 			}
 		}
-		select {
-		case <-r.Context().Done():
-			return
-		case <-streamsClosing:
-			return
-		case <-changed:
-		case <-sessionChanged:
-		case <-wake:
-		case <-tick:
-		case <-heartbeat.C:
-			if controller.SetWriteDeadline(time.Now().Add(15*time.Second)) != nil {
+	wait:
+		for {
+			select {
+			case <-r.Context().Done():
 				return
-			}
-			if _, err := io.WriteString(w, "event: ping\ndata: {}\n\n"); err != nil || controller.Flush() != nil {
+			case <-streamsClosing:
 				return
+			case <-changed:
+			case <-sessionChanged:
+			case <-wake:
+			case <-tick:
+			case <-heartbeat.C:
+				if controller.SetWriteDeadline(time.Now().Add(15*time.Second)) != nil {
+					return
+				}
+				if _, err := io.WriteString(w, "event: ping\ndata: {}\n\n"); err != nil || controller.Flush() != nil {
+					return
+				}
+				continue
 			}
+			break wait
 		}
 	}
 }

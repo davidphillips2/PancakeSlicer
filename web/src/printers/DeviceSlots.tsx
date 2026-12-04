@@ -10,12 +10,9 @@ import { useAskedValues } from '../profiles/view';
 
 const edit = (...args: Parameters<typeof editSetup>) => { editSetup(...args).catch((e: Error) => toast('deviceslots_failed', { detail: e.message })); };
 
-export function NozzlesCard({ printer }: { printer: string }) {
+export function NozzleBar({ printer }: { printer: string }) {
   useAskedValues({ type: 'machine', id: printer });
-  return <section className="device-card device-nozzles"><h2>Nozzles</h2>
-    <NozzleSize printerId={printer} label="Size"/>
-    <ExtruderRows printerId={printer}/>
-  </section>;
+  return <div className="device-nozzles"><NozzleSize printerId={printer}/><ExtruderRows printerId={printer}/></div>;
 }
 
 export function SlotsCard({ printer, live }: { printer: string; live: boolean }) {
@@ -24,7 +21,8 @@ export function SlotsCard({ printer, live }: { printer: string; live: boolean })
   if (!setup) return null;
   const model = setup.model, feed = feedOf(model), labels = slotLabels(setup, model, setup.slots.length);
   const units = feed ? unitsOf(feed, setup).length : 0;
-  return <section className="device-card device-slot-map"><h2>Slots</h2>
+  return <section className="device-card device-slot-map"><div className="device-slots-head"><h2>Slots</h2><NozzleBar printer={printer}/></div>
+    <div className="device-slot-grid">
     {feed && live && <span className="device-slots-units"><span>{feed.unit}</span><span>{units ? `${units} attached` : 'None'}</span></span>}
     {feed && !live && <label className="device-slots-units"><span>{feed.unit}</span>
       <Dropdown className="combo" aria-label={`${feed.unit} units`} value={String(units)} onValueChange={(v) => setUnits(printer, Array.from({ length: Number(v) }, () => ({ nozzle: 0 })), feed.unit).catch((e: Error) => toast('deviceslots_failed_2', { detail: e.message }))}
@@ -36,5 +34,6 @@ export function SlotsCard({ printer, live }: { printer: string; live: boolean })
         options={[{ value: '', label: 'Pick a filament…' }, ...filaments]}
         onValueChange={(v) => edit(printer, (x) => ({ ...x, slots: x.slots.map((s) => s.id === slot.id ? { ...s, filament: v } : s) }))}/>
     </div>)}
+    </div>
   </section>;
 }

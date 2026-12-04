@@ -113,6 +113,28 @@ export function requestDisplay(geo: THREE.BufferGeometry, ready: () => void) {
   }, index ? [positions.buffer, index.buffer] : [positions.buffer]);
 }
 
+const paintShadingOf = new WeakMap<THREE.BufferGeometry, THREE.BufferGeometry | null>();
+export function paintShading(geo: THREE.BufferGeometry, ready: () => void): THREE.BufferGeometry | undefined {
+  const display = drawnOf.get(geo)?.display;
+  if (display && geo.index && display.index?.count === geo.index.count) return display;
+  if (paintShadingOf.has(geo)) return paintShadingOf.get(geo) ?? undefined;
+  const position = geo.attributes.position;
+  if (!position || position.itemSize !== 3) return undefined;
+  paintShadingOf.set(geo, null);
+  const positions = Float32Array.from(position.array as ArrayLike<number>);
+  const index = geo.index ? Uint32Array.from(geo.index.array as ArrayLike<number>) : null;
+  request({ type: 'display', positions, index }, (m) => {
+    if (m.type !== 'display') return;
+    paintShadingOf.set(geo, displayGeometry(geo, m.display));
+    ready();
+  }, index ? [positions.buffer, index.buffer] : [positions.buffer]);
+  return undefined;
+}
+export function disposePaintShading(geo: THREE.BufferGeometry) {
+  paintShadingOf.get(geo)?.dispose();
+  paintShadingOf.delete(geo);
+}
+
 let shellsChecked: ((geo: THREE.BufferGeometry) => void) | null = null;
 export const onShellsChecked = (f: (geo: THREE.BufferGeometry) => void) => void (shellsChecked = f);
 
@@ -122,7 +144,7 @@ function setBvh(geo: THREE.BufferGeometry, m: { bvh: Bvh; ms: number }) {
   geo.userData.bvhMs = m.ms;
 }
 
-export async function loadMesh(file: File, progress?: (pct: number) => void, simplify = true): Promise<THREE.BufferGeometry> {
+export async function loadMesh(file: File, progress?: (pct: number) => void, simplify = false): Promise<THREE.BufferGeometry> {
   await threeReady;
   return new Promise((resolve, reject) => {
     let geo: THREE.BufferGeometry | null = null;
@@ -489,26 +511,29 @@ export function nearestFreeSpot(objects: PlateObject[], size: THREE.Vector2, fro
   return best;
 }
 
+function inPolygon(poly: THREE.Vector2[], x: number, y: number): boolean {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy)));
+    if (Math.hypot(x - a.x - t * dx, y - a.y - t * dy) <= 1e-3) return true;
+    if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
+}
+
+export function boxInArea(b: THREE.Box3, area: THREE.Vector2[]): boolean {
+  return [[b.min.x, b.min.y], [b.max.x, b.min.y], [b.max.x, b.max.y], [b.min.x, b.max.y]].every(([x, y]) => inPolygon(area, x, y));
+}
+
 export function outsideBed(objects: PlateObject[], area: THREE.Vector2[], height: number): Set<number> {
   const out = new Set<number>();
-  const poly = area;
-  const inside = (x: number, y: number) => {
-    let c = false;
-    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-      const a = poly[i], b = poly[j];
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy)));
-      if (Math.hypot(x - a.x - t * dx, y - a.y - t * dy) <= 1e-3) return true;
-      if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) c = !c;
-    }
-    return c;
-  };
   for (const o of objects)
     for (const i of o.instances) {
       if (i.printable === false) continue;
       const b = instanceBox(o, i);
-      const corners = [[b.min.x, b.min.y], [b.max.x, b.min.y], [b.max.x, b.max.y], [b.min.x, b.max.y]];
-      if (b.max.z > height + 1e-3 || !corners.every(([x, y]) => inside(x, y))) out.add(i.id);
+      if (b.max.z > height + 1e-3 || !boxInArea(b, area)) out.add(i.id);
     }
   return out;
 }

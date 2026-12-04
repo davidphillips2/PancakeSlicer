@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import type { Config, PresetType } from '../api/types';
 import { joinParts, SEP } from '../separator';
 const first = (v: unknown) => String(Array.isArray(v) ? v[0] ?? '' : v ?? '');
@@ -39,7 +40,7 @@ export function processMode(config: Config): string {
 export const DEFAULT_FILAMENT_COLOUR = '#F2754E';
 export function printerCover(vendor:string,config:Config,model?:string):string|undefined {
   const actual=model || first(config.printer_model);
-  return vendor && actual ? `/profiles/${encodeURIComponent(vendor)}/${encodeURIComponent(actual)}_cover.png` : undefined;
+  return vendor && actual ? appUrl(`/profiles/${encodeURIComponent(vendor)}/${encodeURIComponent(actual)}_cover.png`) : undefined;
 }
 
 const withoutVendor = (name: string, brand: string) => brand && name.startsWith(`${brand} `) ? name.slice(brand.length + 1) : name;

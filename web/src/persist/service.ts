@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { mutation, responseError, type NoticeOwner } from '../api/access';
 import { documentText, parseDocument } from './wire';
 import { readHealth } from '../api/health';
@@ -28,7 +29,7 @@ export function jsonWrite(method: 'PUT' | 'POST' | 'PATCH' | 'DELETE', value: un
 export const routeKey = (key: string) => encodeURIComponent(key);
 
 const assets = new Map<string, Promise<unknown>>();
-const assetPath = (key: string) => `/api/assets/${routeKey(key)}`;
+const assetPath = (key: string) => appUrl(`/api/assets/${routeKey(key)}`);
 export function putAsset(key: string, blob: Blob): Promise<unknown> {
   let sent = assets.get(key);
   if (!sent) assets.set(key, (sent = serviceRequest(assetPath(key), { method: 'PUT', body: blob }, false, 'project').then((r) => r?.text()).catch((error) => { assets.delete(key); throw error; })));

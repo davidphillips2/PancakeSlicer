@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -43,13 +44,34 @@ var bedTypes = sync.OnceValue(func() []BuildPlate {
 	return out
 })
 
-func (c *Catalog) PlatesOf(variantID string) *Plates {
-	ref, ok := c.variants[variantID]
+func bedTypeValue(s string) string {
+	s = strings.TrimSpace(s)
+	types := bedTypes()
+	if n, err := strconv.Atoi(s); err == nil {
+		if n >= 1 && n <= len(types) {
+			return types[n-1].Value
+		}
+		return ""
+	}
+	if slices.ContainsFunc(types, func(b BuildPlate) bool { return b.Value == s }) {
+		return s
+	}
+	return ""
+}
+
+func (c *Catalog) PlatesOf(printer *Printer, project map[string]json.RawMessage) *Plates {
+	ref, ok := c.variants[printer.Nozzles[0].Variant]
 	if !ok {
 		return nil
 	}
 	p := ref.printer
 	value := func(key string) string {
+		if v, ok := project[key]; ok {
+			return FirstConfigText(v)
+		}
+		if v, ok := printer.Machine[key]; ok {
+			return FirstConfigText(v)
+		}
 		if v, ok := p.Variants[ref.index].Values[key]; ok {
 			return v
 		}
@@ -60,12 +82,22 @@ func (c *Catalog) PlatesOf(variantID string) *Plates {
 		json.Unmarshal(p.Model[key], &s)
 		return s
 	}
-	def := value("default_bed_type")
+	def := bedTypeValue(value("default_bed_type"))
 	if def == "" {
-		def = model("default_bed_type")
+		def = bedTypeValue(model("default_bed_type"))
 	}
-	out := &Plates{Plates: []BuildPlate{}}
-	if p.Vendor != "BBL" && value("support_multi_bed_types") != "1" && def == "" {
+	supportMultiBed := value("support_multi_bed_types")
+	shown := p.Vendor == "BBL" || supportMultiBed == "1" || strings.EqualFold(supportMultiBed, "true") || def != ""
+	if def == "" {
+		switch model("model_id") {
+		case "BL-P001", "BL-P002", "C13":
+			def = "Cool Plate"
+		default:
+			def = "High Temp Plate"
+		}
+	}
+	out := &Plates{Plates: []BuildPlate{}, Default: def}
+	if !shown {
 		return out
 	}
 	unsupported := strings.Split(model("not_support_bed_type"), ";")
@@ -74,22 +106,24 @@ func (c *Catalog) PlatesOf(variantID string) *Plates {
 			out.Plates = append(out.Plates, b)
 		}
 	}
-	if def == "" {
-		switch model("model_id") {
-		case "BL-P001", "BL-P002", "C13":
-			def = "Cool Plate"
-		default:
-			def = "Textured PEI Plate"
-		}
-	}
-	out.Default = def
 	return out
+}
+
+func (c *Catalog) BedTypeOf(printer *Printer, project map[string]json.RawMessage) string {
+	plates := c.PlatesOf(printer, project)
+	if plates == nil {
+		return printer.Plate
+	}
+	if printer.Plate != "" && slices.ContainsFunc(plates.Plates, func(b BuildPlate) bool { return b.Value == printer.Plate }) {
+		return printer.Plate
+	}
+	return plates.Default
 }
 
 func (c *Catalog) validatePlateSetup(p *Printer) error {
 	if p.Plate != "" {
-		plates := c.PlatesOf(p.Nozzles[0].Variant)
-		if plates == nil || !slices.ContainsFunc(plates.Plates, func(b BuildPlate) bool { return b.Value == p.Plate }) {
+		plates := c.PlatesOf(p, nil)
+		if plates == nil || len(plates.Plates) > 0 && !slices.ContainsFunc(plates.Plates, func(b BuildPlate) bool { return b.Value == p.Plate }) {
 			return fmt.Errorf("its build plate %s isn't one the printer takes", p.Plate)
 		}
 	}

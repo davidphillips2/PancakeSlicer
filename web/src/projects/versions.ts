@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { documentStrip } from '../profiles/slots';
 import { useSyncExternalStore } from 'react';
 import type { StoredDocBase } from '../persist/backend';
@@ -33,7 +34,7 @@ export const historyState = () => state;
 export const useHistory = () => useSyncExternalStore((l) => (listeners.add(l), () => void listeners.delete(l)), historyState);
 
 const service = () => import('../persist/service');
-const path = (id: string) => `/api/versions/${encodeURIComponent(id)}`;
+const path = (id: string) => appUrl(`/api/versions/${encodeURIComponent(id)}`);
 async function post<T>(url: string, body: unknown): Promise<T> {
   const { serviceJson, jsonWrite } = await service();
   const value = await serviceJson<T>(url, jsonWrite('POST', body));
@@ -104,9 +105,9 @@ export async function viewVersion(v: ProjectVersion) {
   }
 }
 export async function backToLatest() {
-  const id = state.projectId, shown = versionShown();
-  versionView.send({ type: 'LATEST' });
-  if (id && shown) await leaveProjectVersion(id);
+  const id = state.projectId;
+  if (id && versionShown()) await leaveProjectVersion(id);
+  else versionView.send({ type: 'LATEST' });
 }
 export async function restoreVersion() {
   const v = versionShown(), id = state.projectId;

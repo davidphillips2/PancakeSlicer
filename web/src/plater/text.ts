@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import * as THREE from 'three';
 import { getState, newId, setState, toast, type PlateObject, type TextSpec, type Volume, type VolumeType } from '../state/store';
 import { undoable } from '../state/history';
@@ -11,7 +12,7 @@ export const TEXT_DEFAULT: TextSpec = { text: 'Embossed text', font: '', size: 1
 export interface Font { id: string; name: string }
 let fonts: Promise<Font[]> | null = null;
 export function loadFonts(): Promise<Font[]> {
-  fonts ??= fetch('/api/emboss-fonts').then((r) => (r.ok ? r.json() : { fonts: [] })).then((d: { fonts: Font[] }) => d.fonts).catch(() => []);
+  fonts ??= fetch(appUrl('/api/emboss-fonts')).then((r) => (r.ok ? r.json() : { fonts: [] })).then((d: { fonts: Font[] }) => d.fonts).catch(() => []);
   return fonts;
 }
 

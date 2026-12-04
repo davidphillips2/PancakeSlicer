@@ -1,3 +1,4 @@
+.device-view[hidden] { display: none; }
 .device-view { display: grid; grid-template-columns: 224px minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; background: var(--canvas); color: var(--ink); font: var(--t-body); }
 .device-view :is(h1,h2,h3,p) { margin: 0; }
 .device-view h1 { font: var(--t-title); }
@@ -19,9 +20,18 @@
 .device-list-actions { display: flex; flex-direction: column; align-items: stretch; gap: var(--s-3); padding: 0 var(--s-3); }
 .device-action { min-height: var(--h-compact); font: var(--t-small); }
 .device-panel { min-width: 0; min-height: 0; overflow: auto; padding: var(--s-5) var(--s-6) var(--s-6); background: var(--panel); }
-.device-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: 'left status' 'jobs jobs'; gap: var(--s-5) var(--s-6); align-items: stretch; max-width: 1040px; margin-inline: auto; }
+.device-mode { display: flex; justify-content: flex-end; max-width: 1040px; margin: 0 auto var(--s-4); }
+.device-panel[data-mode=web] { display: flex; flex-direction: column; overflow: hidden; }
+.device-panel[data-mode=web] > .device-mode { width: 100%; max-width: none; }
+.device-webui { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: var(--s-3); }
+.device-webui-bar { display: flex; align-items: center; gap: var(--s-3); }
+.device-webui-url { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font: var(--t-small); }
+.device-webui-bar .device-action { display: inline-flex; align-items: center; text-decoration: none; }
+.device-webui-frame { flex: 1; min-height: 0; width: 100%; border: 0; }
+.device-webui-blocked { margin: 0; color: var(--ink-3); font: var(--t-small); }
+.device-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); grid-template-areas: 'left status' 'jobs jobs'; gap: var(--s-5) var(--s-6); align-items: stretch; max-width: 1040px; margin-inline: auto; }
 .device-left { grid-area: left; display: flex; flex-direction: column; gap: var(--s-4); min-width: 0; }
-.device-left > .device-camera { flex: 1 1 0; min-height: 220px; display: grid; }
+.device-left > .device-camera { flex: none; min-height: 220px; display: grid; }
 .device-left > .device-camera > .device-camera-frame { aspect-ratio: auto !important; height: 100%; min-height: 0; }
 .device-left > .device-camera > .device-camera-frame > :is(img, video) { object-fit: cover; }
 .device-camera:fullscreen { display: grid; align-content: center; border-radius: 0; background: var(--chrome); }
@@ -82,23 +92,90 @@
 .device-job-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: var(--s-3); }
 .device-job-actions .btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--s-2); }
 .device-messages > h2 { color: var(--status-warn); }
-.device-ams h3 { font: var(--t-small); color: var(--ink-3); margin: var(--s-2) 0; }
-.device-slots, .device-external { display: grid; grid-template-columns: repeat(auto-fill, minmax(224px, 1fr)); gap: var(--s-2) var(--s-3); }
-.device-external { margin-top: var(--s-2); }
-.device-spool { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: start; align-content: start; gap: 0 var(--s-3); min-width: 0; padding: var(--s-2); border-radius: var(--r-2); font: var(--t-body); }
-.device-spool[data-active] { background: var(--group-fill); }
-.device-spool > :is(.device-spool-disc, .device-spool-swatch) { grid-row: 1; grid-column: 1; align-self: center; }
-.device-spool-text { display: contents; }
-.device-spool-text > * { grid-column: 2; }
-.device-spool-disc { width: 20px; height: 20px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--swatch-ring); background: var(--sunken); }
-.device-spool-disc[data-empty] { background: transparent; border: 1px dashed var(--line-strong); box-shadow: none; }
-.device-spool-swatch { display: inline-flex; }
-.device-spool-swatch .color-trigger { width: 20px; height: 20px; border-radius: 50%; font-size: 11px; }
-.device-spool-text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.device-spool-text > .device-spool-where { display: flex; flex-wrap: wrap; column-gap: var(--s-2); white-space: normal; overflow: visible; }
-.device-spool .device-spool-pick { width: 100%; min-width: 0; min-height: var(--h-compact); margin: var(--s-1) 0; }
-.device-spool-text > .device-spool-why { font: var(--t-small); color: var(--ink-3); white-space: normal; }
-.device-spool > progress { grid-column: 2; width: 100%; height: 3px; }
+.device-ams, .device-slot-map { container: device-slots / inline-size; }
+.device-slots-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-4); min-height: var(--h-compact); margin-bottom: var(--s-2); }
+.device-slots-head > h2 { flex: 1 0 auto; }
+.device-slot-map > .device-slots-head { margin-bottom: var(--s-3); }
+.device-nozzles { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
+.device-nozzles :is(.nozzle-sizes, .nozzle-row, .extruder-rows, .extruder-row) { display: contents; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(2) { --at: 2; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(3) { --at: 3; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(4) { --at: 4; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(5) { --at: 5; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(6) { --at: 6; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(7) { --at: 7; }
+.device-nozzles :is(.nozzle-row, .extruder-row):nth-child(8) { --at: 8; }
+.device-nozzles :is(.opt-label, .extruder-name) { order: calc(var(--at, 1) * 3); grid-area: var(--at, 1) / 1; min-width: 0; padding: 0; color: var(--ink-3); font: var(--t-small); white-space: nowrap; }
+.device-nozzles .opt-field { order: calc(var(--at, 1) * 3 + 1); grid-area: var(--at, 1) / 2; display: flex; flex: none; }
+.device-nozzles .opt-field:has(.nozzle-other) { grid-column-end: -1; }
+.device-nozzles .extruder-row > :not(.extruder-name) { order: calc(var(--at, 1) * 3 + 2); grid-area: var(--at, 1) / 3; }
+.device-nozzles :is(.nozzle-row, .extruder-row):not(:first-child) > :is(.opt-label, .extruder-name) { margin-left: var(--s-3); }
+.device-nozzles .dropdown.dropdown { gap: var(--s-2); height: 44px; min-height: 44px; padding: 0 6px; font: var(--t-small); }
+.device-nozzles .opt-field > .dropdown { flex: none; width: 78px; }
+.device-nozzles .extruder-row > .dropdown { flex: none; width: 104px; }
+.device-nozzles:has(.extruder-row) .nozzle-row:not(:only-child) > .opt-label, .device-nozzles .extruder-row:only-child > .extruder-name, .device-nozzles .extruder-variant, .device-nozzles .dropdown .dropdown-sub { display: none; }
+.device-nozzles:has(.nozzle-other) .extruder-row > :not(.extruder-name) { visibility: hidden; }
+.device-nozzles.device-nozzles:has(.nozzle-row:nth-child(3)) { display: grid; grid-template-columns: max-content max-content minmax(0, max-content); justify-content: start; flex-basis: 100%; }
+.device-nozzles.device-nozzles:has(.nozzle-row:nth-child(3)) :is(.nozzle-row, .extruder-row) > :is(.opt-label, .extruder-name) { margin-left: 0; }
+.device-strip { --cols: var(--wide, 6); display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: var(--s-3) var(--s-2); }
+.device-strip-group { display: grid; grid-template-columns: subgrid; grid-column: span var(--n, 1); row-gap: var(--s-2); min-width: 0; }
+.device-strip-label { grid-column: 1 / -1; height: 16px; overflow: hidden; color: var(--ink-3); font: var(--t-small); text-overflow: ellipsis; white-space: nowrap; }
+.device-tile { position: relative; display: block; box-sizing: border-box; min-width: 0; height: 64px; padding: 5px 4px 0 5px; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-1); background: var(--group-fill); color: var(--ink); font: var(--t-small); text-align: left; }
+button.device-tile { cursor: pointer; }
+button.device-tile:hover { border-color: var(--line-strong); }
+button.device-tile[aria-pressed=true] { border-color: var(--accent); background: var(--sunken); box-shadow: inset 0 0 0 1px var(--accent); }
+button.device-tile:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.device-tile-row { display: flex; align-items: center; gap: var(--s-2); height: 16px; white-space: nowrap; }
+.device-tile-swatch { flex: none; box-sizing: border-box; width: 16px; height: 16px; border: 1px dashed var(--line-strong); border-radius: 2px; color: var(--ink-3); font-weight: 600; line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; }
+.device-tile-swatch[data-ink] { border: 0; box-shadow: inset 0 0 0 1px var(--swatch-ring); color: #fff; line-height: 16px; }
+.device-tile-swatch[data-ink=dark] { color: #1a1a1a; }
+.device-tile-type { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; }
+.device-tile-use { flex: none; margin-left: auto; color: var(--info); }
+.device-tile-name { display: block; height: 16px; margin: 1px 0; overflow: hidden; color: var(--ink-2); text-overflow: ellipsis; white-space: nowrap; }
+.device-tile-foot { flex-wrap: wrap; overflow: hidden; }
+.device-tile-left { margin-left: auto; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+:is(.device-tile, .device-bar) [data-tone=warn] { color: var(--status-warn); }
+.device-tile [data-tone=off] { color: var(--ink-disabled); }
+.device-tile [data-tone=low] { color: var(--danger); }
+.device-tile-gauge { position: absolute; inset: auto 0 0; height: 3px; background: var(--sunken); }
+.device-tile[aria-pressed=true] > .device-tile-gauge { background: var(--line); }
+.device-tile-gauge > span { display: block; height: 100%; background: var(--ink-3); }
+.device-bar { display: flex; align-items: center; gap: var(--s-3); box-sizing: border-box; min-height: 32px; margin-top: var(--s-3); padding: 0 var(--s-2) 0 var(--s-3); border-radius: var(--r-1); background: var(--sunken); font: var(--t-small); }
+.device-bar-where { flex: none; width: 92px; height: 16px; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.device-bar-report { display: flex; flex: 1 1 0; align-items: center; gap: var(--s-2); min-width: 0; color: var(--ink-3); white-space: nowrap; }
+.device-bar-report > span:not(.device-bar-chip) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.device-bar-chip { flex: none; width: 10px; height: 10px; box-shadow: inset 0 0 0 1px var(--swatch-ring); }
+.device-bar .device-bar-pick { flex: none; width: 176px; }
+.device-bar-colour { display: inline-flex; flex: none; justify-content: center; min-width: 24px; }
+.device-bar .btn { flex: none; width: 56px; padding: 0; font: var(--t-small); }
+.device-bar .btn.primary { font-weight: 600; }
+@media (pointer: fine) and (hover: hover) and (min-width: 600px) {
+  .device-nozzles { --field-h: 24px; }
+  .device-slots-head .device-nozzles .dropdown.dropdown { height: 24px; min-height: 24px; }
+  .device-bar :is(.btn, .dropdown) { height: 24px; min-height: 24px; }
+}
+@container device-slots (max-width: 599px) {
+  .device-strip { --cols: 4; }
+  .device-bar { flex-wrap: wrap; padding-block: var(--s-2); }
+  .device-bar-report { flex-basis: 60%; }
+  .device-bar .device-bar-pick { flex: 1 1 176px; width: auto; }
+}
+@container device-slots (max-width: 499px) {
+  .device-nozzles.device-nozzles { display: grid; grid-template-columns: max-content minmax(0, 1fr) minmax(0, 1fr); justify-content: stretch; flex-basis: 100%; }
+  .device-nozzles.device-nozzles :is(.nozzle-row, .extruder-row) > :is(.opt-label, .extruder-name) { margin-left: 0; }
+  .device-nozzles :is(.opt-field, .extruder-row) > .dropdown { width: 100%; }
+}
+@container device-slots not (max-width: 499px) {
+  .device-nozzles:not(:has(.nozzle-row:nth-child(3))):has(.nozzle-other) :is(.extruder-row > :not(.extruder-name), .nozzle-row:not(:has(.nozzle-other)) > .opt-field) { display: none; }
+  .device-nozzles:not(:has(.nozzle-row:nth-child(3))):has(.nozzle-row:nth-child(1) .nozzle-other) .extruder-row:nth-child(2) > .extruder-name { display: none; }
+  .device-nozzles:not(:has(.nozzle-row:nth-child(3))):has(.nozzle-row:nth-child(2) .nozzle-other) .extruder-row:nth-child(1) > .extruder-name { display: none; }
+}
+@container device-slots (max-width: 399px) {
+  .device-strip { --cols: 2; }
+  .device-strip-group { grid-column: span 2; }
+  .device-strip-group[data-n="1"] { grid-column: span 1; }
+  .device-bar .device-bar-pick { flex-basis: 96px; }
+}
 .device-messages ul { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s-4); }
 .device-messages li > span { display: block; margin-top: var(--s-2); color: var(--ink-3); font: var(--t-small); }
 .device-history { list-style: none; padding: 0; margin: 0; }
@@ -121,7 +198,7 @@
   .device-panel { padding: var(--s-5); }
   .device-layout { grid-template-columns: minmax(0,1fr); grid-template-areas: 'camera' 'status' 'ams' 'jobs'; gap: var(--s-5); }
   .device-left { display: contents; }
-  .device-left > .device-camera { grid-area: camera; } .device-left > .device-ams { grid-area: ams; padding-top: var(--s-4); border-top: 1px solid var(--line); }
+  .device-left > .device-camera { grid-area: camera; } .device-left > :is(.device-ams, .device-slot-map) { grid-area: ams; } .device-left > .device-ams { padding-top: var(--s-4); border-top: 1px solid var(--line); }
   .device-left > .device-camera { flex: none; min-height: 0; }
   .device-left > .device-camera > .device-camera-frame { aspect-ratio: 16 / 9 !important; height: auto; }
   .device-camera-off { aspect-ratio: auto; grid-template-rows: 160px auto; }
@@ -157,13 +234,8 @@
   .device-camera-toolbar button { width: 36px; height: 36px; }
 }
 
-.device-slot-map { display: grid; grid-template-columns: minmax(40px, max-content) minmax(0, 280px); align-items: center; gap: var(--s-2); align-content: start; }
-.device-slot-map > h2 { grid-column: 1 / -1; }
-.device-nozzles { display: grid; grid-template-columns: minmax(40px, max-content) minmax(0, 280px); align-items: center; gap: var(--s-2); align-content: start; }
-.device-nozzles > h2 { grid-column: 1 / -1; }
-.device-nozzles :is(.nozzle-sizes, .nozzle-row, .extruder-rows, .extruder-row, .opt-field) { display: contents; }
-.device-nozzles :is(.opt-label, .extruder-name) { padding-right: var(--s-2); color: var(--ink-2); font: var(--t-body); white-space: nowrap; }
-.device-nozzles .combo { width: 100%; }
+.device-offline > .device-slot-map { max-width: 620px; }
+.device-slot-grid { display: grid; grid-template-columns: minmax(40px, max-content) minmax(0, 280px); align-items: center; gap: var(--s-2); align-content: start; }
 .device-slots-units, .device-slot-row { display: contents; }
 .device-slots-units > span, .device-slot-label { display: inline-flex; align-items: center; gap: var(--s-2); color: var(--ink-2); font: var(--t-body); white-space: nowrap; }
 .device-slot-label { justify-content: center; }
@@ -179,6 +251,3 @@
 .device-offline-line > .device-network-off { flex: 1 1 100%; }
 .device-offline-line > .device-network-off { color: var(--ink-3); font: var(--t-small); }
 .device-connect { color: var(--accent-text); }
-.device-spool-text > .device-spool-report { font: var(--t-small); color: var(--ink-3); white-space: normal; overflow-wrap: anywhere; }
-.device-spool-text > .device-spool-why { color: var(--warn); }
-.device-spool-text > .device-spool-earlier { justify-self: start; font: var(--t-small); text-align: left; }

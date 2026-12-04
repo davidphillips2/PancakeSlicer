@@ -37,7 +37,7 @@ func filamentVectorValues(key string, raw json.RawMessage) ([]string, error) {
 	return strings.Split(text, ","), nil
 }
 
-func assembleFilamentConfig(configs []map[string]json.RawMessage, dictionary []byte) (map[string]json.RawMessage, error) {
+func AssembleFilamentConfig(configs []map[string]json.RawMessage, dictionary []byte) (map[string]json.RawMessage, error) {
 	var defs map[string]struct {
 		Type    string          `json:"type"`
 		Default json.RawMessage `json:"default"`

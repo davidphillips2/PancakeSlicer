@@ -353,7 +353,7 @@ bool scarf_curved_loop(ExtrusionPathConformal &path, const CurvedScarf &scarf, c
         const double f    = share(ramp_s[k]);
         const double drop = (1. - f) * ramp_h[k];
         Vec2d        g    = gradient ? gradient(unscale(ramp[k].to_point())) : Vec2d::Zero();
-        if (std::isnan(g.x()) || std::isnan(g.y()))
+        if (!g.allFinite())
             g = Vec2d::Zero();
         const double c = 1. / std::sqrt(1. + g.squaredNorm());
         const Vec3d d = drop * c * c * Vec3d(g.x(), g.y(), -1.);

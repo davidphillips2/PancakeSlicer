@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import { normalizeConfig } from '../config-values';
 import { createMachine, useMachine, type Machine } from '../flow/fsm';
 import { responseError } from '../api/access';
@@ -37,7 +38,7 @@ const values = (v: Record<string, unknown> | undefined) => normalizeConfig((v ??
 const tuning = (t: CatalogTuning): CatalogTuning => ({ ...t, values: values(t.values) });
 const decodeProduct = (b: unknown): CatalogProduct => { const p = b as CatalogProduct; return { ...p, base: values(p.base), tunings: (p.tunings ?? []).map(tuning) }; };
 const decodePrinter = (b: unknown): CatalogPrinter => { const p = b as CatalogPrinter; return { ...p, base: values(p.base), variants: p.variants.map((v) => ({ ...v, values: values(v.values) })) }; };
-const decodeList = (kind: CatalogKind) => (b: unknown): CatalogList => { const l = b as { version: string } & Record<string, CatalogEntry[]>; return { version: l.version, entries: l[kind] ?? [] }; };
+const decodeList = (kind: CatalogKind) => (b: unknown): CatalogList => { const l = b as { version: string } & Record<string, CatalogEntry[]>; return { version: l.version, entries: (l[kind] ?? []).map((e: CatalogEntry & { cover?: string }) => e.cover ? { ...e, cover: appUrl(e.cover) } : e) }; };
 
 const reads = new Map<string, CatalogRead<unknown>>();
 function read<T>(path: string, decode: (b: unknown) => T): CatalogRead<T> {
@@ -45,10 +46,10 @@ function read<T>(path: string, decode: (b: unknown) => T): CatalogRead<T> {
   if (!m) { reads.set(path, (m = createRead(path, decode)) as CatalogRead<unknown>); m.send({ type: 'READ' }); }
   return m;
 }
-const linePath = (kind: CatalogKind, id: string) => `/api/catalog/${kind}/${encodeURIComponent(id)}`;
+const linePath = (kind: CatalogKind, id: string) => appUrl(`/api/catalog/${kind}/${encodeURIComponent(id)}`);
 export const lineRead = <K extends CatalogKind>(kind: K, id: string) =>
   read<CatalogLine<K>>(linePath(kind, id), (kind === 'printers' ? decodePrinter : decodeProduct) as (b: unknown) => CatalogLine<K>);
-export const listRead = (kind: CatalogKind) => read<CatalogList>(`/api/catalog/${kind}`, decodeList(kind));
+export const listRead = (kind: CatalogKind) => read<CatalogList>(appUrl(`/api/catalog/${kind}`), decodeList(kind));
 
 export function settle<T>(m: CatalogRead<T>): Promise<T> {
   if (m.get().value === 'failed') m.send({ type: 'RETRY' });
@@ -66,7 +67,7 @@ export const loadedLine = <K extends CatalogKind>(kind: K, id: string): CatalogL
   (reads.get(linePath(kind, id))?.get().context.value ?? undefined) as CatalogLine<K> | undefined;
 
 export const loadedList = (kind: CatalogKind): CatalogList | undefined =>
-  (reads.get(`/api/catalog/${kind}`)?.get().context.value ?? undefined) as CatalogList | undefined;
+  (reads.get(appUrl(`/api/catalog/${kind}`))?.get().context.value ?? undefined) as CatalogList | undefined;
 
 export function useCatalogRead<T>(m: CatalogRead<T>): { state: ReadState; value: T | null; error: string | null; retry(): void } {
   const snap = useMachine(m);

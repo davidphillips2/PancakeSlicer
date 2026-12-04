@@ -1,3 +1,4 @@
+import { appUrl } from '../app-url';
 import * as THREE from 'three';
 import type { State } from '../state/store';
 import { setState } from '../state/store';
@@ -31,7 +32,7 @@ const HOVER: Record<string, string> = {
   plate_unlocked: 'plate_unlocked_hover', plate_settings: 'plate_settings_hover', plate_settings_changed: 'plate_settings_changed_hover',
   plate_move_front: 'plate_move_front_hover', plate_name_edit: 'plate_name_edit_hover',
 };
-const icon = (name: string, hover = false) => `/images/${isDark() ? 'dark/' : ''}${hover ? HOVER[name] : name}.svg`;
+const icon = (name: string, hover = false) => appUrl(`/images/${isDark() ? 'dark/' : ''}${hover ? HOVER[name] : name}.svg`);
 
 export class PlateGrid {
   readonly group = new THREE.Group();

@@ -53,10 +53,15 @@ func (s *Server) saveUserHead(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "print_head_ids_only")
 		return
 	}
+	s.userHeadsMu.Lock()
+	defer s.userHeadsMu.Unlock()
 	dir := userHeadDir(s.cfg)
 	for _, existing := range []string{filepath.Join(s.cfg.Resources, "nonplanar", "heads", head.ID+".json"), filepath.Join(dir, head.ID+".json")} {
 		if _, err := os.Stat(existing); err == nil {
 			fail(w, 409, "print_head_profile_id")
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			fail(w, 500, "userheads_internal", err.Error())
 			return
 		}
 	}
@@ -73,10 +78,14 @@ func (s *Server) saveUserHead(w http.ResponseWriter, r *http.Request) {
 
 func copyUserHeads(c Config, datadir string) error {
 	entries, err := os.ReadDir(userHeadDir(c))
-	if errors.Is(err, os.ErrNotExist) || len(entries) == 0 {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	dst := filepath.Join(datadir, "nonplanar", "heads")
 	if err := os.MkdirAll(dst, 0o755); err != nil {

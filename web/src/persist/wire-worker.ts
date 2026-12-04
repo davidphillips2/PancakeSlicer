@@ -18,7 +18,7 @@ function getConnection(): Connection {
     current.pending.clear();
   };
   worker.addEventListener('error', (event) => { event.preventDefault(); fail('Oops! The background project saver ran into an error.'); });
-  worker.addEventListener('messageerror', () => fail('Project wire worker response is unreadable.'));
+  worker.addEventListener('messageerror', () => fail('Oops! Couldn\'t read the response from the background project saver.'));
   worker.addEventListener('message', (event: MessageEvent<WireResponse>) => {
     const response = event.data;
     if (!response || !Number.isSafeInteger(response.id) || !['digest', 'text', 'parsed', 'error'].includes(response.type) ||
@@ -34,10 +34,10 @@ function getConnection(): Connection {
   return (connection = current);
 }
 function send(current: Connection, request: Exclude<WireRequest, { type: 'release' }>): Promise<WireResponse> {
-  if (current.failed) return Promise.reject(unavailable('Saving was interrupted—please try again.'));
+  if (current.failed) return Promise.reject(unavailable('Oops! Saving got interrupted—give it another try.'));
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      current.fail('Oops! Packaging the project took too long and timed out.');
+      current.fail('Oops! Packaging the project took too long.');
     }, 120_000);
     current.pending.set(request.id, { resolve, reject, timer });
     try { current.worker.postMessage(request); }

@@ -386,7 +386,7 @@ double emit_conformal_extrusion(GCodeWriter &writer, const std::vector<Conformal
         for (size_t i = 0; i + 1 < points.size(); ++i)
             if (primes(i))
                 road += (points[i + 1].pose.tip - points[i].pose.tip).norm();
-        const double length = std::min(road, std::max(params.prime_length, EPSILON));
+        const double length = writer.get_gcode_flavor() == gcfKlipper ? 0. : std::min(road, std::max(params.prime_length, EPSILON));
         if (length <= EPSILON) {
             if (params.prime_speed > 0.) {
                 if (rotary)
@@ -546,6 +546,8 @@ double emit_conformal_extrusion(GCodeWriter &writer, const std::vector<Conformal
         const double dE = v * params.e_per_mm3 + prime[i];
         if (prime[i] > 0. && params.prime_speed > 0.)
             speed = std::min(speed, params.prime_speed * printed_length(a.pose.tip, b.pose.tip) / dE);
+        if (prime[i] > 0. && params.max_volume_per_second > 0. && params.e_per_mm3 > 0.)
+            speed = std::min(speed, params.max_volume_per_second * params.e_per_mm3 * printed_length(a.pose.tip, b.pose.tip) / dE);
         if (params.limits.segment_rate > 0.) {
             double length = move_length(m);
             if (params.preserve_points && !rotary)

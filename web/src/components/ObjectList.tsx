@@ -196,7 +196,7 @@ const ObjectRows = memo(function ObjectRows({ o, label, selected, linkedInstance
                 ) : <span className="ol-text" title={v.name}>{v.name}</span>}
               </span>
               {v.type === 'part' || v.type === 'modifier' ? settingsCell(nv, v.name, () => pick()) : <span role="gridcell" className="ol-set" />}
-              {v.type === 'part' ? (
+              {v.type === 'part' || v.type === 'modifier' ? (
                 <span role="gridcell" className="ol-fila"><SlotPicker label="Filament" value={v.extruder} inherit={o.extruder || 1}
                   onChange={(next) => updateVolume(o.id, v.id, { extruder: next })} /></span>
               ) : <span role="gridcell" className="ol-fila" />}

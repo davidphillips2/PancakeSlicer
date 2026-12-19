@@ -11192,7 +11192,9 @@ std::string GCode::_extrude(const ExtrusionPath &path, const std::string &path_d
     _mm3_per_mm *= filament_flow_ratio;
 
     if (path.role() == erTopSolidInfill) {
-        _mm3_per_mm *= NOZZLE_CONFIG(top_solid_infill_flow_ratio);
+        const double top_flow_ratio = NOZZLE_CONFIG(top_solid_infill_flow_ratio);
+        if (!std::isnan(top_flow_ratio))
+            _mm3_per_mm *= top_flow_ratio;
     } else if (path.role() == erBottomSurface) {
         _mm3_per_mm *= m_config.bottom_solid_infill_flow_ratio;
     } else if (path.role() == erInternalBridgeInfill) {

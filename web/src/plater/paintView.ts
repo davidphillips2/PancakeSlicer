@@ -13,6 +13,7 @@ export class PaintView {
   private readonly material = new THREE.MeshBasicMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4 });
   private readonly overhang = new THREE.MeshBasicMaterial({ color: LIGHT_RED, transparent: true, opacity: 0.5, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
   private readonly cursor = new THREE.Mesh(new THREE.RingGeometry(0.92, 1, 48), new THREE.MeshBasicMaterial({ color: 0xa98bd4, side: THREE.DoubleSide, depthTest: false, transparent: true }));
+  private readonly band = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: 0xa98bd4, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide }));
   private readonly overhangCache = new Map<string, THREE.BufferGeometry>();
   private readonly gapCache = new WeakMap<Painting, Map<number, Painting | null>>();
 
@@ -20,6 +21,9 @@ export class PaintView {
     this.cursor.visible = false;
     this.cursor.renderOrder = 10;
     this.group.add(this.cursor);
+    this.band.visible = false;
+    this.band.renderOrder = 9;
+    this.group.add(this.band);
   }
 
   private put(key: string, geometry: THREE.BufferGeometry, material: THREE.Material, matrix: THREE.Matrix4, seen: Set<string>) {
@@ -78,17 +82,31 @@ export class PaintView {
           }
         }
     }
+    if (!kind) { this.cursor.visible = false; this.band.visible = false; }
     for (const [key, mesh] of this.meshes)
       if (!seen.has(key)) { this.group.remove(mesh); this.meshes.delete(key); }
   }
 
   showCursor(point: THREE.Vector3 | null, normal?: THREE.Vector3, radius = 1) {
+    this.band.visible = false;
     this.cursor.visible = !!point && radius > 0;
     if (!point || !normal) return;
     this.cursor.position.copy(point).addScaledVector(normal, 0.05);
     this.cursor.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
     this.cursor.scale.setScalar(radius);
     this.cursor.updateMatrix();
+  }
+
+  showBand(box: THREE.Box3 | null, z0 = 0, z1 = 0) {
+    this.cursor.visible = false;
+    const h = z1 - z0;
+    this.band.visible = !!box && h > 0;
+    if (!box || !(h > 0)) return;
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    this.band.position.set(center.x, center.y, (z0 + z1) / 2);
+    this.band.scale.set(size.x + 2, size.y + 2, h);
+    this.band.updateMatrix();
   }
 }
 

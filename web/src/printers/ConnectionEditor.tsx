@@ -30,6 +30,7 @@ function defaultKind(vendor: string | undefined, model: string | undefined, valu
   if (vendor === 'BBL') return 'bambu-lan';
   if (vendor === 'Prusa') return 'prusalink';
   if (vendor === 'Flashforge') return 'flashforge';
+  if (vendor === 'Creality' && model && /\b(K1|K2|Ender-3 V3(?! SE)|Hi|CR-10 SE)\b/i.test(model)) return 'creality';
   if (model?.startsWith('Elegoo Centauri')) return 'elegoolink';
   if (values?.state !== 'ready') return null;
   return String(values.values.gcode_flavor ?? '') === 'klipper' ? 'moonraker' : 'octoprint';
@@ -83,16 +84,17 @@ function LiveConnectionEditor({ printer, name, onSaved }: EditorProps) {
   const [webUi, setWebUi] = useState(saved?.web_ui ?? '');
   const m = connectionEditFor(printer), snap = useMachine(m), { test, found, error } = snap.context, working = snap.value !== 'idle';
   const sameKind = saved?.kind === kind;
-  const bambu = kind === 'bambu-lan', flashforge = kind === 'flashforge', repetier = kind === 'repetier', http = !!kind && !bambu && !flashforge && kind !== 'bambu-connect';
+  const bambu = kind === 'bambu-lan', flashforge = kind === 'flashforge', creality = kind === 'creality', repetier = kind === 'repetier', http = !!kind && !bambu && !flashforge && !creality && kind !== 'bambu-connect';
   const digest = kind === 'prusalink' && auth === 'digest';
   const hasWebUi = !!kind && !bambu && kind !== 'bambu-connect';
   const keyOptional = kind === 'moonraker' || kind === 'duet' || kind === 'elegoolink';
   const edit = (): ConnectionEdit => ({ kind: kind!, name, model: kind === 'elegoolink' ? setupModel : model || undefined,
     ...(hasWebUi ? { web_ui: webUi.trim() } : {}),
     ...(bambu || flashforge ? { host: host.trim(), serial: serial.trim(), access_code: secret } : {}),
+    ...(creality ? { host: host.trim() } : {}),
     ...(http ? { url: url.trim(), slug: repetier ? slug : undefined, key: secret, auth: kind === 'prusalink' ? auth : undefined, username: digest ? user.trim() : undefined } : {}) });
   const hasSecret = !!saved?.has_secret && sameKind;
-  const ready = !!kind && (kind === 'bambu-connect' || (flashforge ? !!host.trim() && (!secret || !!serial.trim()) : bambu ? !!host.trim() && !!serial.trim() && (!!secret || hasSecret)
+  const ready = !!kind && (kind === 'bambu-connect' || (creality ? !!host.trim() : flashforge ? !!host.trim() && (!secret || !!serial.trim()) : bambu ? !!host.trim() && !!serial.trim() && (!!secret || hasSecret)
     : !!url.trim() && (!repetier || !!slug.trim()) && (keyOptional || !!secret || hasSecret) && (!digest || !!user.trim())));
   const touched = () => m.send({ type: 'EDIT' });
   const changed = <T,>(set: (v: T) => void) => (v: T) => { set(v); touched(); };
@@ -106,7 +108,7 @@ function LiveConnectionEditor({ printer, name, onSaved }: EditorProps) {
       `Heads up! ${d.model ?? found} at ${d.host ?? d.url} doesn't match your ${setupModel} profile. Sending ${name} G-code to a different printer model could crash the toolhead or ruin the print. Send it anyway?`,
       ['Use anyway', 'Cancel'], true)) return;
     setKind(d.kind); touched();
-    if (d.kind === 'bambu-lan' || d.kind === 'flashforge') { setHost(d.host ?? ''); setSerial(d.serial ?? ''); setModel(d.model ?? ''); }
+    if (d.kind === 'bambu-lan' || d.kind === 'flashforge' || d.kind === 'creality') { setHost(d.host ?? ''); setSerial(d.serial ?? ''); setModel(d.model ?? ''); }
     else setUrl((d.url ?? '').replace(/^http:\/\//, ''));
   };
   const addAsNew = (d: Discovered) => run('add', async () => {
@@ -140,6 +142,9 @@ function LiveConnectionEditor({ printer, name, onSaved }: EditorProps) {
         <label className="form-row"><span>Check code (optional)</span><input className="text" type="password" autoComplete="new-password" value={secret} placeholder={hasSecret ? 'Stored' : ''} onChange={(e) => changed(setSecret)(e.target.value)} /></label>
         <div className="hint-text connection-hint">Just the IP address is enough to get started! If you also add the serial number and check code from your printer's network settings, uploads can use its faster HTTP API.</div>
       </>}
+      {creality && (
+        <label className="form-row"><span>Printer IP</span><input className="text" value={host} placeholder="192.168.1.60" spellCheck={false} onChange={(e) => changed(setHost)(e.target.value)} /></label>
+      )}
       {kind === 'bambu-connect' && <div className="hint-text">{DESKTOP
         ? "Sending opens your sliced file in Bambu Connect on this computer to print through your Bambu account—handy when your printer is in cloud mode."
         : "Bambu Connect runs locally on your computer, so direct sending requires the desktop app. In a browser, just download the .gcode.3mf file and open it in Bambu Connect."}</div>}

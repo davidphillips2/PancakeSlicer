@@ -13,7 +13,7 @@ export interface Api {
   status(id: string): Promise<JobStatus>;
   events(id: string, on: { progress(e: ProgressEvent): void; done(s: JobStatus): void; error(msg: string, code: string): void; log?(stream: string, line: string): void; result?(s: JobStatus): void }): () => void;
   cancel(id: string): Promise<void>;
-  downloadUrl(id: string): string;
+  downloadUrl(id: string, format?: 'gcode' | 'gcode.3mf'): string;
   movesUrl(id: string): string;
 }
 
@@ -139,7 +139,7 @@ const realApi: Api = {
   async cancel(id) {
     await (await mutation(appUrl(`/api/jobs/${id}`), { method: 'DELETE' })).text();
   },
-  downloadUrl: (id) => appUrl(`/api/jobs/${id}/download`),
+  downloadUrl: (id, format) => appUrl(`/api/jobs/${id}/download${format ? `?format=${encodeURIComponent(format)}` : ''}`),
   movesUrl: (id) => appUrl(`/api/jobs/${id}/moves`),
 };
 

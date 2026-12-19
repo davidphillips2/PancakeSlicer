@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type InputHTMLAttributes } from 'react';
 import { Dropdown } from '../components/Dropdown';
 import { OPTIONS, splitKey, TABS } from '../options';
 import { useTabLoaded } from '../components/PresetDialogs';
@@ -24,7 +24,6 @@ const nameOf = (key: string) => NAMES[key] ?? OPTIONS[key]?.label ?? key;
 const NOZZLES = [0.2, 0.4, 0.6, 0.8];
 const BASES: { id: ScaleBasis; label: string }[] = [{ id: 'nozzle', label: '× nozzle' }, { id: 'layer', label: '× layer height' }, { id: 'perLayer', label: '÷ layer height' }];
 const mm = (v: number) => String(Math.round(v * 1000) / 1000);
-const SPEED_HEADS: [string, string, boolean][] = [['Base mm/s', 'From the profile', true], ['Multiplier', 'Your adjustment', true], ['Speed mm/s', 'Actual print speed', true], ['Limit', 'Speed limit applied', false], ['Accel. mm/s²', 'Acceleration', true]];
 const isWidth = (key: string) => key === 'line_width' || key.endsWith('_line_width');
 
 interface Formula { name: string; keys: string[]; basis: ScaleBasis; factor: number }
@@ -66,11 +65,39 @@ function formulasOf(rows: ScaleRow[], split: ReadonlySet<string>): Formula[] {
   return out;
 }
 
+function stepPrecision(step: number): number {
+  const s = String(step);
+  const dot = s.indexOf('.');
+  return dot < 0 ? 0 : s.length - dot - 1;
+}
+
+type DraftProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'value' | 'onChange' | 'type' | 'min' | 'max' | 'step'> & { shown: string; min?: number; max?: number; step?: number; valid(n: number): boolean; onValue(n: number): void };
+function DraftNumber({ shown, min, max, step = 1, valid, onValue, onBlur, onKeyDown, ...props }: DraftProps) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const stepBy = (dir: 1 | -1, shift: boolean) => {
+    const raw = draft !== null && draft.trim() !== '' && Number.isFinite(Number(draft)) ? Number(draft) : Number(shown);
+    if (!Number.isFinite(raw)) return;
+    const delta = shift ? step * 10 : step;
+    const factor = 10 ** stepPrecision(step);
+    let next = Math.round((raw + dir * delta) * factor) / factor;
+    if (min !== undefined) next = Math.max(min, next);
+    if (max !== undefined) next = Math.min(max, next);
+    if (valid(next)) { onValue(next); setDraft(null); }
+  };
+  return <input {...props} type="text" inputMode="decimal" value={draft ?? shown}
+    onChange={(e) => { const text = e.target.value; setDraft(text); const trimmed = text.trim(); if (trimmed !== '') { const n = Number(trimmed); if (Number.isFinite(n) && valid(n)) onValue(n); } }}
+    onKeyDown={(e) => {
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); stepBy(e.key === 'ArrowUp' ? 1 : -1, e.shiftKey); }
+      else if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); setDraft(null); e.currentTarget.blur(); }
+      onKeyDown?.(e);
+    }}
+    onBlur={(e) => { setDraft(null); onBlur?.(e); }}/>;
+}
+
 function FormulaLine({ f, nozzle, height, readOnly, onFactor, onRemove }: { f: Formula; nozzle: number; height: number; readOnly?: boolean; onFactor(v: number): void; onRemove(): void }) {
   const v = scaledValue({ key: f.keys[0], basis: f.basis, factor: f.factor }, { nozzle, layerHeight: height });
   const hint = f.basis === 'nozzle' ? `${mm(v)} mm on the ${nozzle} mm nozzle` : f.basis === 'layer' ? `${mm(v)} mm at ${height} mm layers` : `${v} at ${height} mm layers`;
-  const input = <input className="text num dyn-factor" type="number" step="0.01" min="0.01" aria-label={`${f.name} factor`} disabled={readOnly} value={f.factor}
-    onChange={(e) => { const v = Number(e.target.value); if (v > 0) onFactor(v); }}/>;
+  const input = <DraftNumber className="text num dyn-factor" step={0.01} min={0.01} aria-label={`${f.name} factor`} disabled={readOnly} shown={String(f.factor)} valid={(n) => n > 0} onValue={onFactor}/>;
   return <li className="dyn-formula">
     <span className="dyn-name">{f.name}</span><span className="dyn-eq">=</span>
     <span className="dyn-expr"><span className="dyn-ceil" data-hidden={f.basis !== 'perLayer' || undefined}>⌈</span>{input}
@@ -79,8 +106,8 @@ function FormulaLine({ f, nozzle, height, readOnly, onFactor, onRemove }: { f: F
   </li>;
 }
 
-export function DynamicTab({ speedModel, speeds: firstSpeeds = {}, nozzleSpeeds, missingReference, slowerNote, onSpeedModel, onUseMultiplier, rows, nozzle, height, minHeight, maxHeight, readOnly, onChange, fromPrinter, config = {} }: {
-  speedModel?: SpeedModel; speeds?: Record<string, SpeedDetail>;  nozzleSpeeds?: { label: string; speeds: Record<string, SpeedDetail> }[]; missingReference?: boolean;  slowerNote?: boolean; onSpeedModel?(model: SpeedModel): void; onUseMultiplier?(key: string): void;
+export function DynamicTab({ speedModel, speeds: firstSpeeds = {}, nozzleSpeeds, missingReference, slowerNote, onSpeedModel, onUseMultiplier, onEditPrinter, rows, nozzle, height, minHeight, maxHeight, readOnly, onChange, fromPrinter, config = {} }: {
+  speedModel?: SpeedModel; speeds?: Record<string, SpeedDetail>;  nozzleSpeeds?: { label: string; speeds: Record<string, SpeedDetail> }[]; missingReference?: boolean;  slowerNote?: boolean; onSpeedModel?(model: SpeedModel): void; onUseMultiplier?(key: string): void; onEditPrinter?(): void;
   rows: ScaleRow[]; nozzle: number; height: number; minHeight?: number; maxHeight?: number; readOnly?: boolean; onChange(rows: ScaleRow[]): void;
    config?: Config;
    fromPrinter?: { name: string; values: Config; printer?: PrinterRecord };
@@ -110,23 +137,31 @@ export function DynamicTab({ speedModel, speeds: firstSpeeds = {}, nozzleSpeeds,
   const shells = (n: number, h: number) => { const row = rows.find((r) => r.key === 'top_shell_layers');
     const e = effectiveShells(row ? { ...config, top_shell_layers: String(scaledValue(row, { nozzle: n, layerHeight: h })) } : config, 'top', h);
     return <td className="n" {...(e.lifted ? { 'data-clamped': true, 'data-truncated': 'true', 'data-full-text': `${e.layers} raised to keep ≥ ${e.thickness} mm` } : {})}>{e.effective}</td>; };
+  const speedHeads: [string, string | undefined, boolean][] = [
+    ['Base mm/s', fromPrinter?.name ? `From ${fromPrinter.name}` : 'From printer profile', true],
+    ['Multiplier', undefined, true],
+    ['Speed mm/s', 'Base × multiplier, capped by flow and printer limits', true],
+    ['Limit', undefined, false],
+    ['Accel. mm/s²', 'Acceleration', true],
+  ];
   return <section className="dyn-tab" aria-label="Dynamic">
     {speedModel && <section className="dyn-speeds" aria-label="Dynamic speeds">
       <div className="dyn-speed-controls">
-        <label>Outer-wall ceiling <span><input className="text num" type="number" min="1" max="2000" step="5" aria-label="Outer-wall ceiling" value={speedModel.outerWallCeiling} disabled={readOnly}
-          onChange={e => {const n = Number(e.target.value); if (n > 0 && n <= 2000) onSpeedModel?.({...speedModel, outerWallCeiling: n});}}/> mm/s</span></label>
-        {nozzleSpeeds && nozzleSpeeds.length > 1 && <label>Values for <Dropdown className="combo" aria-label="Speeds for nozzle" value={String(Math.min(side, nozzleSpeeds.length - 1))}
+        <label>Outer-wall ceiling <span><DraftNumber className="text num" min={5} max={2000} step={5} aria-label="Outer-wall ceiling" shown={String(speedModel.outerWallCeiling)} disabled={readOnly} valid={(n) => n > 0 && n <= 2000} onValue={(n) => onSpeedModel?.({...speedModel, outerWallCeiling: n})}/> mm/s</span></label>
+        {nozzleSpeeds && nozzleSpeeds.length > 1 && <label>Nozzle <Dropdown className="combo" aria-label="Speeds for nozzle" value={String(Math.min(side, nozzleSpeeds.length - 1))}
           options={nozzleSpeeds.map((n, i) => ({ value: String(i), label: n.label }))} onValueChange={(v) => setSide(Number(v))}/></label>}
       </div>
-      {!missingReference && slowerNote && <p className="hint-text">Slower filaments will cruise at their own flow limit.</p>}
-      {!missingReference && <p className="hint-text">Speed = printer base speed × multiplier (automatically capped by your hotend's max flow rate and printer speed limits). Adjust any multiplier to tune print speed.</p>}
-      {missingReference ? <p role="status">This printer doesn't have base speed values for dynamic profiles yet—pick a regular print profile instead.</p> : <div className="dyn-speed-scroll"><table className="dyn-table dyn-speed-table">
-        <thead><tr><th>Feature</th>{SPEED_HEADS.map(([label, tip, n]) => <th key={label} className={n ? 'n' : undefined} data-truncated="true" data-full-text={tip}>{label}</th>)}</tr></thead>
-        <tbody>{SPEED_FEATURES.map(f => {const d = speeds[f.key]; if (!d) return null; return <tr key={f.key}>
+      {!missingReference && fromPrinter?.name && <div className="dyn-speed-source">
+        <span>Base speeds from {fromPrinter.name}</span>
+        {onEditPrinter && <button type="button" className="link" onClick={onEditPrinter}>Edit in Print overrides</button>}
+      </div>}
+      {!missingReference && slowerNote && <p className="hint-text">Slower filaments stay at their own flow limit.</p>}
+      {missingReference ? <p role="status">No base speeds for this printer. Use a regular print profile.</p> : <div className="dyn-speed-scroll"><table className="dyn-table dyn-speed-table">
+        <thead><tr><th>Feature</th>{speedHeads.map(([label, tip, n]) => <th key={label} className={n ? 'n' : undefined} {...(tip ? { 'data-truncated': 'true', 'data-full-text': tip } : {})}>{label}</th>)}</tr></thead>
+        <tbody>{SPEED_FEATURES.map(f => {const d = speeds[f.key]; if (!d) return null; const mult = speedModel.multipliers[f.key] ?? d.multiplier; return <tr key={f.key}>
           <th scope="row">{f.label}</th><td className="n">{Math.round(d.base)}</td>
-          <td className="n"><input className="text num dyn-factor" type="number" step="0.05" min="0.01" max="10" aria-label={`${f.label} multiplier`} disabled={readOnly || !!d.override} value={d.multiplier.toFixed(2)}
-            onChange={e => {const n = Number(e.target.value); if (n > 0 && n <= 10) onSpeedModel?.({...speedModel, multipliers: {...speedModel.multipliers, [f.key]: n}});}}/></td>
-          {d.limit ? <td className="n" data-capped data-truncated="true" data-full-text={`Capped from ${Math.round(d.requested)} by ${d.limit.toLowerCase()}`}>↓ {Math.round(d.speed)}</td> : <td className="n">{Math.round(d.speed)}</td>}<td><span>{d.limit || 'None'}</span>{d.override && <span className="dyn-speed-override">Absolute override ({Math.round(d.requested)} mm/s){!readOnly && onUseMultiplier && <button type="button" className="btn-ghost" onClick={() => onUseMultiplier(f.key)}>Use multiplier</button>}</span>}</td>
+          <td className="n"><DraftNumber className="text num dyn-factor" step={0.05} min={0.05} max={10} aria-label={`${f.label} multiplier`} disabled={readOnly || !!d.override} shown={mult.toFixed(2)} valid={(n) => n > 0 && n <= 10} onValue={(n) => onSpeedModel?.({...speedModel, multipliers: {...speedModel.multipliers, [f.key]: n}})}/></td>
+          {d.limit ? <td className="n" data-capped data-truncated="true" data-full-text={`Capped from ${Math.round(d.requested)} by ${d.limit.toLowerCase()}`}>↓ {Math.round(d.speed)}</td> : <td className="n">{Math.round(d.speed)}</td>}<td><span>{d.limit || 'None'}</span>{d.override && <span className="dyn-speed-override">Override ({Math.round(d.requested)} mm/s){!readOnly && onUseMultiplier && <button type="button" className="btn-ghost" onClick={() => onUseMultiplier(f.key)}>Use multiplier</button>}</span>}</td>
           <td className="n">{mm(d.acceleration)}</td>
         </tr>;})}</tbody>
       </table></div>}

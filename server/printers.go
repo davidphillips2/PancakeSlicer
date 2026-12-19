@@ -57,7 +57,7 @@ type PrinterConfig struct {
 var connectionKinds = map[string]string{
 	"bambu-lan": "Bambu Lab (LAN)", "bambu-connect": "Bambu Connect", "moonraker": "Klipper (Moonraker)",
 	"octoprint": "OctoPrint", "prusalink": "PrusaLink", "duet": "Duet (RepRapFirmware)", "flashforge": "Flashforge (LAN)",
-	"elegoolink": "Elegoo Link", "repetier": "Repetier Server",
+	"creality": "Creality (LAN)", "elegoolink": "Elegoo Link", "repetier": "Repetier Server",
 }
 
 type ConnectionView struct {
@@ -180,13 +180,20 @@ func (p *PrinterConfig) validate(resources, dataDir string) error {
 		if p.URL != "" || p.TLS != "" {
 			return errors.New("Flashforge printers use the Host IP field instead of a URL.")
 		}
+	case "creality":
+		if p.Host == "" || strings.ContainsAny(p.Host, "/:@ ") && net.ParseIP(p.Host) == nil {
+			return errors.New("Host must be your printer's IP address or hostname.")
+		}
+		if p.URL != "" || p.TLS != "" || p.Serial != "" {
+			return errors.New("Creality LAN printers use the Host IP field instead of a URL.")
+		}
 	case "bambu-connect":
 		if p.URL != "" || p.Host != "" || p.TLS != "" {
 			return errors.New("Bambu Connect doesn't need an IP address or URL.")
 		}
 		return nil
 	default:
-		return errors.New("kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet, flashforge, elegoolink or repetier")
+		return errors.New("kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet, flashforge, creality, elegoolink or repetier")
 	}
 	switch p.TLS {
 	case "", "system", "bambu-ca", "tofu":
@@ -655,7 +662,7 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 409, map[string]string{"error": refusal, "code": "could_not_curve"})
 		return
 	}
-	if want := map[bool]string{true: "gcode.3mf", false: "gcode"}[p.Kind == "bambu-lan"]; j.Request.Output != want {
+	if want := map[bool]string{true: "gcode.3mf", false: "gcode"}[p.Kind == "bambu-lan"]; j.Request.Output != want && !(p.Kind == "bambu-lan" && j.Request.Output == "gcode" && !start) {
 		fail(w, 400, "needs_export_job_produced", connectionKinds[p.Kind], want, j.Request.Output)
 		return
 	}
@@ -667,7 +674,9 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, "couldnt_read_nozzle_assignment", err.Error())
 			return
 		}
-		status, ok := s.sends.hub.current(p.Printer)
+		status, ok := s.sends.hub.watched(r.Context(), p.Printer, 15*time.Second, func(st PrinterStatus) bool {
+			return st.Online && st.Trays != nil || !st.Online && st.State != "connecting"
+		})
 		if !ok || !status.Online || status.Trays == nil {
 			fail(w, 409, "topology_unknown", p.Name)
 			return
@@ -833,6 +842,8 @@ func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j 
 			message, err = sendDuet(ctx, u)
 		case "flashforge":
 			message, err = sendFlashforge(ctx, u)
+		case "creality":
+			message, err = sendCreality(ctx, u)
 		case "elegoolink":
 			message, err = sendElegoo(ctx, u)
 		default:

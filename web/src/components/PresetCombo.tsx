@@ -15,10 +15,15 @@ export async function requestPreset(type: PresetType, slot: number, name: string
       if (choice === 'save') try { await saveToProfile('machine', 0); } catch (e) { toast('presetcombo_failed', { detail: e instanceof Error ? e.message : String(e) }); return; }
     }
   }
-  const before = getState().printer;
+  const before = getState();
   let result;try{result=switchPreset(type,slot,name,'transfer');}catch(error){toast('presetcombo_failed_2', { detail: error instanceof Error?error.message:String(error) });return;}
   const after = getState();
-  if (type === 'machine' && after.slideOut?.type === 'machine' && after.slideOut.key === before && after.printer !== before) setState({ slideOut: { ...after.slideOut, key: after.printer } });
+  if (type === 'machine' && after.slideOut && after.printer !== before.printer) {
+    const panel = after.slideOut;
+    if (panel.type === 'machine' && panel.key === before.printer) setState({ slideOut: { ...panel, key: after.printer } });
+    if (panel.type === 'process' && panel.key === before.process && after.process !== before.process)
+      setState({ slideOut: after.process ? { ...panel, key: after.process } : null });
+  }
   const {kept,dropped}=result;
   if (!kept && !dropped) return;
   let reviewType = type, reviewSlot = slot;

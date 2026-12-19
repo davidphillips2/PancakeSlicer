@@ -136,6 +136,7 @@
 :where(.orca-parity) .dyn-speed-controls { display: flex; flex-wrap: wrap; gap: var(--s-3) var(--s-5); align-items: end; }
 :where(.orca-parity) .dyn-speed-controls label { display: flex; flex-direction: column; gap: var(--s-2); }
 :where(.orca-parity) .dyn-speed-controls input { width: 90px; }
+:where(.orca-parity) .dyn-speed-source { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2) var(--s-4); font-size: 12px; color: var(--text-666); }
 :where(.orca-parity) .dyn-speed-scroll { overflow: auto; max-width: 100%; border: 1px solid var(--line); border-radius: var(--r-1); }
 :where(.orca-parity) .dyn-speed-table { min-width: 620px; }
 :where(.orca-parity) .dyn-speed-table tbody th { font-weight: 500; }

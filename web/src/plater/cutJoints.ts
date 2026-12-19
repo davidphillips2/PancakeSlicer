@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { CutConnector, CutConnectorAttribs, CutGroove, CutPlane, State } from '../state/store';
-import { cutNormal, cutPoint } from './cut';
+import { cutCenter, cutNormal, cutPoint } from './cut';
 
 export const CONNECTOR: CutConnectorAttribs = { type: 'plug', style: 'prism', shape: 'circle', depth: 3, depthTolerance: 0.1, size: 2.5, sizeTolerance: 0,
   angle: 0, bulge: 0.15, space: 0.3 };
@@ -44,10 +44,11 @@ export function jointFields(s: State, c: CutPlane, toStl: THREE.Matrix4, p: THRE
 }
 
 export function flipped(s: State, c: CutPlane): Partial<CutPlane> {
-  const next: CutPlane = { ...c, rotX: ((c.rotX + 360) % 360) - 180 };
+  const next: CutPlane = { ...c, rotX: ((c.rotX + 360) % 360) - 180, z: 2 * cutCenter(s)!.z - c.z };
   const q = planeRotation(cutNormal(c)), back = planeRotation(cutNormal(next)).invert();
   return {
     rotX: next.rotX,
+    z: next.z,
     connectors: c.connectors?.map((k) => {
       const d = new THREE.Vector3(1, 0, 0).applyAxisAngle(new THREE.Vector3(0, 0, 1), -k.a.angle * Math.PI / 180).applyQuaternion(q).applyQuaternion(back);
       return { pos: planeUV(s, next, connectorWorld(s, c, k.pos)), a: { ...k.a, angle: (((-Math.atan2(d.y, d.x) * 180) / Math.PI) % 360 + 360) % 360 } };

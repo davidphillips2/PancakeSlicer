@@ -155,8 +155,8 @@ export async function importFiles(files: FileList | File[], opts: { sourceUrl?: 
   const project = !!getState().project;
   for (const f of list) void Promise.all([import('./api/blobs'), import('./persist/session')])
     .then(([{ blobDigest }, { assignBlobKey }]) => blobDigest(f).then((sum) => assignBlobKey(f, `sha256-${sum}`))).catch(() => {});
-  const step = /\.(step|stp|drc)$/i;
-  list = list.filter((f) => /\.(stl|obj|3mf)$/i.test(f.name) || step.test(f.name) ||
+  const step = /\.(step|stp)$/i;
+  list = list.filter((f) => /\.(stl|obj|3mf|drc)$/i.test(f.name) || step.test(f.name) ||
     (toast('isnt_supported_3d_model', { name: f.name, value: ', STEP' }), false));
   const task = importing.begin('loading');
   const added: PlateObject[] = [];
@@ -560,13 +560,59 @@ export function cancelSlice() {
   setState({ job: { state: 'canceled', pct: 0, stage: '' } });
 }
 
-export function exportFilename(s = getState()): string {
-  const base = s.job.calib ?? (s.project?.name ?? s.objects[0]?.name)?.replace(/\.(stl|obj|3mf|drc)$/i, '') ?? 'plate';
+const stamp = (d: Date) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${[d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('')}`;
+
+function templateBlock(text: string, lookup: (key: string, idx?: string) => string): string | null {
+  const tokens = text.match(/"[^"]*"|[a-z_][a-z_0-9]*(?:\[[a-z_0-9]+\])?|\d+(?:\.\d+)?|==|!=|\+/g) ?? [];
+  if (tokens.join('').replace(/\s/g, '') !== text.replace(/\s/g, '')) return null;
+  let i = 0;
+  const word = (w: string) => tokens[i] === w && ++i > 0;
+  const value = (): string | null => {
+    const t = tokens[i++];
+    if (t === undefined || ['if', 'then', 'else', 'elsif', 'endif', '+', '==', '!='].includes(t)) return null;
+    if (t.startsWith('"')) return t.slice(1, -1);
+    if (/^\d/.test(t)) return t;
+    const m = t.match(/^([a-z_][a-z_0-9]*)(?:\[([a-z_0-9]+)\])?$/)!;
+    return lookup(m[1], m[2]);
+  };
+  const sum = (): string | null => {
+    let out = value();
+    while (out !== null && word('+')) { const next = value(); out = next === null ? null : out + next; }
+    return out;
+  };
+  const test = (): boolean | null => {
+    const a = sum();
+    if (a === null) return null;
+    if (word('==')) { const b = sum(); return b === null ? null : a === b; }
+    if (word('!=')) { const b = sum(); return b === null ? null : a !== b; }
+    return a !== '' && a !== '0' && a !== 'false';
+  };
+  const branch = (): string | null => {
+    if (!word('if')) return sum();
+    let picked: string | null | undefined;
+    for (;;) {
+      const ok = test();
+      if (ok === null || !word('then')) return null;
+      const v = sum();
+      if (v === null) return null;
+      if (ok && picked === undefined) picked = v;
+      if (word('elsif')) continue;
+      if (word('else')) { const e = sum(); if (e === null) return null; if (picked === undefined) picked = e; }
+      return word('endif') ? picked ?? '' : null;
+    }
+  };
+  const out = branch();
+  return i === tokens.length ? out : null;
+}
+
+export function exportFilename(s = getState(), kind: 'gcode' | 'gcode.3mf' = outputKind(s)): string {
+  const base = s.job.calib ?? (s.projectName ?? s.project?.name ?? s.objects[0]?.name)?.replace(/\.(stl|obj|3mf|drc)$/i, '') ?? 'plate';
   const time = Number((s.job.status?.record as { text_summary?: Record<string, string> } | undefined)?.text_summary?.estimated_time_s);
   const firstTool = Math.max(0, Math.min(...s.objects.map((o) => o.extruder - 1)));
   const vars: Config = {
     ...effectiveConfig(s, 'machine'), ...effectiveConfig(s, 'filament'), ...effectiveConfig(s, 'process'),
     input_filename_base: base, initial_tool: firstTool, initial_extruder: firstTool,
+    plate_name: s.projectPlates.find((p) => p.index === s.plateIndex)?.name ?? '', plate_number: String(s.plateIndex).padStart(2, '0'), timestamp: stamp(new Date()),
     ...(Number.isFinite(time) ? { print_time: shortTime(time) } : {}),
   };
   let unknown = false;
@@ -574,13 +620,19 @@ export function exportFilename(s = getState()): string {
     const list = Array.isArray(v) ? v : typeof v === 'string' && v.includes(';') ? v.split(';') : [v];
     return list[Math.min(i, list.length - 1)];
   };
-  const name = String(vars.filename_format ?? '').replace(/[{[]([a-z_]+)(?:\[([a-z_0-9]+)\])?[}\]]/g, (_, key: string, idx?: string) => {
+  const lookup = (key: string, idx?: string) => {
     const v = idx === undefined ? vars[key] : at(vars[key], /^\d+$/.test(idx) ? Number(idx) : Number(vars[idx] ?? 0));
-    if (v === undefined || v === '') unknown = true;
-    return String(Array.isArray(v) ? v[0] : v);
+    if (v === undefined) unknown = true;
+    return String(Array.isArray(v) ? v[0] : v ?? '');
+  };
+  const name = String(vars.filename_format ?? '').replace(/\{([^{}]*)\}|\[([a-z_]+)(?:\[([a-z_0-9]+)\])?\]/g, (_, block?: string, key?: string, idx?: string) => {
+    if (block === undefined) { const v = lookup(key!, idx); if (!v) unknown = true; return v; }
+    const v = templateBlock(block, lookup);
+    if (v === null || /^[a-z_]+(\[[a-z_0-9]+\])?$/.test(block.trim()) && !v) unknown = true;
+    return v ?? '';
   });
   const stem = !name || unknown ? base : name.replace(/\.gcode$/i, '').replace(/[<>:/\\|?*"]/g, '_');
-  return `${stem}.${outputKind(s)}`;
+  return `${stem}.${kind}`;
 }
 
 export function canExport(s = getState()): boolean {
@@ -608,14 +660,15 @@ function exportBlocked(s: State) {
   return s.job.state === 'done' ? toast('export_stale_slice') : toast('export_not_sliced');
 }
 
-export async function download() {
+export async function download(format?: 'gcode') {
   if (DEMO) return void toast('demo_no_engine');
   const s = getState();
   if (!s.api || !canExport(s) || !s.job.id) return void (s.api && exportBlocked(s));
+  const fmt = format === 'gcode' ? 'gcode' : undefined;
   const task = output.begin('exporting');
   let href: string;
   try {
-    const r = await fetch(s.api.downloadUrl(s.job.id), { signal: task.signal });
+    const r = await fetch(s.api.downloadUrl(s.job.id, fmt), { signal: task.signal });
     if (!r.ok) throw r.status === 409 ? await responseError(r) : new Error(`${r.status} ${r.statusText}`);
     href = URL.createObjectURL(await r.blob());
   } catch (e) {
@@ -631,7 +684,7 @@ export async function download() {
   }
   const a = document.createElement('a');
   a.href = href;
-  a.download = exportFilename();
+  a.download = exportFilename(s, fmt ?? outputKind(s));
   setState((st) => ({ job: { ...st.job, exported: a.download } }));
   document.body.appendChild(a);
   a.click();

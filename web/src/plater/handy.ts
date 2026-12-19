@@ -23,7 +23,7 @@ export async function importFetched(label: string, sources: [url: string, name: 
     const files = await Promise.all(sources.map(async ([url, name]) => {
       const r = await fetch(url);
       if (!r.ok) throw new Error(`${label}: ${r.status} ${r.statusText}`);
-      return new File([await r.blob()], import.meta.env.MODE === 'demo' ? name.replace(/\.(drc|3mf)$/i, '.stl') : name);
+      return new File([await r.blob()], name);
     }));
     if (generation !== documentGeneration()) return;
     await importFiles(files);
@@ -39,5 +39,6 @@ export const handyUrl = (name: string) => appUrl(`/api/handy-models/${encodeURIC
 
 export function addHandyModel(i: number) {
   const [label, names, arrange] = HANDY[i];
-  return importFetched(label, names.map((name) => [handyUrl(name), name]), arrange);
+  const fileName = (name: string) => import.meta.env.MODE === 'demo' ? name.replace(/\.(drc|3mf)$/i, '.stl') : name;
+  return importFetched(label, names.map((name) => [handyUrl(name), fileName(name)]), arrange);
 }

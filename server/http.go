@@ -90,6 +90,7 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	s.blobs.register(mux, c.MaxUploadSize)
 	s.tokenRoutes(mux)
 	s.v1Routes(mux)
+	s.inspectRoutes(mux)
 	mux.Handle(compatPrefix, s.compatHandler())
 	mux.HandleFunc("POST /api/imports/url", s.importFromURL)
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +151,9 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	mux.HandleFunc("POST /api/printer-connections/{printer}/legacy", s.importLegacyConnection)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/ams", s.amsConnection)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/tray", s.setTray)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/unload", s.unloadFilament)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/control", s.controlConnection)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/files", s.sendFile)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/device", s.deviceControl)
 	mux.HandleFunc("GET /api/printer-sends", s.listSends)
 	s.printerSlotRoutes(mux)
@@ -372,6 +375,14 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		path, name = j.PiecePath(side), outputBase(j.Request)+"."+side+".stl"
+	}
+	if format := r.URL.Query().Get("format"); format != "" {
+		if format == "gcode" && (j.Request.Output == "gcode" || j.Request.Output == "gcode.3mf") && j.Request.MeshOp == "" && j.Request.Cut == "" {
+			path, name = j.OutputPath("gcode"), j.DownloadNameFor("gcode")
+		} else if format != j.Request.Output {
+			fail(w, 400, "output_must_gcode_gcode")
+			return
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {

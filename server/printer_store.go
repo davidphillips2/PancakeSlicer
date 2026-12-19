@@ -105,7 +105,7 @@ func (st *printerStore) config(sp storedPrinter) (*PrinterConfig, error) {
 	}
 	p := &PrinterConfig{Printer: sp.Printer, Name: sp.Name, Kind: sp.Kind, Host: sp.Host, Serial: sp.Serial, TLS: sp.TLS, Fingerprint: sp.Fingerprint,
 		URL: sp.URL, Auth: sp.Auth, Username: sp.Username, Slug: sp.Slug, WebUI: sp.WebUI, CredentialFile: filepath.Join(st.dir, sp.ID+".code"), id: sp.ID, hosts: st.hosts, model: sp.Model}
-	if p.Kind != "bambu-lan" && p.Kind != "bambu-connect" && p.Kind != "flashforge" {
+	if p.Kind != "bambu-lan" && p.Kind != "bambu-connect" && p.Kind != "flashforge" && p.Kind != "creality" {
 		u, err := hostURL(sp.URL)
 		if err != nil {
 			return nil, err
@@ -274,6 +274,9 @@ func (s *Server) editConfig(ctx context.Context, body *connectionEdit, sp stored
 	case "flashforge":
 		sp.Host, sp.Serial = body.Host, body.Serial
 		u = &url.URL{Scheme: "tcp", Host: net.JoinHostPort(body.Host, "8899")}
+	case "creality":
+		sp.Host = body.Host
+		u = &url.URL{Scheme: "tcp", Host: net.JoinHostPort(body.Host, "9999")}
 	case "bambu-connect":
 	default:
 		var err error
@@ -490,7 +493,7 @@ func (s *Server) adoptConnection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, next.view())
 }
 
-var legacyHostTypes = map[string]string{"prusalink": "prusalink", "octoprint": "octoprint", "moonraker": "moonraker", "duet": "duet", "flashforge": "flashforge", "elegoolink": "elegoolink", "repetier": "repetier"}
+var legacyHostTypes = map[string]string{"prusalink": "prusalink", "octoprint": "octoprint", "moonraker": "moonraker", "duet": "duet", "flashforge": "flashforge", "crealityprint": "creality", "elegoolink": "elegoolink", "repetier": "repetier"}
 
 func (s *Server) importLegacyConnection(w http.ResponseWriter, r *http.Request) {
 	m := s.sends
@@ -531,13 +534,15 @@ func (s *Server) importLegacyConnection(w http.ResponseWriter, r *http.Request) 
 	}
 	if kind == "repetier" {
 		edit.Slug = c["printhost_port"]
-	} else if kind == "flashforge" {
+	} else if kind == "flashforge" || kind == "creality" {
 		host := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(edit.URL, "http://"), "https://"), "/")
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
 		edit.URL, edit.Key, edit.Host = "", "", host
-		edit.Serial, edit.AccessCode = strings.ToUpper(strings.TrimSpace(c["flashforge_serial_number"])), strings.TrimSpace(c["printhost_apikey"])
+		if kind == "flashforge" {
+			edit.Serial, edit.AccessCode = strings.ToUpper(strings.TrimSpace(c["flashforge_serial_number"])), strings.TrimSpace(c["printhost_apikey"])
+		}
 	} else if port := strings.TrimSpace(c["printhost_port"]); port != "" && !strings.Contains(strings.TrimPrefix(strings.TrimPrefix(edit.URL, "http://"), "https://"), ":") {
 		edit.URL += ":" + port
 	}
@@ -631,6 +636,8 @@ func (s *Server) testConnection(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if p.Kind == "flashforge" {
 		result = testFlashforge(ctx, p, secret)
+	} else if p.Kind == "creality" {
+		result = testCreality(ctx, p)
 	} else {
 		result = testHost(ctx, p, secret)
 	}
@@ -730,12 +737,18 @@ func (s *Server) controlConnection(w http.ResponseWriter, r *http.Request) {
 		err = controlElegoo(ctx, p, secret, body.Action)
 	case "flashforge":
 		err = controlFlashforge(ctx, p, body.Action)
+	case "creality":
+		err = controlCreality(ctx, p, body.Action)
 	default:
 		err = controlHTTP(ctx, p, secret, body.Action)
 	}
-	audit(map[string]any{"event": "printer_" + body.Action, "printer": p.Printer, "kind": p.Kind, "client": s.clientIP(r), "error": fmt.Sprint(err)})
+	errText := ""
 	if err != nil {
-		fail(w, 502, "printer_store_upstream", redact(err.Error(), secret))
+		errText = redact(err.Error(), secret)
+	}
+	audit(map[string]any{"event": "printer_" + body.Action, "printer": p.Printer, "kind": p.Kind, "client": s.clientIP(r), "error": errText})
+	if err != nil {
+		fail(w, 502, "printer_store_upstream", errText)
 		return
 	}
 	s.sends.hub.poke(p.Printer)

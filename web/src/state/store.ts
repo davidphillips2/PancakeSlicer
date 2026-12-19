@@ -1,5 +1,5 @@
 import { observePreference, preferenceText } from '../saved-preferences';
-import { emptyLibrary, type LibraryRecords } from '../profiles/records';
+import { emptyLibrary, type LibraryRecords, type PrinterRecord } from '../profiles/records';
 import { timeInteraction } from '../interaction-metrics';
 import { app } from '../flow/app';
 import { tools } from '../flow/tools';
@@ -130,10 +130,10 @@ export interface HeadInfo {
 }
 
 export type PresetUx = { kind: 'export' } | { kind: 'import' };
-export interface LibraryTarget { type: PresetType; name?: string; edit?: boolean; add?: boolean; compare?: string;
+export interface LibraryTarget { type: PresetType; name?: string; edit?: boolean; add?: boolean; compare?: string; aux?: string;
   stage?: import('../profiles/project-draft').ProfileSave; at: number }
 
-export interface SlideOutTarget { type: PresetType; key: string; setting?: string; at: number }
+export interface SlideOutTarget { type: PresetType; key: string; setting?: string; aux?: string; at: number }
 export type MainTab = 'projects' | 'prepare' | 'preview' | 'device' | 'library';
 export type CalibMenu = 'temperature' | 'max-flowrate' | 'pressure-advance' | 'flow-ratio' | 'retraction' | 'cornering' | 'input-shaping-freq' | 'input-shaping-damp' | 'vfa' | 'nonplanar';
 export type Gizmo = 'none' | 'move' | 'rotate' | 'scale' | 'flatten' | 'cut' | 'slant' | 'measure' | 'layers' | 'brimears' | 'boolean' | 'text' | 'svg' | PaintKind;
@@ -206,7 +206,7 @@ export interface State {
   resolveAsks: import('../flow/resolved').ProfileAsk[];
   catalogReads: number;
   profileLibraryRevision: number;
-  projectProfileContexts: Record<string,{projectPresets:State['projectPresets'];profileSnapshots:ProjectProfileReferences|null;process:string;dirty:State['dirty']}>;
+  projectProfileContexts: Record<string, Pick<State, 'projectPresets' | 'profileSnapshots' | 'process' | 'processVariant' | 'dirty'>>;
   profileSnapshots: ProjectProfileReferences | null;
   profileRecoveries: ProfileRecovery[];
   printer: string;
@@ -427,9 +427,20 @@ export function selectPrinter(name: string) {
   if(!target || target.archived)throw new Error('Add this printer template to your library first so you can customize and use it.');
   setState(s=>{
     const key=profileKey(target),setup=planPrinterSwitch(s,key);
-    const next={...s,...setup,profileRecoveries:setup.recoveries,profileSnapshots:null,
-      dirty:{machine:{},process:s.dirty.process},job:markStale(s.job)};
-    return next;
+    if (s.printer === key) return {};
+    const contexts = { ...s.projectProfileContexts };
+    if (s.printer) {
+      const { projectPresets, profileSnapshots, process, processVariant, dirty } = s;
+      contexts[s.printer] = { projectPresets, profileSnapshots, process, processVariant, dirty: { machine: {}, process: dirty.process } };
+    }
+    const remembered = contexts[key];
+    const live = (id?: string) => !!id && s.records.processes.some((p) => p.id === id && !p.archived);
+    const context = remembered && (!remembered.process || live(remembered.process)) ? remembered : undefined;
+    const preferred = (target as PrinterRecord).process;
+    return { printer: setup.printer, filamentEdits: setup.filamentEdits, profileRecoveries: setup.recoveries,
+      ...(context ?? { process: live(preferred) ? preferred! : live(s.process) ? s.process : '', processVariant: null,
+        projectPresets: null, profileSnapshots: null, dirty: { machine: {}, process: {} } }),
+      projectProfileContexts: contexts, job: markStale(s.job) };
   });
   void import('../profiles/printer-setups').then(m=>m.saveSelectionStrip());
 }
@@ -649,7 +660,7 @@ const sortVolumes = (vs: Volume[]) => vs.sort((a, b) => VOLUME_ORDER.indexOf(a.t
 
 export function changeVolumeType(objectId: number, volumeId: number, type: VolumeType) {
   undoable('Change part type', () => setState((s) => ({
-    objects: mapVolumes(s, objectId, (vs) => sortVolumes(vs.map((v) => (v.id === volumeId ? { ...v, type } : v)))),
+    objects: mapVolumes(s, objectId, (vs) => sortVolumes(vs.map((v) => (v.id === volumeId ? { ...v, type, extruder: type === 'part' || type === 'modifier' ? v.extruder : 0 } : v)))),
     job: markStale(s.job),
   })));
 }

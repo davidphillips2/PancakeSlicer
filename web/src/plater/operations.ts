@@ -4,10 +4,10 @@ import { arrangeSettings } from './arrangeSettings';
 import { appendLibrary, firstLayer, plateSignature } from '../slice-input';
 import { jobValue } from '../options';
 import { responseError } from '../api/access';
-import { getState, newId, setState, toast, type PlateObject, type State, type Volume } from '../state/store';
+import { getState, newId, setState, toast, type Instance, type PlateObject, type State, type Volume } from '../state/store';
+import { listedPlates } from './plates';
 import { undoable } from '../state/history';
 import { bakeStl, centred, instanceBox, instanceMatrix, loadMesh, objectMatrix, plateJson, request } from './geometry';
-import { bedArea } from '../actions';
 import { axisAngle, withRotation } from './rotation';
 import { attachFiles, postJob, type SliceInput } from '../api/blobs';
 
@@ -170,17 +170,26 @@ export async function arrangeNative() {
     }
     if (result?.schema !== 'orca.arrange.v1' || result.objects?.length !== s.objects.length) throw new Error('Oops! We couldn\'t calculate a plate arrangement.');
     if (getState().objects !== s.objects) return;
-    const area = bedArea(), xs = area.map((p) => p.x), width = Math.max(...xs) - Math.min(...xs);
     let away = 0;
-    const objects = s.objects.map((o, k) => ({ ...o, instances: o.instances.map((inst, m) => {
-      const r = result.objects[k].instances[m];
-      if (!r || r.plate === null || r.x === undefined || r.y === undefined) { away++; return inst; }
-      if (r.plate > 1) away++;
-      const turned = { ...inst, rotZ: r.rot ?? inst.rotZ };
-      const b = instanceBox(o, turned), cx = (b.min.x + b.max.x) / 2, cy = (b.min.y + b.max.y) / 2;
-      return { ...turned, x: turned.x + r.x - cx + (r.plate - 1) * width * 1.2, y: turned.y + r.y - cy };
-    }) }));
-    undoable('Arrange', () => setState({ objects }));
+    const plates = new Map<number, PlateObject[]>([[1, []]]);
+    for (const [k, o] of s.objects.entries()) {
+      const split = new Map<number, Instance[]>();
+      o.instances.forEach((inst, m) => {
+        const r = result.objects[k].instances[m];
+        if (!r || r.plate === null || r.x === undefined || r.y === undefined) { away++; split.set(1, [...split.get(1) ?? [], inst]); return; }
+        const turned = { ...inst, rotZ: r.rot ?? inst.rotZ };
+        const b = instanceBox(o, turned), cx = (b.min.x + b.max.x) / 2, cy = (b.min.y + b.max.y) / 2;
+        split.set(r.plate, [...split.get(r.plate) ?? [], { ...turned, x: turned.x + r.x - cx, y: turned.y + r.y - cy }]);
+      });
+      for (const [plate, instances] of split) plates.set(plate, [...plates.get(plate) ?? [], plate === 1 ? { ...o, instances } : { ...o, id: newId(), instances: instances.map((i) => ({ ...i, id: newId() })) }]);
+    }
+    const objects = plates.get(1)!, overflow = [...plates.keys()].filter((n) => n > 1).sort((a, b) => a - b);
+    undoable('Arrange', () => setState((st) => {
+      if (!overflow.length) return { objects };
+      const listed = listedPlates(st).map((p) => (p.index === st.plateIndex ? { ...p, objects, events: st.events } : p));
+      const last = Math.max(...listed.map((p) => p.index));
+      return { objects, selected: null, projectPlates: [...listed, ...overflow.map((n, i) => ({ index: last + i + 1, name: '', origin: [0, 0] as [number, number], settings: {}, objects: plates.get(n)!, events: [] }))] };
+    }));
     if (away) toast('copyx_couldnt_fit_plate', { away, value: away > 1 ? 's do' : ' does' });
     const clearance = (result.warnings ?? []).filter((w) => w.code === 'nonplanar_head_clearance' && w.message);
     if (clearance.length) {

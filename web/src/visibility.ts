@@ -113,7 +113,11 @@ export function environment(configs: Config[], context: Environment, mode: Optio
 
 type RuleMemo = { names: string[]; values: unknown[]; result: boolean | undefined };
 const ruleMemos = new WeakMap<object, RuleMemo>();
-function ruleValue(rule: { when?: string; condition: string }, env: Environment): boolean | undefined {
+function ruleValue(rule: { options: string[]; when?: string; condition: string; nullable_override?: boolean }, env: Environment): boolean | undefined {
+  if (rule.nullable_override) {
+    const own = new Set(rule.options.map((k) => splitKey(k)[0]));
+    env = new Proxy(env, { get: (target, key) => typeof key === 'string' && own.has(key) ? true : Reflect.get(target, key) });
+  }
   let memo = ruleMemos.get(rule);
   if (!memo) ruleMemos.set(rule, (memo = { names: [...new Set([...(rule.when ? namesOf(rule.when) : []), ...namesOf(rule.condition)])], values: [], result: undefined }));
   const values = memo.names.map((name) => env[name]);

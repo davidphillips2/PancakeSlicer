@@ -393,8 +393,11 @@ static bool should_generate_waves_for_region(const Polygons &overhang_to_cover,
     if (use_instead_of_bridges)
         return true;
 
-    if (! overhang_region.holes.empty())
-        return true;
+    for (Polygon hole : overhang_region.holes) {
+        hole.make_counter_clockwise();
+        if (intersection(expand(hole, 1.1 * overhang_flow.scaled_spacing(), jtRound, 0.), anchors).empty())
+            return true;
+    }
 
     const Polygons anchoring = intersection(expand(overhang_to_cover, 1.1 * overhang_flow.scaled_spacing(), jtRound, 0.), inset_anchors);
     const Polygon  anchoring_convex_hull = Geometry::convex_hull(anchoring);

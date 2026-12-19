@@ -349,6 +349,10 @@ func (j *Job) ExplodedDir() string { return filepath.Join(j.Dir, "exploded") }
 func (j *Job) ExtendedMovesPath() string { return filepath.Join(j.Dir, "moves-extended.bin") }
 
 func (j *Job) DownloadName() string {
+	return j.DownloadNameFor(j.Request.Output)
+}
+
+func (j *Job) DownloadNameFor(output string) string {
 	name := j.Request.Filename
 	if name == "" && len(j.Request.Files) > 0 {
 		name = j.Request.Files[0]
@@ -362,7 +366,7 @@ func (j *Job) DownloadName() string {
 	if name == "" {
 		name = "plate_1"
 	}
-	return name + "." + j.Request.Output
+	return name + "." + output
 }
 
 func meshExt(r JobRequest) string {

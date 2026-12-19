@@ -9,7 +9,7 @@ export function openDevice(printer = getState().printer) {
   setState({ tab: 'device', appDialog: null, device: { printer, at: Date.now() } });
 }
 
-export function openSlideOutEditor(type: PresetType, key: string, setting?: string) {
-  if (key) setState({ tab: 'prepare', appDialog: null, slideOut: { type, key, ...(setting ? { setting } : {}), at: Date.now() } });
+export function openSlideOutEditor(type: PresetType, key: string, setting?: string, aux?: string) {
+  if (key) setState({ tab: 'prepare', appDialog: null, slideOut: { type, key, ...(setting ? { setting } : {}), ...(aux ? { aux } : {}), at: Date.now() } });
 }
 export const closeSlideOut = () => setState({ slideOut: null });

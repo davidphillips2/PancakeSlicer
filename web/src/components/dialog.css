@@ -123,6 +123,8 @@
 :where(.orca-parity) .object-table .icon-reset { border: 0; background: none; color: var(--accent-text); cursor: pointer; padding: 0 var(--s-1); }
 
 :where(.orca-parity) .head-identity { display: grid; gap: var(--s-3); }
+:where(.orca-parity) :is(.head-identity, .head-fields) .form-row > :first-child { flex: 0 0 13rem; }
+:where(.orca-parity) .head-margins { display: grid; gap: var(--s-3); margin-top: var(--s-3); }
 :where(.orca-parity) .head-tabs { align-self: flex-start; }
 :where(.orca-parity) .head-boxes { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-2); }
 :where(.orca-parity) .head-grid { font-variant-numeric: tabular-nums; }

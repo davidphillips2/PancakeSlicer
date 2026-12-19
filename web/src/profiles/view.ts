@@ -42,15 +42,16 @@ const askKey = (a: ProfileAsk) => JSON.stringify([a.type, a.id, a.printer ?? nul
 const sameAsk = (a: ProfileAsk, b: ProfileAsk) => a.type === b.type && a.id === b.id && a.printer === b.printer && a.extruder === b.extruder;
 
 export function selectionValues(s: State, type: PresetType, slot = 0): ProfileValues {
-  const inputs = [s.dirty, s.filamentEdits, s.projectPresets, s.processVariant, slotFilaments(s)[slot]];
+  const inputs = [s.printer, s.process, s.dirty, s.filamentEdits, s.projectPresets, s.processVariant, slotFilaments(s)[slot]];
   return onceFor(s.resolved, `${type}:${slot}`, inputs, () => selection(s, type, slot));
 }
 function selection(s: State, type: PresetType, slot: number): ProfileValues {
   const { state, answer, answeredFor: was, error } = s.resolved, p = !answer ? undefined : type === 'machine' ? answer.printer : type === 'process' ? answer.print : answer.filaments[slot];
-  const same = !!was && (type === 'machine' ? was.printer === s.printer : type === 'process' ? was.print === s.process : was.filaments[slot] === slotFilaments(s)[slot]);
-  const capped = state === 'ready' || !!was && JSON.stringify([was.filaments, was.usedSlots]) === JSON.stringify([slotFilaments(s), plateSlots(s)]);
-  const layers = p?.layers ?? NONE, pending = p && same ? pendingEdits(s, type, slot, was, layers) : null;
-  return { state: state === 'failed' ? 'failed' : p && (state === 'ready' || state === 'resolving' && same) ? 'ready' : 'resolving', values: pending ? { ...p!.values, ...pending } : p?.values ?? EMPTY, layers, status: p?.status, error: error ?? undefined, nozzles: capped ? p?.nozzles : undefined };
+  const same = !!was && was.printer === s.printer && (type === 'machine' || (type === 'process' ? was.print === s.process : was.filaments[slot] === slotFilaments(s)[slot]));
+  if (!same) return { state: state === 'failed' ? 'failed' : 'resolving', values: EMPTY, layers: NONE, error: error ?? undefined };
+  const capped = state === 'ready' || JSON.stringify([was.filaments, was.usedSlots]) === JSON.stringify([slotFilaments(s), plateSlots(s)]);
+  const layers = p?.layers ?? NONE, pending = p ? pendingEdits(s, type, slot, was, layers) : null;
+  return { state: state === 'failed' ? 'failed' : p && (state === 'ready' || state === 'resolving') ? 'ready' : 'resolving', values: pending ? { ...p!.values, ...pending } : p?.values ?? EMPTY, layers, status: p?.status, error: error ?? undefined, nozzles: capped ? p?.nozzles : undefined };
 }
 function pendingEdits(s: State, type: PresetType, slot: number, was: ResolveRequest, layers: Record<string, LayerValues>): Config | null {
   const now: Config = type === 'machine' ? { ...s.projectPresets?.machine, ...s.dirty.machine } : type === 'process' ? { ...s.projectPresets?.process, ...s.dirty.process }
@@ -65,10 +66,11 @@ function pendingEdits(s: State, type: PresetType, slot: number, was: ResolveRequ
   return Object.keys(out).length ? out : null;
 }
 export function askedValues(s: State, ask: ProfileAsk): ProfileValues {
-  return once(s.resolved, askKey(ask), () => asked(s, ask));
+  return once(s.resolved, JSON.stringify([askKey(ask), s.printer]), () => asked(s, ask));
 }
 function asked(s: State, ask: ProfileAsk): ProfileValues {
-  const { state, answer, error } = s.resolved, p = answer?.profiles?.find((x) => sameAsk(x, ask));
+  const { state, answer, answeredFor, error } = s.resolved;
+  const p = ask.type === 'machine' || ask.printer || answeredFor?.printer === s.printer ? answer?.profiles?.find((x) => sameAsk(x, ask)) : undefined;
   return { state: state === 'failed' ? 'failed' : p && (state === 'ready' || state === 'resolving') ? 'ready' : 'resolving', values: p?.values ?? EMPTY, layers: p?.layers ?? NONE, status: p?.status, error: error ?? undefined, nozzles: p?.nozzles };
 }
 
@@ -155,17 +157,17 @@ export interface ResolvedProfile {
 }
 const resolvedMemo = new WeakMap<object, Map<string, ResolvedProfile>>();
 export function resolvedProfile(s: State, type: PresetType, key: string): ResolvedProfile {
-  let m = resolvedMemo.get(s.resolved); if (!m) resolvedMemo.set(s.resolved, (m = new Map()));
-  const id = `${s.catalogReads}:${type}:${key}`;
-  let v = m.get(id);
-  if (!v || v.record !== recordOf(s, type, key)) m.set(id, (v = resolveNow(s, type, key)));
-  return v;
-}
-function resolveNow(s: State, type: PresetType, key: string): ResolvedProfile {
-  const info = profileInfo(s, type, key);
   const slot = type === 'filament' ? slotFilaments(s).indexOf(key) : 0;
   const selected = type === 'machine' ? key === s.printer : type === 'process' ? key === s.process : slot >= 0;
   const values = selected ? selectionValues(s, type, Math.max(slot, 0)) : askedValues(s, { type, id: key });
+  let m = resolvedMemo.get(values); if (!m) resolvedMemo.set(values, (m = new Map()));
+  const id = `${s.catalogReads}:${type}:${key}`;
+  let v = m.get(id);
+  if (!v || v.record !== recordOf(s, type, key)) m.set(id, (v = resolveNow(s, type, key, values)));
+  return v;
+}
+function resolveNow(s: State, type: PresetType, key: string, values: ProfileValues): ResolvedProfile {
+  const info = profileInfo(s, type, key);
   const variant = type === 'machine' ? info.printer?.variants.find((v) => v.id === info.variants?.[0]) : undefined;
   const m = info.printer?.model ?? {};
   const onVariant = type === 'filament' && info.product ? loadedLine('filaments', info.product) : undefined;

@@ -14,7 +14,7 @@ import { copyRecord, creationPending, restoreProfile } from './transactions';
 import { newProfileNameError } from './save-to-profile';
 import { documentGeneration } from '../state/history';
 import { DetailPane, ProfileEditor, type ProfileDraft } from './ProfileEditor';
-import { projectDeltaKey, sharedDraft, updateSharedDraft } from './shared-draft';
+import { draftStorageKey, projectDeltaKey, sharedDraft, updateSharedDraft } from './shared-draft';
 import { addCatalogPrinter, addCatalogPrinters, addCatalogProduct, addCatalogProducts, useCatalog, type CatalogRead } from './catalog-add';
 import type { CatalogModel } from './catalog-reads';
 import type { CatalogEntry } from '../catalog/types';
@@ -341,7 +341,7 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
     if(want){wanted.current=null;if(!adding)setReveal({key:want.key});setSelection(reduceSelection(createSelection(scope,kept),{type:'CLICK',key:want.key}));return;}
     setSelection(prior=>{
       let next=reduceSelection(prior,{type:'SYNC',scope,visible:kept});
-      if(visible.length && next.selected.length === 0 && (initialize || prior.selected.length > 0 && !prior.selected.some(key=>drafts[JSON.stringify([type,key])]))) {
+      if(visible.length && next.selected.length === 0 && (initialize || prior.selected.length > 0 && !prior.selected.some(key=>drafts[draftStorageKey(type,key,printer)]))) {
         const selectedKey=current(type), target=visible.find(i=>i.key === name || i.name === name || i.fullName === name) ?? visible.find(i=>i.key === selectedKey || i.name === selectedKey) ?? visible[0];
         next=reduceSelection(next,{type:'CLICK',key:target.key});
         if(!adding)setReveal({key:target.key});
@@ -352,7 +352,7 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
   const selected = selectedVisible(selection), selectedSet = useMemo(() => new Set(selected), [selection]);
   const selectedItems=visible.filter(i=>selectedSet.has(i.key));
   const inspected=useRef<string|null>(null);
-  const filteredDraft=inspected.current && !order.includes(inspected.current) && drafts[JSON.stringify([type,inspected.current])] ? list.find(i=>i.key === inspected.current) : undefined;
+  const filteredDraft=inspected.current && !order.includes(inspected.current) && drafts[draftStorageKey(type,inspected.current,printer)] ? list.find(i=>i.key === inspected.current) : undefined;
   const item=filteredDraft ?? (selectedItems.length === 1 ? selectedItems[0] : undefined);
   if(item && !filteredDraft)inspected.current=item.key;
   const latestSelection = useRef(selection); latestSelection.current = selection;
@@ -524,8 +524,8 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
   const editKey=!adding && !removedView && item?.record ? item.key : undefined,editUser=editKey ? item?.record : undefined;
   const deltaKey=useStore(s=>editKey ? projectDeltaKey(s,type,editKey) : '');
   const answer=useStore(s=>s.resolved.answer);
-  const draft=useMemo(()=>editKey ? sharedDraft(getState(),type,editKey,deltaKey,drafts[JSON.stringify([type,editKey])]) : undefined,[editKey,type,deltaKey,drafts,users,answer]);
-  const editor=useMemo(()=>editKey && editUser && <ProfileEditor key={editKey} type={type} name={editKey} draft={draft} update={updateDraft} onSavingChange={editorSaving} onBack={()=>handlers.current.close()} onRemove={() => void handlers.current.deleteSelected([editKey])} onDuplicate={() => void handlers.current.duplicate(editKey)} foldActions={drill} renameRequest={renameRequest}/>,[editKey,editUser,type,draft,drill,updateDraft,renameRequest]);
+  const draft=useMemo(()=>editKey ? sharedDraft(getState(),type,editKey,deltaKey,drafts[draftStorageKey(type,editKey,printer)]) : undefined,[editKey,type,printer,deltaKey,drafts,users,answer]);
+  const editor=useMemo(()=>editKey && editUser && <ProfileEditor key={editKey} type={type} name={editKey} draft={draft} initialAux={type === request.type ? request.aux : undefined} update={updateDraft} onSavingChange={editorSaving} onBack={()=>handlers.current.close()} onRemove={() => void handlers.current.deleteSelected([editKey])} onDuplicate={() => void handlers.current.duplicate(editKey)} foldActions={drill} renameRequest={renameRequest}/>,[editKey,editUser,type,draft,drill,updateDraft,renameRequest,request.type,request.aux]);
   const addDetails=useMemo(()=>adding && item ? <AddDetails key={item.key} type={type} item={item} busy={busy} onAdd={(row,nozzle)=>void handlers.current.addFromCatalog(row,nozzle)}/> : null,[adding,item,type,busy]);
   const bulk=selected.length > 1, selectionKey=selected.join('\n');
   const canCompare=bulk && !adding && selected.length <= 4 && selectedItems.length === selected.length, comparing=canCompare && compareHidden !== selectionKey;

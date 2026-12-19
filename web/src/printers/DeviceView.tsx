@@ -155,36 +155,41 @@ function DevicePanel({ connection, model, cover, status, live, hidden }: { conne
     try { await work(); return true; } catch (e) { setError(e instanceof Error ? e.message : 'Oops! The printer didn\'t accept that command'); return false; } finally { setPending(false); }
   };
   const offline = !live || !status?.online, busy = offline || pending;
-  const bambu = connection.kind === 'bambu-lan', elegoo = connection.kind === 'elegoolink' && !connection.limited_controls;
-  const temperaturesEditable = bambu || elegoo || ['moonraker', 'octoprint', 'duet'].includes(connection.kind);
+  const held = useRef(status);
+  if (status?.online) held.current = status;
+  const readings = status?.online ? status : held.current;
+  const stale = !status?.online && !!readings && readings !== status;
+  const staleTag = stale ? <span className="status-text" data-tone="offline">Last known</span> : undefined;
+  const bambu = connection.kind === 'bambu-lan', elegoo = connection.kind === 'elegoolink' && !connection.limited_controls, creality = connection.kind === 'creality';
+  const temperaturesEditable = bambu || elegoo || creality || ['moonraker', 'octoprint', 'duet'].includes(connection.kind);
   const capabilities = printerCapabilities(model);
   const { lightLabel } = capabilities;
-  const dual = (status?.nozzle_temps?.length ?? 0) > 1;
+  const dual = (readings?.nozzle_temps?.length ?? 0) > 1;
   const active = status?.state === 'printing' || status?.state === 'paused', canStop = active || status?.state === 'busy';
   const run = (action: 'pause' | 'resume' | 'stop') => void act(async () => {
     if (action === 'stop' && !await confirmDialog('Stop print', `Stop the print on ${connection.name}? Once stopped, it can't be resumed.`, ['Stop print', 'Cancel'], true)) return;
     await controlPrinter(connection.printer, action);
   });
-  const fans = bambu ? Object.entries(status?.fans ?? {}).filter(([name]) => status?.controls?.fans?.[name] && capabilities.fans.includes(name)).sort(([a], [b]) => ['part', 'auxiliary', 'chamber'].indexOf(a) - ['part', 'auxiliary', 'chamber'].indexOf(b)) : [];
-  const lightCtl = useDeviceControl(connection.printer, { control: 'light' }, (bambu || elegoo) && status?.light != null ? Number(status.light) : undefined);
-  const speedCtl = useDeviceControl(connection.printer, { control: 'speed' }, bambu ? status?.speed_mode : undefined);
+  const fans = bambu ? Object.entries(readings?.fans ?? {}).filter(([name]) => readings?.controls?.fans?.[name] && capabilities.fans.includes(name)).sort(([a], [b]) => ['part', 'auxiliary', 'chamber'].indexOf(a) - ['part', 'auxiliary', 'chamber'].indexOf(b)) : [];
+  const lightCtl = useDeviceControl(connection.printer, { control: 'light' }, (bambu || elegoo || creality) && readings?.light != null ? Number(readings.light) : undefined);
+  const speedCtl = useDeviceControl(connection.printer, { control: 'speed' }, bambu ? readings?.speed_mode : undefined);
   const light = lightCtl.value === undefined ? undefined : lightCtl.value === 1, speed = speedCtl.value;
-  const trays = status?.trays ?? [];
+  const trays = readings?.trays ?? [];
   const lastJob = history.find((job) => job.state === 'done' && job.start);
   const runningId = canStop && status?.file ? history.find((job) => job.start && job.outcome === 'printing' && !job.job_end && job.filename === status.file)?.id : undefined;
   const filename = status?.file || (!canStop ? lastJob?.filename : undefined);
   const end = jobEnd(status);
   const eta = canStop && status?.remaining_s != null ? clock(new Date(status.at).getTime() + status.remaining_s * 1000) : undefined;
-  const temperatureRows = <>{status?.nozzle_temps?.length ? status.nozzle_temps.map((t) => <TemperatureRow key={t.id} label={dual ? `${t.id === 0 ? 'Right' : 'Left'} nozzle` : 'Nozzle'} actual={t.actual} target={t.target} max={350} editable={bambu} offline={offline} printer={connection.printer} command={{ control: 'nozzle', extruder: t.id }} />)
-    : status?.nozzle && <TemperatureRow label="Nozzle" actual={status.nozzle.actual} target={status.nozzle.target} max={300} editable={temperaturesEditable && (status.nozzles?.length ?? 0) <= 1} offline={offline} printer={connection.printer} command={{ control: 'nozzle' }} />}
-    {status?.bed && <TemperatureRow label="Bed" actual={status.bed.actual} target={status.bed.target} max={120} editable={temperaturesEditable} offline={offline} printer={connection.printer} command={{ control: 'bed' }} />}
-    {capabilities.chamber && status?.chamber && <TemperatureRow label="Chamber" actual={status.chamber.actual} target={status.controls?.chamber ? status.chamber.target : undefined} min={status.controls?.chamber?.min} max={status.controls?.chamber?.max ?? 60} editable={bambu && !!status.controls?.chamber} offline={offline} printer={connection.printer} command={{ control: 'chamber' }} />}</>;
+  const temperatureRows = <>{readings?.nozzle_temps?.length ? readings.nozzle_temps.map((t) => <TemperatureRow key={t.id} label={dual ? `${t.id === 0 ? 'Right' : 'Left'} nozzle` : 'Nozzle'} actual={t.actual} target={t.target} max={350} editable={bambu} offline={offline} printer={connection.printer} command={{ control: 'nozzle', extruder: t.id }} />)
+    : readings?.nozzle && <TemperatureRow label="Nozzle" actual={readings.nozzle.actual} target={readings.nozzle.target} max={300} editable={temperaturesEditable && (readings.nozzles?.length ?? 0) <= 1} offline={offline} printer={connection.printer} command={{ control: 'nozzle' }} />}
+    {readings?.bed && <TemperatureRow label="Bed" actual={readings.bed.actual} target={readings.bed.target} max={120} editable={temperaturesEditable} offline={offline} printer={connection.printer} command={{ control: 'bed' }} />}
+    {capabilities.chamber && readings?.chamber && <TemperatureRow label="Chamber" actual={readings.chamber.actual} target={readings.controls?.chamber ? readings.chamber.target : undefined} min={readings.controls?.chamber?.min} max={readings.controls?.chamber?.max ?? 60} editable={bambu && !!readings.controls?.chamber} offline={offline} printer={connection.printer} command={{ control: 'chamber' }} />}</>;
   const phrase = !live ? 'Reconnecting…' : canStop ? status?.state === 'paused' ? 'Paused' : status?.state === 'busy' ? 'Printer busy' : 'Printing' : end.label;
   const tone = !live ? 'offline' : canStop ? status?.state === 'busy' ? undefined : 'printing' : end.tone;
   const moonraker = connection.kind === 'moonraker', jobDuration = moonraker ? preciseDuration : duration;
   const progress = canStop ? status?.progress : status?.state === 'finished' && filename ? 1 : undefined;
-  const ams = bambu && trays.length > 0 && <AmsCard printer={connection.printer} model={model} trays={trays} busy={busy} act={act} />;
-  const temperatures = !!(status?.nozzle || status?.nozzle_temps?.length || status?.bed || (capabilities.chamber && status?.chamber));
+  const ams = bambu && trays.length > 0 && <AmsCard printer={connection.printer} model={model} trays={trays} busy={busy} idle={!canStop} act={act} />;
+  const temperatures = !!(readings?.nozzle || readings?.nozzle_temps?.length || readings?.bed || (capabilities.chamber && readings?.chamber));
   const webUi = deviceWebUi(connection), [mode, setMode] = useState(() => deviceModes.get(connection.printer) ?? 'overview');
   const web = !!webUi && mode === 'web';
   const switcher = webUi && <div className="device-mode"><Segmented label="Device view" value={web ? 'web' : 'overview'} options={[{ id: 'overview', label: 'Overview' }, { id: 'web', label: 'Web UI' }]}
@@ -221,10 +226,10 @@ function DevicePanel({ connection, model, cover, status, live, hidden }: { conne
           </div>
           {canStop && <div className="device-job-actions">{active && !(status?.state === 'paused' && connection.limited_controls) && <button className="btn" type="button" disabled={busy} onClick={() => run(status?.state === 'paused' ? 'resume' : 'pause')}>{status?.state === 'paused' ? 'Resume' : 'Pause'}</button>}<button className="btn btn-danger" type="button" disabled={busy} onClick={() => run('stop')}>Stop</button></div>}
         </section>
-        {temperatures ? <Card title="Temperatures" className="device-temperatures">{temperatureRows}</Card>
+        {temperatures ? <Card title="Temperatures" action={staleTag} className={`device-temperatures${stale ? ' device-stale' : ''}`}>{temperatureRows}</Card>
           : waiting && <Card title="Temperatures" className="device-temperatures"><div role="status" aria-busy="true" aria-label="Checking temperatures…">{skelRows(['Nozzle', 'Bed'])}</div></Card>}
-        {(fans.length > 0 || speed != null || light != null) && <Card title="Controls" className="device-controls">
-          {fans.map(([name, value]) => { const capability = status!.controls!.fans![name]; return <FanRow key={name} printer={connection.printer} fan={name} label={name === 'part' ? 'Part fan' : name === 'auxiliary' ? 'Aux fan' : `${name[0].toUpperCase()}${name.slice(1)} fan`} reported={value} min={capability.min} max={capability.max} offline={offline} />; })}
+        {(fans.length > 0 || speed != null || light != null) && <Card title="Controls" action={staleTag} className={`device-controls${stale ? ' device-stale' : ''}`}>
+          {fans.map(([name, value]) => { const capability = readings!.controls!.fans![name]; return <FanRow key={name} printer={connection.printer} fan={name} label={name === 'part' ? 'Part fan' : name === 'auxiliary' ? 'Aux fan' : `${name[0].toUpperCase()}${name.slice(1)} fan`} reported={value} min={capability.min} max={capability.max} offline={offline} />; })}
           {speed != null && <ControlRow label="Speed">{() => <><Dropdown aria-label="Print speed" value={String(speed)} disabled={offline} options={SPEEDS.map((o) => ({ value: o.id, label: o.label }))} onValueChange={(value) => speedCtl.commit(Number(value))} /><ControlError error={speedCtl.error} /></>}</ControlRow>}
           {light != null && <ControlRow label={lightLabel}>{(id) => <><Check aria-labelledby={id} checked={light} disabled={offline} onCheckedChange={(on) => lightCtl.commit(on ? 1 : 0)} /><ControlError error={lightCtl.error} /></>}</ControlRow>}
         </Card>}

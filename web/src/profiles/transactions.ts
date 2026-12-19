@@ -8,7 +8,7 @@ import { slotFilaments } from './slots';
 import { createMachine, type Machine } from '../flow/fsm';
 import { encodeLibraryWrite, putLibrary, readLibrary } from '../persist/profile-library';
 import { holdReloadWhile } from '../build-update';
-import { draftChanges, rebasedProfileDraft, removedInUseDrafts } from './shared-draft';
+import { draftChanges, draftStorageKey, rebasedProfileDraft, removedInUseDrafts } from './shared-draft';
 import { valueBelow } from './view';
 import { profileSaveFor } from '../flow/profile-save';
 import type { ProfileDraft } from './ProfileEditor';
@@ -83,9 +83,9 @@ function adoptLibrary(doc:LibraryRecords,published:LibraryWriteIntent[],written:
       const diff=settingChanges(getRecord(before.records,rk),now),mine=draftChanges(before,type,id);
       const clash=diff.filter(([key,,b])=>key in mine && !sameValue(key,mine[key],b));
       if(clash.length){conflicted.push([k,clash.map(([key,,b])=>({label:OPTIONS[key]?.label||key,from:display(key,mine[key]),to:display(key,b)}))]);continue;}
-      const draft=before.libraryDrafts[k];
+      const draftKey=draftStorageKey(type,id,before.printer),draft=before.libraryDrafts[draftKey];
       if(draft){const baseline={...draft.baseline};for(const [key,,b] of diff)if(b===undefined)delete baseline[key];else baseline[key]=b;
-        rebased[k]=rebasedProfileDraft(draft,now as ProfileDraft['origin'],baseline);}
+        rebased[draftKey]=rebasedProfileDraft(draft,now as ProfileDraft['origin'],baseline);}
       const layers=resolvePreset(before,type,id).layers;
       const shown=(key:string,stored:ConfigValue|undefined)=>display(key,mine[key]??stored??valueBelow(layers[key],'record'));
       const told=[...diff.map(([key,a,b])=>({label:OPTIONS[key]?.label||key,from:shown(key,a),to:shown(key,b)})),
@@ -100,8 +100,8 @@ function adoptLibrary(doc:LibraryRecords,published:LibraryWriteIntent[],written:
     setState(s=>{
       let patch:Partial<State>={records:library,profileLibraryRevision:doc.revision,job:markStale(s.job),...removedInUseDrafts(s,library,(type,id)=>written.has(recordKey(kindOf(type),id)))};
       for(const [type,list] of [['machine',s.records.printers],['filament',s.records.filaments],['process',s.records.processes]] as [PresetType,{id:string;archived?:unknown}[]][])for(const r of list){
-        const id=r.id,rk=recordKey(kindOf(type),id),k=JSON.stringify([type,id]);
-        if(r.archived || written.has(rk) || !(getRecord(library,rk) as {archived?:unknown}|undefined)?.archived || (patch.libraryDrafts ?? s.libraryDrafts)[k] || profileSaveFor(k).get().value!=='naming')continue;
+        const id=r.id,rk=recordKey(kindOf(type),id),k=draftStorageKey(type,id,s.printer);
+        if(r.archived || written.has(rk) || !(getRecord(library,rk) as {archived?:unknown}|undefined)?.archived || (patch.libraryDrafts ?? s.libraryDrafts)[k] || profileSaveFor(JSON.stringify([type,id])).get().value!=='naming')continue;
         const config=resolvePreset(s,type,id).config;
         patch={...patch,libraryDrafts:{...(patch.libraryDrafts ?? s.libraryDrafts),[k]:{values:config,baseline:config,origin:getRecord(s.records,rk) as ProfileDraft['origin'],printer:s.printer}}};}
       for(const intent of published)if(intent.publish)patch={...patch,...intent.publish({...s,...patch},doc)};

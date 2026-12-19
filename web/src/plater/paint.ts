@@ -174,11 +174,12 @@ export function brush(g: THREE.BufferGeometry, painting: Painting | null, hit: n
   return update(painting, tris.filter((t) => cursor.faces(normalOf(g, t)) && allow(t)), (node, t) => brushNode(node, vertices(g, t), cursor, state, limit2, 0));
 }
 
-export function heightRange(g: THREE.BufferGeometry, painting: Painting | null, hit: number, world: THREE.Matrix4, z0: number, height: number,
-  state: number): Painting | null {
-  const cursor = new HeightCursor(world, z0, z0 + height);
+export function heightRange(g: THREE.BufferGeometry, painting: Painting | null, world: THREE.Matrix4, z0: number, z1: number,
+  state: number, allow: (t: number) => boolean = () => true): Painting | null {
+  const cursor = new HeightCursor(world, z0, z1);
   const limit = 0.1 / world.getMaxScaleOnAxis(), limit2 = limit * limit;
-  const tris = grow(g, hit, (t) => cursor.touches(vertices(g, t)));
+  const tris: number[] = [];
+  for (let t = 0, T = triangleCount(g); t < T; t++) if (allow(t) && cursor.touches(vertices(g, t))) tris.push(t);
   return update(painting, tris, (node, t) => brushNode(node, vertices(g, t), cursor, state, limit2, 0));
 }
 
@@ -220,9 +221,9 @@ export function layerBrushBand(p: SlicingParams, profile: number[], ranges: read
 }
 
 export function layerRange(g: THREE.BufferGeometry, painting: Painting | null, world: THREE.Matrix4, z0: number, z1: number,
-  state: number): Painting | null {
+  state: number, allow: (t: number) => boolean = () => true): Painting | null {
   const cursor = new HeightCursor(world, z0, z1, true), tris: number[] = [];
-  for (let t = 0, T = triangleCount(g); t < T; t++) if (cursor.touches(vertices(g, t))) tris.push(t);
+  for (let t = 0, T = triangleCount(g); t < T; t++) if (allow(t) && cursor.touches(vertices(g, t))) tris.push(t);
   return update(painting, tris, (node, t) => brushNode(node, vertices(g, t), cursor, state, 0, 0));
 }
 
@@ -407,8 +408,8 @@ export interface PaintTool {
 }
 export const RADIUS = { min: 0.4, max: 8, step: 0.2 } as const;
 export const ANGLE = { min: 0, max: 90, step: 5 } as const;
-export const HEIGHT = { min: 0.1, max: 8, step: 0.2 } as const;
-export const LAYERS = { min: 5, max: 100, step: 1 } as const;
+export const HEIGHT = { min: 0.1, max: 20, step: 0.2 } as const;
+export const LAYERS = { min: 1, max: 100, step: 1 } as const;
 export const GAP_AREA = { min: 0, max: 5, step: 0.05 } as const;
 let tool: PaintTool = { tool: 'circle', radius: 1, angle: 30, height: 1, layers: 5, filament: 1, gapArea: 0, highlight: 0, overhangsOnly: false, edges: false };
 const listeners = new Set<() => void>();
@@ -446,14 +447,16 @@ export const PAINT_STEP: Record<PaintKind, string> = {
 };
 
 export const PAINT_TOOLS: Record<PaintKind, [BrushTool, string, string][]> = {
-  support: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['fill', 'fill_paint', 'Fill'], ['gap', 'gap_fill', 'Gap Fill']],
+  support: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'],
+    ['height', 'height_range', 'Height range'], ['layer', 'height_range_layer', 'Layer range'], ['fill', 'fill_paint', 'Fill'], ['gap', 'gap_fill', 'Gap Fill']],
   seam: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere']],
-  fuzzy: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['layer', 'height_range_layer', 'Layers'], ['fill', 'fill_paint', 'Fill']],
+  fuzzy: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'],
+    ['height', 'height_range', 'Height range'], ['layer', 'height_range_layer', 'Layer range'], ['fill', 'fill_paint', 'Fill']],
   color: [['circle', 'circle_paint', 'Circle'], ['sphere', 'toolbar_modifier_sphere', 'Sphere'], ['triangle', 'triangle_paint', 'Triangle'],
-    ['height', 'height_range', 'Height Range'], ['fill', 'fill_paint', 'Fill'], ['gap', 'gap_fill', 'Gap Fill']],
+    ['height', 'height_range', 'Height range'], ['layer', 'height_range_layer', 'Layer range'], ['fill', 'fill_paint', 'Fill'], ['gap', 'gap_fill', 'Gap Fill']],
 };
 
-const PAINT_KEYS: Record<string, BrushTool> = { c: 'circle', s: 'sphere', f: 'fill', g: 'gap', t: 'triangle', h: 'height' };
+const PAINT_KEYS: Record<string, BrushTool> = { c: 'circle', s: 'sphere', f: 'fill', g: 'gap', t: 'triangle', h: 'height', l: 'layer' };
 export function paintKeyTool(kind: PaintKind, key: string): BrushTool | null {
   const t = PAINT_KEYS[key.toLowerCase()];
   return t && PAINT_TOOLS[kind].some(([x]) => x === t) ? t : null;

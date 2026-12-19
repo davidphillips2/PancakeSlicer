@@ -174,6 +174,7 @@ export function newDocument(isSaved: boolean) {
   undoStack = [];
   redoStack = [];
   open = null;
+  if (Object.keys(getState().projectProfileContexts).length) setState({ projectProfileContexts: {} });
   saved = isSaved ? snapshot() : null;
   generation++;
   notify();

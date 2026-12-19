@@ -52,7 +52,7 @@ export default function ContextMenu() {
     { label: 'Mirror', tip: 'Mirror the part', sub: ([0, 1, 2] as const).map((a) => (
       { label: `Along ${'XYZ'[a]} Axis`, action: () => void ops().then((m) => m.mirrorVolume(o.id, volume.id, a)), tip: `Mirror along the ${'XYZ'[a]} Axis` })) },
     { label: 'Export as STL...', output: true, action: () => void ops().then((m) => m.exportVolumeStl(o.id, volume.id)), tip: 'Export the part as an STL' },
-    ...(volume.type === 'part' ? ['sep' as const, { label: 'Change Filament', sub: [{ label: 'Object’s filament', checked: !volume.extruder, action: () => updateVolume(o.id, volume.id, { extruder: 0 }) },
+    ...(volume.type === 'part' || volume.type === 'modifier' ? ['sep' as const, { label: 'Change Filament', sub: [{ label: 'Object’s filament', checked: !volume.extruder, action: () => updateVolume(o.id, volume.id, { extruder: 0 }) },
       ...slotsOf(s).map((slot) => ({ label: slot.name, icon: <SlotChip n={slot.n} colour={slot.colour} />, role: 'menuitemradio' as const, checked: volume.extruder === slot.n, action: () => updateVolume(o.id, volume.id, { extruder: slot.n }) }))] }] : []),
     'sep',
     { label: 'Change Type', tip: 'Change part type', sub: VOLUME_ORDER.map((type) => (

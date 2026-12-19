@@ -80,7 +80,7 @@ const paints = (p: Painting | undefined, n: number): boolean => {
   return !!p && [...p.values()].some(walk);
 };
 const usesSlot = (o: PlateObject, n: number) => o.extruder === n || paints(o.paint?.color, n)
-  || !!o.volumes?.some((v) => v.type === 'part' && (v.extruder === n || paints(v.paint?.color, n)));
+  || !!o.volumes?.some((v) => (v.type === 'part' || v.type === 'modifier') && (v.extruder === n || paints(v.paint?.color, n)));
 
 export function removeSlotAt(n: number): { moved: number; to: number; merged: { mix: number; into: number }[] } | null {
   const st0 = getState(), total = slotFilaments(st0).length, p = physicalCount(st0);

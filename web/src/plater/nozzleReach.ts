@@ -47,10 +47,17 @@ export function outOfReach(s: State): Map<number, Unreached> {
   for (const o of s.objects) {
     if (o.project?.placeholder) continue;
     const parts = (o.volumes ?? []).filter((v) => v.type === 'part');
+    const modifiers = (o.volumes ?? []).filter((v) => v.type === 'modifier' && v.extruder);
     for (const inst of o.instances) {
       if (inst.printable === false) continue;
+      const b = instanceBox(o, inst);
+      // a modifier only prints where it overlaps the object, so clip its box to the object's
+      const clipped = modifiers.flatMap((v): [number, THREE.Box3][] => {
+        const box = volumeBox(o, inst, v).clone().intersect(b);
+        return box.isEmpty() ? [] : [[v.extruder, box]];
+      });
       const pieces: [number, THREE.Box3][] = [[o.extruder || 1, instanceBox({ ...o, volumes: [] }, inst)],
-        ...parts.map((v): [number, THREE.Box3] => [v.extruder || o.extruder || 1, volumeBox(o, inst, v)])];
+        ...parts.map((v): [number, THREE.Box3] => [v.extruder || o.extruder || 1, volumeBox(o, inst, v)]), ...clipped];
       const min = new T3.Vector2(-Infinity, -Infinity), max = new T3.Vector2(Infinity, Infinity);
       let missed: number | undefined;
       for (const [slot, box] of pieces) {
@@ -61,7 +68,6 @@ export function outOfReach(s: State): Map<number, Unreached> {
         if (missed === undefined && !boxInArea(box, areas[k])) missed = k;
       }
       if (missed === undefined) continue;
-      const b = instanceBox(o, inst);
       const fits = b.max.x - b.min.x <= max.x - min.x + EPS && b.max.y - b.min.y <= max.y - min.y + EPS;
       out.set(inst.id, { nozzle: missed, move: fits ? [shift(b.min.x, b.max.x, min.x, max.x), shift(b.min.y, b.max.y, min.y, max.y)] : null });
     }

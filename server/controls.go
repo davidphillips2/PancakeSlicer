@@ -342,7 +342,7 @@ func logFailure(r *http.Request, recorder *requestWriter) {
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
-	lockHost := len(s.cfg.TrustedProxies) == 0 && loopbackHost(s.cfg.Listen)
+	loopbackListen := loopbackHost(s.cfg.Listen)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		canonical, versioned := apiPath(r.URL.Path)
 		if versioned {
@@ -401,11 +401,14 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				log.Writer().Write(append(b, '\n'))
 			}()
 		}
-		if lockHost && r.Host != "" && !loopbackHost(r.Host) && s.tokens.required() {
+		if !s.hostAllowed(r, loopbackListen) {
 			fail(w, http.StatusMisdirectedRequest, "host_not_allowed")
 			return
 		}
-		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" && !sameOrigin(r) {
+		if s.applyCORS(w, r) {
+			return
+		}
+		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" && !s.sameOrigin(r) {
 			fail(w, 403, "cross_site_request")
 			return
 		}

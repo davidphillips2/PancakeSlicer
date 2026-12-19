@@ -24,6 +24,9 @@ export const projectDeltaKey = (s: State, type: PresetType, key: string) => {
   return slot < 0 ? '' : JSON.stringify([slot, authoredChanges(s, type, slot)]);
 };
 
+export const draftStorageKey = (type: PresetType, key: string, printer: string) =>
+  JSON.stringify(type === 'process' ? [type, key, printer] : [type, key]);
+
 function savedValues(s: State, type: PresetType, key: string): Config {
   const resolved = resolvePreset(s, type, key), out: Config = { ...resolved.config };
   for (const [k, l] of Object.entries(resolved.layers)) {
@@ -47,12 +50,13 @@ export function sharedDraft(s: State, type: PresetType, key: string, deltaKey: s
 
 const editorOnly = (d: ProfileDraft) => d.scales !== undefined || d.speedModel !== undefined || d.speedOverrides !== undefined || d.printOverrides !== undefined || !!d.cleared?.length || !!d.locked?.length;
 
-export function writeSharedDraft(draftKey: string, next: ProfileDraft | null) {
+export function writeSharedDraft(draftKey: string, next: ProfileDraft | null, printer = getState().printer) {
   const [type, key] = JSON.parse(draftKey) as [PresetType, string];
-  const s = getState(), slot = inUseSlot(s, type, key);
+  const s = getState(), slot = type === 'process' && printer !== s.printer ? -1 : inUseSlot(s, type, key);
+  const storageKey = draftStorageKey(type, key, printer);
   const store = (d: ProfileDraft | undefined) => setState((st) => {
     const drafts = { ...st.libraryDrafts };
-    if (d) drafts[draftKey] = d; else delete drafts[draftKey];
+    if (d) drafts[storageKey] = d; else delete drafts[storageKey];
     return { libraryDrafts: drafts };
   });
   if (slot < 0) { store(next ?? undefined); return; }
@@ -70,14 +74,14 @@ export function writeSharedDraft(draftKey: string, next: ProfileDraft | null) {
   store(editorOnly(next) ? { ...next, values: baseline, baseline } : undefined);
 }
 
-export const updateSharedDraft = (key: string, draft: ProfileDraft | null) => writeSharedDraft(key, draft && (Object.keys(changedKeys(draft.values, draft.baseline)).length
-  || draft.cleared?.length || draft.locked?.length || draft.scales || draft.speedModel !== undefined || draft.speedOverrides || draft.printOverrides) ? draft : null);
+export const updateSharedDraft = (key: string, draft: ProfileDraft | null, printer?: string) => writeSharedDraft(key, draft && (Object.keys(changedKeys(draft.values, draft.baseline)).length
+  || draft.cleared?.length || draft.locked?.length || draft.scales || draft.speedModel !== undefined || draft.speedOverrides || draft.printOverrides) ? draft : null, printer);
 
 export function removedInUseDrafts(before: State, library: State['records'], mine: (type: PresetType, key: string) => boolean): Partial<State> {
   const used: [PresetType, string][] = [['machine', before.printer], ['process', before.process], ...slotFilaments(before).map((k) => ['filament', k] as [PresetType, string])];
   let drafts = before.libraryDrafts, filamentEdits = before.filamentEdits, dirty = before.dirty;
   for (const [type, key] of used) {
-    const k = JSON.stringify([type, key]), delta = projectDeltaKey(before, type, key);
+    const k = draftStorageKey(type, key, before.printer), delta = projectDeltaKey(before, type, key);
     if (!key || !delta || mine(type, key) || !Object.keys(JSON.parse(delta)[1]).length) continue;
     const list = (type === 'machine' ? library.printers : type === 'process' ? library.processes : library.filaments) as { id: string; archived?: unknown }[];
     const now = list.find((r) => r.id === key);
@@ -98,7 +102,7 @@ export function rebasedProfileDraft(current: ProfileDraft, origin: ProfileDraft[
 }
 
 export function draftChanges(s: State, type: PresetType, key: string): Config {
-  const k = JSON.stringify([type, key]), delta = projectDeltaKey(s, type, key), stored = s.libraryDrafts[k];
+  const k = draftStorageKey(type, key, s.printer), delta = projectDeltaKey(s, type, key), stored = s.libraryDrafts[k];
   return { ...(stored ? changedKeys(stored.values, stored.baseline) : {}), ...(delta ? JSON.parse(delta)[1] as Config : {}) };
 }
 

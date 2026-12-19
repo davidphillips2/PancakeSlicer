@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { closeSlideOut, openSlideOutEditor } from '../navigation';
 import { getState, useStore, type SlideOutTarget } from '../state/store';
 import { ProfileEditor } from './ProfileEditor';
-import { projectDeltaKey, sharedDraft, updateSharedDraft } from './shared-draft';
+import { draftStorageKey, projectDeltaKey, sharedDraft, updateSharedDraft } from './shared-draft';
 import { focusSetting } from './settings-focus';
 import './profile-slide-out.css';
 
@@ -43,13 +43,14 @@ export default function ProfileSlideOut() {
   </aside>;
 }
 
-function SlideOutEditor({ target: { type, key } }: { target: SlideOutTarget }) {
+function SlideOutEditor({ target: { type, key, aux } }: { target: SlideOutTarget }) {
   const drafts = useStore((s) => s.libraryDrafts), records = useStore((s) => s.records);
+  const printer = useStore((s) => s.printer);
   const deltaKey = useStore((s) => projectDeltaKey(s, type, key));
   const answer = useStore((s) => s.resolved.answer);
-  const draft = useMemo(() => sharedDraft(getState(), type, key, deltaKey, drafts[JSON.stringify([type, key])]), [type, key, deltaKey, drafts, records, answer]);
+  const draft = useMemo(() => sharedDraft(getState(), type, key, deltaKey, drafts[draftStorageKey(type, key, printer)]), [type, key, printer, deltaKey, drafts, records, answer]);
   const source = recordOf(getState(), type, key);
   if (!source) return <div className="pso-missing" role="status">Looks like this profile isn't in your library anymore.</div>;
-  return <ProfileEditor type={type} name={key} draft={draft} update={updateSharedDraft} onBack={closeSlideOut} onClose={closeSlideOut} onSavedAs={(created) => openSlideOutEditor(type, created)} foldActions
+  return <ProfileEditor type={type} name={key} draft={draft} initialAux={aux} update={updateSharedDraft} onBack={closeSlideOut} onClose={closeSlideOut} onSavedAs={(created) => openSlideOutEditor(type, created)} foldActions
     onRemove={() => void import('./LibraryPage').then((m) => m.removePreset(type, key))}/>;
 }

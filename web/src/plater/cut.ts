@@ -26,11 +26,14 @@ export function cutNormal(c: Pick<CutPlane, 'rotX' | 'rotY'>): THREE.Vector3 {
   return new T3.Vector3(0, 0, 1).applyEuler(new T3.Euler(c.rotX * DEG, c.rotY * DEG, 0, 'YXZ'));
 }
 
-export function cutPoint(s: State, c: CutPlane): THREE.Vector3 | null {
+export function cutCenter(s: State): THREE.Vector3 | null {
   const t = cutTarget(s);
-  if (!t) return null;
-  const b = instanceBox(t.o, t.inst);
-  return new T3.Vector3((b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, c.z);
+  return t ? instanceBox(t.o, t.inst).getCenter(new T3.Vector3()) : null;
+}
+
+export function cutPoint(s: State, c: CutPlane): THREE.Vector3 | null {
+  const m = cutCenter(s);
+  return m && m.addScaledVector(cutNormal(c), c.z - m.z);
 }
 
 export function initialCut(s: State = getState()): CutPlane | null {

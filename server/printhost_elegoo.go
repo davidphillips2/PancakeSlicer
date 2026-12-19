@@ -27,7 +27,7 @@ import (
 
 // Elegoo Link covers the Centauri family, following upstream ElegooLink. Centauri Carbon and Centauri take a chunked
 // multipart upload on the web port and speak SDCP over a WebSocket on port 3030 for status, start and controls.
-// Centauri 2 and Centauri Carbon 2 take a token-authenticated single PUT and cannot start prints over the LAN.
+// Centauri 2 and Centauri Carbon 2 take a token-authenticated 1 MiB chunked PUT over a keep-alive connection.
 // Other Elegoo printers run OctoPrint- or Moonraker-compatible firmware and use those connection kinds.
 
 const elegooChunk = 1 << 20
@@ -138,15 +138,21 @@ func elegooReply(resp *http.Response, out any) error {
 	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(out) != nil {
 		return errors.New("The printer returned an unexpected response format.")
 	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return nil
 }
 
 func sendElegoo(ctx context.Context, u *upload) (string, error) {
-	p := u.printer
-	h, base, err := httpSession(ctx, p, "")
+	h, base, err := httpSession(ctx, u.printer, "")
 	if err != nil {
 		return "", err
 	}
+	return sendElegooSession(ctx, h, base, u)
+}
+
+func sendElegooSession(ctx context.Context, h *hostSession, base *url.URL, u *upload) (string, error) {
+	p := u.printer
+	var err error
 	cc2 := elegooCC2(p)
 	if cc2 {
 		_, err = elegooCC2Info(ctx, h, base, u.secret)
@@ -161,10 +167,17 @@ func sendElegoo(ctx context.Context, u *upload) (string, error) {
 		return "", err
 	}
 	digest, id := hex.EncodeToString(sum.Sum(nil)), elegooUUID()
-	step := int64(elegooChunk)
 	if cc2 {
-		step = u.size
+		if tr, ok := h.client.Transport.(*http.Transport); ok {
+			keepAlive := tr.Clone()
+			keepAlive.DisableKeepAlives = false
+			keepAlive.MaxConnsPerHost = 1
+			keepAlive.MaxIdleConnsPerHost = 1
+			h.client.Transport = keepAlive
+			defer keepAlive.CloseIdleConnections()
+		}
 	}
+	step := int64(elegooChunk)
 	for offset := int64(0); offset < u.size; {
 		n := min(step, u.size-offset)
 		chunk := progressReader{io.NewSectionReader(u.file, offset, n), u.progress}
@@ -172,6 +185,7 @@ func sendElegoo(ctx context.Context, u *upload) (string, error) {
 		if cc2 {
 			if req, err = http.NewRequestWithContext(ctx, "PUT", base.JoinPath("upload").String(), chunk); err == nil {
 				req.ContentLength = n
+				req.Header.Set("Accept", "application/json")
 				req.Header.Set("Content-Type", "application/octet-stream")
 				req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+n-1, u.size))
 				req.Header.Set("X-File-Name", u.filename)
@@ -203,6 +217,8 @@ func sendElegoo(ctx context.Context, u *upload) (string, error) {
 			return "", err
 		case cc2 && reply.ErrorCode != 0:
 			return "", fmt.Errorf("The printer rejected the upload (error %d).", reply.ErrorCode)
+		case cc2 && offset+n < u.size && resp.Close:
+			return "", errors.New("The printer closed the upload connection before the transfer finished.")
 		case !cc2 && reply.Code != "000000":
 			detail := ""
 			if len(reply.Messages) > 0 && reply.Messages[0].Message != "" {

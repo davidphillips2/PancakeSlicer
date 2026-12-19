@@ -488,9 +488,11 @@ export function PaintPanel() {
   const threshold = useStore((s) => object && kind === 'support' ? Number({ ...effectiveConfig(s, 'process'), ...object.settings }.support_threshold_angle) || 0 : 0);
   useEffect(() => { if (kind === 'support') setPaintTool({ highlight: threshold }); }, [kind, object?.id, threshold]);
   const filaments = useStore((s) => slotFilaments(s).map((_, i) => filamentColor(s, i + 1)).join(' ')).split(' ').filter(Boolean);
-  const layerEnabled = useStore((s) => kind === 'fuzzy' && !!object && canUseLayerBrush(s, object));
+  const layerEnabled = useStore((s) => !!object && canUseLayerBrush(s, object));
   const tools = kind ? PAINT_TOOLS[kind] : [];
-  const tool = tools.some(([id]) => id === t.tool) && (t.tool !== 'layer' || layerEnabled) ? t.tool : 'circle';
+  const tool = tools.some(([id]) => id === t.tool) && (t.tool !== 'layer' || layerEnabled)
+    ? t.tool
+    : t.tool === 'layer' && tools.some(([id]) => id === 'height') ? 'height' : 'circle';
   useEffect(() => { if (kind && t.tool !== tool) setPaintTool({ tool }); }, [kind, t.tool, tool]);
   useEffect(() => { if (t.filament > filaments.length) setPaintTool({ filament: 1 }); }, [t.filament, filaments.length]);
   if (!kind || !object) return null;
@@ -535,8 +537,8 @@ export function PaintPanel() {
         ) : height ? (
           <>
             <span>Height range</span>
-            <Range min={HEIGHT.min} max={HEIGHT.max} step={HEIGHT.step} value={t.height} onValueChange={(next) => setPaintTool({ height: next })} />
-            <Num value={t.height} step={HEIGHT.step} onCommit={(v) => setPaintTool({ height: v })} />
+            <Range min={HEIGHT.min} max={HEIGHT.max} step={HEIGHT.step} value={t.height} aria-label="Height range" onValueChange={(next) => setPaintTool({ height: next })} />
+            <Num label="Height range" value={t.height} step={HEIGHT.step} onCommit={(v) => setPaintTool({ height: v })} />
           </>
         ) : fill && kind === 'color' && !t.edges ? null : (
           <>

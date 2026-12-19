@@ -1,4 +1,5 @@
 import { bakeStl, centre, creaseSplit, hullPoints, parseObj, parseStl, vertexNormals, weld } from './meshcore';
+import { parseDrc } from './draco';
 import { buildBvh, type Bvh } from './bvh';
 import { split } from './split';
 import { computeMeshStats, type MeshStats } from './meshStatsCore';
@@ -134,8 +135,10 @@ self.onmessage = async (e: MessageEvent<MeshIn>) => {
       const progress = big ? (pct: number) => post({ type: 'progress', id: m.id, pct }) : undefined;
       progress?.(0);
       const ext = m.file.name.toLowerCase().split('.').pop();
-      if (ext !== 'stl' && ext !== 'obj') throw new Error(`${m.file.name}: STL, OBJ and 3MF are supported`);
-      const soup = ext === 'stl' ? parseStl(await m.file.arrayBuffer()) : parseObj(await m.file.text());
+      if (ext !== 'stl' && ext !== 'obj' && ext !== 'drc') throw new Error(`${m.file.name}: STL, OBJ, 3MF and DRC are supported`);
+      const soup = ext === 'stl' ? parseStl(await m.file.arrayBuffer())
+        : ext === 'drc' ? await parseDrc(await m.file.arrayBuffer())
+        : parseObj(await m.file.text());
       progress?.(35);
       await (await finish(m.id, soup, undefined, progress, m.simplify !== false))();
     } else if (m.type === 'project') {

@@ -88,7 +88,6 @@ func (p *PrinterConfig) view() ConnectionView {
 
 var bambuSerial = regexp.MustCompile(`^[A-Za-z0-9]{6,32}$`)
 
-<<<<<<< HEAD
 func bambuCert(resources, dataDir string) (string, []byte, error) {
 	if dataDir != "" {
 		override := filepath.Join(dataDir, "cert", "printer.cer")

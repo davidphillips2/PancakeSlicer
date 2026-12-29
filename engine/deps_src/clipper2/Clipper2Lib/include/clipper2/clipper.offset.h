@@ -41,9 +41,12 @@ private:
 		Paths64 paths_in;
     std::optional<size_t> lowest_path_idx{};
 		bool is_reversed = false;
+		bool is_prepared = false;
 		JoinType join_type;
 		EndType end_type;
+		void Prepare();
 		Group(const Paths64& _paths, JoinType _join_type, EndType _end_type);
+		Group(Paths64&& _paths, JoinType _join_type, EndType _end_type);
 	};
 
 	int   error_code_ = 0;
@@ -80,6 +83,8 @@ private:
 	void DoRound(const Path64& path, size_t j, size_t k, double angle);
 	void BuildNormals(const Path64& path);
 	void OffsetPolygon(Group& group, const Path64& path);
+	void OffsetCorner(const Path64& path, size_t j, size_t k, size_t next);
+	void OffsetCorners(const Path64& path);
 	void OffsetOpenJoined(Group& group, const Path64& path);
 	void OffsetOpenPath(Group& group, const Path64& path);
 	void OffsetPoint(Group& group, const Path64& path, size_t j, size_t k);
@@ -99,6 +104,7 @@ public:
 	int ErrorCode() const { return error_code_; };
 	void AddPath(const Path64& path, JoinType jt_, EndType et_);
 	void AddPaths(const Paths64& paths, JoinType jt_, EndType et_);
+	void AddPaths(Paths64&& paths, JoinType jt_, EndType et_);
 	void Clear() { groups_.clear(); norms.clear(); };
 	
 	void Execute(double delta, Paths64& sols_64);

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 #include <map>
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 
 namespace Slic3r {
 using LayerPrintSequence = std::pair<std::pair<int, int>, std::vector<int>>;

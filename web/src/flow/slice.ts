@@ -1,7 +1,7 @@
 import { warningKey, type EngineWarning } from '../engine-warnings';
 import { plateSignature } from '../slice-input';
 import { documentGeneration, subscribeHistory } from '../state/history';
-import { IDLE_JOB, getState, setState, subscribeStore, type JobView, type State } from '../state/store';
+import { IDLE_JOB, getState, setState, subscribeStore, type JobView } from '../state/store';
 import { createMachine, useMachine, type Snapshot } from './fsm';
 
 export interface SliceSummary {
@@ -78,19 +78,6 @@ function keep(r: SliceResult) {
   }
 }
 
-const ALWAYS: (keyof State)[] = ['objects', 'projectPlates', 'plateIndex', 'project', 'events', 'records',
-  'printer', 'process', 'filamentEdits', 'wipeTowerPos'];
-const NEVER = new Set<keyof State>(['job', 'tab', 'selected', 'toast', 'toastSeq', 'toastAction', 'toastMs']);
-let watched: (keyof State)[] = ALWAYS;
-let seen: State = getState();
-
-function signature(s = getState()): string {
-  const read = new Set<keyof State>(ALWAYS);
-  const sig = plateSignature(new Proxy(s, { get: (t, k, r) => (read.add(k as keyof State), Reflect.get(t, k, r)) }));
-  watched = [...read].filter((k) => !NEVER.has(k));
-  return sig;
-}
-
 const advance = (ctx: SliceContext, ev: SliceEvent) => {
   const r = (ev as { result: SliceResult }).result;
   return { previous: ctx.result ?? ctx.previous, result: r, error: null };
@@ -136,15 +123,17 @@ let wired = false;
 export function startSliceTracking() {
   if (wired) return;
   wired = true;
-  let generation = documentGeneration();
-  seen = getState();
-  let lastSignature = signature(seen);
+  let generation = documentGeneration(), seen = getState(), refused: string | null = null;
   subscribeHistory(() => {
     if (generation === documentGeneration()) return;
     generation = documentGeneration();
-    lastSignature = signature();
+    refused = null;
     slice.send({ type: 'RESET' });
   });
+  const expected = () => {
+    const { value, context } = slice.get();
+    return value === 'sliced' ? context.result!.signature : value === 'slicing' || value === 'failed' ? context.target : refused;
+  };
   const active = (j: JobView) => (j.state === 'submitting' || j.state === 'running') && !j.calib && !!j.plateSignature;
   subscribeStore(() => {
     const s = getState(), was = seen;
@@ -157,16 +146,17 @@ export function startSliceTracking() {
       else if (s.job.state !== 'done') slice.send({ type: 'CANCEL' });
     }
     if (s.job !== was.job && s.job.state === 'done' && !s.job.calib && s.job.plateSignature &&
-        s.job.id !== slice.get().context.result?.job.id && (s.job.id !== was.job.id || was.job.state !== 'done')) {
+        s.job.id !== slice.get().context.result?.job.id && (s.job.id !== was.job.id || was.job.state !== 'done' || !was.job.plateSignature)) {
       const r: SliceResult = { signature: s.job.plateSignature, job: s.job, summary: summarize(s.job), at: Date.now() };
       keep(r);
-      if (!s.job.stale && r.signature === signature(s)) slice.send({ type: 'RESTORE', result: r });
+      if (!s.job.stale) slice.send({ type: 'RESTORE', result: r });
     }
-    if (watched.some((k) => s[k] !== was[k])) {
-      const sig = signature(s);
-      if (sig !== lastSignature) {
-        lastSignature = sig; slice.send({ type: 'CHANGE' });
-        if (s.job.state === 'failed' && !s.job.id) setState({ job: IDLE_JOB });
+    if (s.job !== was.job && s.job.state === 'failed' && !s.job.id) refused = plateSignature(s);
+    if (s.docRevision !== was.docRevision) {
+      const signature = expected();
+      if (signature !== null && signature !== plateSignature(s)) {
+        refused = null; slice.send({ type: 'CHANGE' });
+        if (s.job.state === 'failed') setState({ job: IDLE_JOB });
       }
     }
   });
@@ -186,8 +176,6 @@ export function useSlice<T>(sel?: (s: SliceSnapshot) => T) {
   return useMachine(slice, sel);
 }
 
-export const currentResult = (): SliceResult | null => slice.get().context.result;
-export const isStale = (s: SliceSnapshot = slice.get()) => !!s.context.result && s.value !== 'sliced';
 export const isFresh = (s: SliceSnapshot = slice.get()) => s.value === 'sliced';
 
 const minus = (a: number | null, b: number | null) => (a == null || b == null ? null : a - b);
@@ -221,6 +209,5 @@ export function whenFresh(f: () => void) {
   waiting = off;
 }
 
-export const annotate = (signature: string, part: Partial<Pick<SliceSummary, 'supportG' | 'layers'>>) => slice.send({ type: 'ANNOTATE', signature, part });
 
-(window as unknown as { __slice: unknown }).__slice = { machine: slice, cache, sliceDiff, signature };
+(window as unknown as { __slice: unknown }).__slice = { machine: slice, cache, sliceDiff, signature: plateSignature };

@@ -6,6 +6,7 @@ add_library(miniz INTERFACE)
 
 add_library(miniz_static STATIC
     miniz.c
+    miniz_crc32.c
     miniz.h
 )
 

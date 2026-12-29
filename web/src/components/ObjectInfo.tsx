@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { getState, setState, useStore, type PlateObject } from '../state/store';
 import { instanceBox, instanceMatrix } from '../plater/geometry';
 import { meshStats, subscribeMeshStats, meshStatsVersion, type MeshStats as Stats } from '../plater/meshStats';
+import { lengthDigits, useUnits, volumeText } from '../units';
 import { Copyable } from './Copyable';
 
 function objectStats(o: PlateObject): Stats {
@@ -19,8 +20,6 @@ function objectStats(o: PlateObject): Stats {
   return total;
 }
 
-const mm = (x: number) => x.toFixed(2);
-const volume = (mm3: number) => (mm3 >= 1000 ? `${(mm3 / 1000).toFixed(2)} cm³` : `${mm3.toFixed(1)} mm³`);
 const idle = (f: () => void) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(f) : setTimeout(f, 50));
 
 export default function ObjectInfo() {
@@ -28,6 +27,7 @@ export default function ObjectInfo() {
   const objects = useStore((s) => s.objects);
   const sel = useStore((s) => s.selected);
   const gizmo = useStore((s) => s.gizmo);
+  const units = useUnits();
   useEffect(() => {
     let stop = false;
     const queue = objects.filter((o) => !o.project?.placeholder && !o.native);
@@ -48,8 +48,8 @@ export default function ObjectInfo() {
   const size = instanceBox(o, inst).getSize(new THREE.Vector3());
   return (
     <div className="object-info" role="status" aria-label="Object info">
-      <span><Copyable value={`${mm(size.x)} × ${mm(size.y)} × ${mm(size.z)} mm`} /></span>
-      <span><Copyable value={volume(st.volume)} /></span>
+      <span><Copyable value={`${lengthDigits(size.x, 2)} × ${lengthDigits(size.y, 2)} × ${lengthDigits(size.z, 2)} ${units}`} /></span>
+      <span><Copyable value={volumeText(st.volume)} /></span>
       <span className="object-info-tris"><Copyable value={`${st.triangles.toLocaleString('en-US')} triangles`} /></span>
       {o.sourceUrl && <a className="notif-link" href={o.sourceUrl} target="_blank" rel="noopener noreferrer" title={o.sourceUrl}>Source URL</a>}
       {st.openEdges > 0 && <span className="object-info-error">

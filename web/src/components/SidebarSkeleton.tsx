@@ -13,7 +13,7 @@ import './settings.css';
 import './picker/picker.css';
 import './menu.css';
 
-const head = (title: string) => <header className="rail-head"><h2 className="rail-title"><span className="rail-fold"><span className="rail-title-text">{title}</span></span></h2></header>;
+const head = (title: string) => <header className="rail-head"><h2 className="rail-title"><span className="rail-fold"><span className="caret"/><span className="rail-title-text">{title}</span></span></h2></header>;
 const printerPicker = (lines: { name: string; sub: string } | null) => lines
   ? <span className="pk-trigger dropdown" aria-hidden="true" style={{ flex: '1 1 0' }}><span className="pk-name">{lines.name}</span><span className="pk-sub">{lines.sub}</span></span>
   : <span className="pk-trigger dropdown skel-block" aria-hidden="true" style={{ flex: '1 1 0' }}><HeldText className="pk-name" text="Printer"/><HeldText className="pk-sub" text="0.4 mm"/></span>;
@@ -30,11 +30,12 @@ const tilesFor = (groups: TileGroup[], live: boolean, note: BootNote | undefined
   </div>
 </>;
 
-function Remembered({ layout, printer, notice }: { layout: RailLayout; printer: ReactNode; notice: ReactNode }) {
+const wideRow = <div className="rail-row rail-row-wide"><Skeleton block height={32}/></div>;
+function Remembered({ layout, printer, slots }: { layout: RailLayout; printer: ReactNode; slots: ReactNode }) {
   return <>{layout.sections.map((section, i) => (
     <section key={i} className="rail-section" style={{ height: section.height, boxSizing: 'border-box', position: 'relative', flex: 'none' }}>
       {section.rows.map((r, k) => <div key={k} style={{ position: 'absolute', left: 0, right: 0, top: r.top, height: r.height }}>
-        {r.head !== undefined ? head(r.head) : r.group === 'printer' && printer ? printer : r.group === 'slots' && notice ? <div className="rail-slots" style={{ marginTop: 0 }}>{notice}</div> : <div className="rail-row" style={{ height: '100%', boxSizing: 'border-box' }}><span/><Skeleton block height={Math.min(32, Math.max(8, r.height - 12))}/><span/></div>}
+        {r.head !== undefined ? head(r.head) : r.group === 'printer' ? printer : r.group === 'slots' ? slots : r.group === 'wide' ? wideRow : r.group === 'panel' ? <SettingsSkeleton/> : <div className="rail-row" style={{ height: '100%', boxSizing: 'border-box' }}><span/><Skeleton block height={Math.min(32, Math.max(8, r.height - 12))}/><span/></div>}
       </div>)}
     </section>))}</>;
 }
@@ -47,6 +48,7 @@ export function SidebarSkeleton() {
   const reported = useStore((s) => s.printerConnections.connections.some((c) => c.printer === printer && c.kind === 'bambu-lan'));
   const boot = bootShape(printer || undefined), bootSlots = boot && (slots === undefined || boot.slots.length === slots) ? boot.slots : undefined;
   const pickerLines = boot?.picker && bootSlots ? printerTrigger(boot.picker) : null, count = slots ?? bootSlots?.length ?? 1;
+  const setup = record ?? (boot?.picker && { model: boot.picker.model, units: Array.from({ length: Math.ceil(count / 4) }, () => ({ nozzle: 0 })), slots: Array.from({ length: count }, (_, i) => ({ id: '', filament: '', tray: `ams${i >> 2}.${i % 4}` })) });
   useLayoutEffect(() => {
     const el = aside.current;
     if (!el) return;
@@ -55,11 +57,12 @@ export function SidebarSkeleton() {
     sizes.observe(el);
     return () => sizes.disconnect();
   }, []);
+  const slotRows = <>{notice && <ProjectNoticeRow notice={noticeOfWire(notice.offer)}/>}{tilesFor(tileGroups(setup, count, count + (record?.mixes?.length ?? 0)), reported || !!bootSlots?.some((b) => b.report), bootSlots?.[0]?.note)}</>;
   const hint = width === null ? null : railLayout(printer, width, slots);
   return <aside ref={aside} className="sidebar" role="status" aria-label="Loading settings" data-layout={hint ? 'remembered' : 'generic'}>
-    {hint ? <Remembered layout={hint} printer={pickerLines && printerRow(live, pickerLines)} notice={notice && <ProjectNoticeRow notice={noticeOfWire(notice.offer)}/>}/> : <>
-      <section className="rail-section">{head('Printer')}{printerRow(live, pickerLines)}<div className="rail-slots">{notice && <ProjectNoticeRow notice={noticeOfWire(notice.offer)}/>}{tilesFor(tileGroups(record, count, count + (record?.mixes?.length ?? 0)), reported || !!bootSlots?.some((b) => b.report), bootSlots?.[0]?.note)}</div></section>
-      <section className="rail-section process-section">{head('Print settings')}<div className="rail-row rail-row-wide"><Skeleton block height={32}/></div><SettingsSkeleton/></section>
+    {hint ? <Remembered layout={hint} printer={printerRow(live, pickerLines)} slots={<div className="rail-slots" style={{ marginTop: 0 }}>{slotRows}</div>}/> : <>
+      <section className="rail-section">{head('Printer')}{printerRow(live, pickerLines)}<div className="rail-slots">{slotRows}</div></section>
+      <section className="rail-section process-section">{head('Print settings')}{wideRow}{wideRow}<SettingsSkeleton/></section>
     </>}
   </aside>;
 }

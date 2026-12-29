@@ -2,6 +2,8 @@ import { appUrl } from '../app-url';
 import * as THREE from 'three';
 import { responseError } from '../api/access';
 import { effectiveConfig, getState, setState, subscribeStore, type State, type WipeTowerEstimate } from '../state/store';
+import { untouchedProject } from '../flow/project';
+import { onLeaveDocument } from '../state/history';
 import { plateSignature } from '../slice-input';
 import { plateForm } from './operations';
 import { postJob } from '../api/blobs';
@@ -52,7 +54,7 @@ async function estimate() {
       const plate = (record?.plates as WipeTowerEstimate[] | undefined)?.[0];
       if (requested === key && record?.schema === 'orca.wipe_tower.v1') {
         const tower = plate && plate.depth > 0 && plate.width > 0 ? plate : null;
-        const at = getState().wipeTowerPos[getState().plateIndex];
+        const at = !untouchedProject() && getState().wipeTowerPos[getState().plateIndex];
         const clamped = tower && at && (Math.abs(at[0] - tower.x) > 0.01 || Math.abs(at[1] - tower.y) > 0.01);
         setState((st) => ({ wipeTower: tower, ...(clamped ? { wipeTowerPos: { ...st.wipeTowerPos, [st.plateIndex]: [round(tower.x), round(tower.y)] } } : {}) }));
       }
@@ -76,6 +78,7 @@ let started = false;
 export function startWipeTower() {
   if (started) return;
   started = true;
+  onLeaveDocument(() => { requested = ''; });
   let last: State | null = null;
   subscribeStore(() => {
     const s = getState();

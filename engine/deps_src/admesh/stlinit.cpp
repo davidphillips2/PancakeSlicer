@@ -25,6 +25,8 @@
 #include <string.h>
 #include <math.h>
 #include <assert.h>
+#include <algorithm>
+#include <vector>
 
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/cstdio.hpp>
@@ -212,6 +214,11 @@ static bool stl_read(stl_file *stl, FILE *fp, int first_facet, bool first, Impor
 
 	uint32_t facets_num = stl->stats.number_of_facets;
 	uint32_t unit = facets_num / LOAD_STL_UNIT_NUM + 1;
+    constexpr uint32_t batch_size = 1024;
+    std::vector<unsigned char> records;
+    if (stl->stats.type == binary)
+        records.resize(std::min(batch_size, facets_num) * SIZEOF_STL_FACET);
+    uint32_t batch_begin = first_facet, batch_end = first_facet;
     for (uint32_t i = first_facet; i < facets_num; ++ i) {
         if ((i % unit) == 0) {
             bool cb_cancel = false;
@@ -224,13 +231,15 @@ static bool stl_read(stl_file *stl, FILE *fp, int first_facet, bool first, Impor
 
   	  	stl_facet facet;
 
-    	if (stl->stats.type == binary) {
-  
-
-      		// Read a single facet from a binary .STL file. We assume little-endian architecture!
-      		if (fread(&facet, 1, SIZEOF_STL_FACET, fp) != SIZEOF_STL_FACET)
-      			return false;
-
+        if (stl->stats.type == binary) {
+            if (i == batch_end) {
+                const uint32_t count = std::min(batch_size, facets_num - i);
+                if (fread(records.data(), SIZEOF_STL_FACET, count, fp) != count)
+                    return false;
+                batch_begin = i;
+                batch_end = i + count;
+            }
+            memcpy(&facet, records.data() + (i - batch_begin) * SIZEOF_STL_FACET, SIZEOF_STL_FACET);
 
 #if BOOST_ENDIAN_BIG_BYTE
       		// Convert the loaded little endian data to big endian.

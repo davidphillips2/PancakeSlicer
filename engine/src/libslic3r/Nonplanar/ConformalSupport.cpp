@@ -75,7 +75,7 @@ HeightField masked(const HeightField &field, const Mask &mask, int pad)
 
 bool conformal_support_configured(const PrintObject &object)
 {
-    if (object.config().nonplanar_mode.value == NonplanarMode::SmoothMorph)
+    if (morph_mode(object.config().nonplanar_mode.value))
         return false;
     return !object.auto_z_contouring() && object.config().nonplanar_mode.value != NonplanarMode::Off &&
            object.config().nonplanar_support_interface.value &&
@@ -600,7 +600,10 @@ void build_conformal_support(PrintObject &object, ConformalResult &result)
         const int band_id = entry.first;
         auto &per_layer = entry.second;
         const bool   skin_band = band_id <= -3;
-        const size_t host      = skin_band ? size_t(-3 - band_id) : result.patches[size_t(band_id)].host_layer;
+        const double top_z     = double(band_range.at(band_id).second) - gap;
+        const size_t reached   = size_t(std::lower_bound(layers.begin() + 1, layers.end(), top_z - EPSILON,
+                                                         [](const Layer *l, double z) { return l->print_z < z; }) - layers.begin());
+        const size_t host      = std::min(reached, skin_band ? size_t(-3 - band_id) : result.patches[size_t(band_id)].host_layer);
         ConformalPatch        patch;
         patch.id           = int(result.patches.size());
         patch.kind         = PatchKind::SupportInterface;
@@ -611,7 +614,7 @@ void build_conformal_support(PrintObject &object, ConformalResult &result)
         patch.surface      = underside;
         patch.base         = planar;
         patch.host_layer   = host;
-        patch.band         = skin_band ? int(host) : std::max(0, result.patches[size_t(band_id)].band);
+        patch.band         = skin_band ? -3 - band_id : std::max(0, result.patches[size_t(band_id)].band);
         patch.z_min        = double(Inf);
         patch.z_max        = double(-Inf);
         Mask fmask(n_nodes, 0);
@@ -650,19 +653,11 @@ void build_conformal_support(PrintObject &object, ConformalResult &result)
         }
         if (patch.z_min > patch.z_max)
             continue;
-        std::vector<int> &after  = layers[patch.host_layer]->conformal_patches_after;
-        if (!skin_band)
-            if (auto it = std::find(after.begin(), after.end(), band_id); it != after.end()) {
-                after.insert(it, patch.id);
-                result.patches.emplace_back(std::move(patch));
-                continue;
-            }
         std::vector<int> &before = layers[patch.host_layer]->conformal_patches_before;
-        before.insert(skin_band ? std::find_if(before.begin(), before.end(), [&result](int id) {
-                                      return result.patches[size_t(id)].kind == PatchKind::Overhang;
-                                  }) :
-                                  std::find(before.begin(), before.end(), band_id),
-                      patch.id);
+        before.insert(std::find_if(before.begin(), before.end(), [&result, &patch](int id) {
+                          const ConformalPatch &other = result.patches[size_t(id)];
+                          return other.kind != PatchKind::SupportInterface || other.z_max > patch.z_max;
+                      }), patch.id);
         result.patches.emplace_back(std::move(patch));
     }
 

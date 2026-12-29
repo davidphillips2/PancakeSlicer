@@ -3,19 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - 'deploy/docker-compose*.yml'
-      - 'deploy/caddy/**'
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE', 'deploy/docker-compose*.yml', 'deploy/caddy/**']
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - 'deploy/docker-compose*.yml'
-      - 'deploy/caddy/**'
+    paths-ignore: ['**/*.md', 'docs/**', 'LICENSE', 'deploy/docker-compose*.yml', 'deploy/caddy/**']
   workflow_dispatch:
 
 permissions:
@@ -28,15 +18,15 @@ concurrency:
 jobs:
   changes:
     name: Changed paths
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
+    permissions: {contents: read, pull-requests: read}
     outputs:
       web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
       server: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.server == 'true' }}
       desktop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.desktop == 'true' }}
-      engine: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.engine == 'true' || steps.filter.outputs.pipeline == 'true' }}
+      engine: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.engine == 'true' }}
+      package: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.package == 'true' }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'push'
@@ -56,10 +46,12 @@ jobs:
               - 'desktop/**'
               - '!**/*.md'
             engine:
-              - 'engine/**'
+              - '{engine/src/**,engine/deps_src/**,engine/deps/**,engine/tests/{CMakeLists.txt,fff_print/**},engine/cmake/**,engine/CMakeLists.txt,engine/version.inc,.github/scripts/build/{deps*,engine*,keys.sh},.github/workflows/release-engine.yml}'
+              - '!engine/tests/fff_print/test_*'
               - '!**/*.md'
-            pipeline:
-              - '{.github/workflows/{ci,release*}.yml,.github/scripts/build/**,desktop/scripts/{stage-ci,bundle-native-notices,compact-profiles}.py,deploy/Dockerfile,deploy/test.sh,server/Dockerfile}'
+            package:
+              - '{engine/resources/**,engine/scripts/qualification/**,.github/workflows/{ci,release,release-platform}.yml,.github/scripts/build/{apt-install.sh,attach.sh,compare*,prebuilt.sh},desktop/scripts/{stage-ci,bundle-native-notices,compact-profiles}.py,deploy/Dockerfile,deploy/test.sh,server/Dockerfile}'
+              - '!**/*.md'
 
   web:
     name: Web (tsc + build)
@@ -69,12 +61,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci --prefix web --no-audit --no-fund
-      - run: npm run build --prefix web
+        with: {node-version: '26', cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: npm ci --prefix web --no-audit --no-fund && npm run build --prefix web
 
   server:
     name: Service (go vet + test)
@@ -84,13 +72,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.2'
-          cache-dependency-path: server/go.sum
+        with: {go-version: '1.27.5', cache-dependency-path: server/go.sum}
       - working-directory: server
-        run: |
-          go vet -mod=vendor ./...
-          go test -mod=vendor -vet=off -count=1 ./...
+        run: go vet -mod=vendor ./... && go test -mod=vendor -vet=off -count=1 ./...
 
   desktop:
     name: Desktop shell (tsc)
@@ -100,20 +84,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - run: npm ci --prefix desktop --ignore-scripts --no-audit --no-fund
-      - run: npm run compile --prefix desktop
+        with: {node-version: '26', cache: npm, cache-dependency-path: desktop/package-lock.json}
+      - run: npm ci --prefix desktop --ignore-scripts --no-audit --no-fund && npm run compile --prefix desktop
 
-  engine:
+  engines:
+    name: Compile (${{ matrix.target }})
+    needs: [changes, web, server, desktop]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.engine == 'true' && needs.web.result != 'failure' && needs.web.result != 'cancelled' && needs.server.result != 'failure' && needs.server.result != 'cancelled' && needs.desktop.result != 'failure' && needs.desktop.result != 'cancelled' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+            '[{"target":"mac-arm64","os":"mac","arch":"arm64","runner":"macos-15"},{"target":"win-x64","os":"win","arch":"x64","runner":"windows-2025"}]' ||
+            '[{"target":"mac-arm64","os":"mac","arch":"arm64","runner":"macos-15"},{"target":"mac-x64","os":"mac","arch":"x64","runner":"macos-15"},{"target":"win-x64","os":"win","arch":"x64","runner":"windows-2025"},{"target":"linux-arm64","os":"linux","arch":"arm64","runner":"ubuntu-24.04-arm"}]') }}
+    uses: ./.github/workflows/release-engine.yml
+    permissions: {contents: write}
+    with: {target: '${{ matrix.target }}', os: '${{ matrix.os }}', arch: '${{ matrix.arch }}', runner: '${{ matrix.runner }}'}
+
+  linux:
     name: Engine, qualification and Docker (Linux)
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
+    needs: [changes, web, server, desktop]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (needs.changes.outputs.engine == 'true' || needs.changes.outputs.package == 'true') && needs.web.result != 'failure' && needs.web.result != 'cancelled' && needs.server.result != 'failure' && needs.server.result != 'cancelled' && needs.desktop.result != 'failure' && needs.desktop.result != 'cancelled' }}
     uses: ./.github/workflows/release.yml
-    permissions:
-      contents: write
-      packages: write
-    with:
-      targets: linux-x64
+    permissions: {contents: write, packages: write, actions: read}
+    with: {targets: linux-x64}

@@ -42,8 +42,34 @@ inline const Point& make_point(const ExtrusionJunction& ej)
     return ej.p;
 }
 
-using LineJunctions      = std::vector<ExtrusionJunction>;
 using ExtrusionJunctions = std::vector<ExtrusionJunction>;
+
+class LineJunctions
+{
+public:
+    LineJunctions() = default;
+    LineJunctions(const ExtrusionJunction *first, size_t count) : m_first(first), m_count(count) {}
+
+    const ExtrusionJunction* begin() const { return m_first; }
+    const ExtrusionJunction* end() const { return m_first + m_count; }
+    size_t                   size() const { return m_count; }
+    bool                     empty() const { return m_count == 0; }
+    const ExtrusionJunction& front() const { return m_first[0]; }
+    const ExtrusionJunction& operator[](size_t i) const { return m_first[i]; }
+
+private:
+    const ExtrusionJunction *m_first = nullptr;
+    size_t                   m_count = 0;
+};
+
+struct StoredJunctions
+{
+    size_t count = 0;
+
+    static size_t      bytes(size_t capacity) { return sizeof(StoredJunctions) + sizeof(ExtrusionJunction) * capacity; }
+    ExtrusionJunction* items() { return reinterpret_cast<ExtrusionJunction*>(this + 1); }
+    LineJunctions      view() { return { this->items(), count }; }
+};
 
 }
 #endif

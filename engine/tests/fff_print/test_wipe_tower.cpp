@@ -22,7 +22,7 @@
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #include "test_helpers.hpp"
 #include "libslic3r/PrintBase.hpp"

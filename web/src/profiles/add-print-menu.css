@@ -1,7 +1,4 @@
-:where(.orca-parity) .orca-menu.add-print { width: min(400px, calc(100vw - 16px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; max-height: min(460px, var(--radix-popover-content-available-height, 460px)); transform-origin: var(--radix-popover-content-transform-origin); }
-:where(.orca-parity) .orca-menu.add-print[data-state=open] { animation: add-print-in 130ms ease-out; }
-@keyframes add-print-in { from { opacity: 0; transform: translateY(-4px); } }
-@media (prefers-reduced-motion: reduce) { :where(.orca-parity) .orca-menu.add-print[data-state=open] { animation: none; } }
+:where(.orca-parity) .orca-menu.add-print { width: min(400px, calc(100vw - 16px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; max-height: min(460px, var(--radix-popover-content-available-height, 460px)); }
 :where(.orca-parity) .add-print-body { display: flex; flex-direction: column; min-height: 0; }
 :where(.orca-parity) .add-print-search { flex: none; margin: 8px 8px 4px; width: auto; }
 :where(.orca-parity) .add-print-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 4px 4px; }

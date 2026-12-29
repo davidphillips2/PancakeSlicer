@@ -1,5 +1,5 @@
 #include "MultiNozzleUtils.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "Config.hpp"
 #include "Utils.hpp"
 #include "ProjectTask.hpp"

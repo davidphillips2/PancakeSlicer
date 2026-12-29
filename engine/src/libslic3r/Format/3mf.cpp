@@ -15,7 +15,7 @@
 #include "libslic3r/SLA/Hollowing.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r_version.h"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #include "3mf.hpp"
 
@@ -304,24 +304,26 @@ bool PrusaFileParser::check_3mf_from_prusa(const std::string filename)
         const std::string model_file       = "3D/3dmodel.model";
         int               model_file_index = mz_zip_reader_locate_file(&archive, model_file.c_str(), nullptr, 0);
         if (model_file_index != -1) {
-            int depth = 0;
-            m_parser  = XML_ParserCreate(nullptr);
-            XML_SetUserData(m_parser, (void *) this);
-            XML_SetElementHandler(m_parser, start_element_handler, nullptr);
-            XML_SetCharacterDataHandler(m_parser, characters_handler);
-
             mz_zip_archive_file_stat stat;
             if (!mz_zip_reader_file_stat(&archive, model_file_index, &stat)) goto EXIT;
             if (stat.m_uncomp_size > static_cast<mz_uint64>(std::numeric_limits<int>::max())) goto EXIT;
 
-            const int xml_size = static_cast<int>(stat.m_uncomp_size);
-            void *parser_buffer = XML_GetBuffer(m_parser, xml_size);
-            if (parser_buffer == nullptr) goto EXIT;
+            m_model_text.resize(size_t(stat.m_uncomp_size));
+            if (!extract_zip_entry_to_mem(&archive, stat, m_model_text.data(), m_model_text.size())) {
+                m_model_text.clear();
+                goto EXIT;
+            }
 
-            mz_bool res = mz_zip_reader_extract_file_to_mem(&archive, stat.m_filename, parser_buffer, static_cast<size_t>(xml_size), 0);
-            if (res == 0) goto EXIT;
+            const bool single_byte = m_model_text.substr(0, 4).find_first_of(std::string_view("\0\xFE\xFF", 3)) == std::string::npos;
+            if (single_byte && m_model_text.find("PrusaSlicer") == std::string::npos) goto EXIT;
 
-            XML_ParseBuffer(m_parser, xml_size, 1);
+            m_parser = XML_ParserCreate(nullptr);
+            XML_SetUserData(m_parser, (void *) this);
+            XML_SetElementHandler(m_parser, start_element_handler, nullptr);
+            XML_SetCharacterDataHandler(m_parser, characters_handler);
+            XML_Parse(m_parser, m_model_text.data(), static_cast<int>(m_model_text.size()), 1);
+            XML_ParserFree(m_parser);
+            m_parser = nullptr;
         }
     }
 

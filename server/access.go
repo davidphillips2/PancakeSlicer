@@ -76,7 +76,7 @@ func originAllowed(origin string, allowed []string) bool {
 }
 
 func (s *Server) sameOrigin(r *http.Request) bool {
-	return sameOrigin(r, s.cfg.AllowedHosts)
+	return sameOrigin(r, s.cfg.live().AllowedHosts)
 }
 
 func sameOrigin(r *http.Request, allowed []string) bool {
@@ -100,7 +100,7 @@ func sameOrigin(r *http.Request, allowed []string) bool {
 
 func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	if !originAllowed(origin, s.cfg.AllowedHosts) {
+	if !originAllowed(origin, s.cfg.live().AllowedHosts) {
 		return false
 	}
 	w.Header().Add("Vary", "Origin")
@@ -204,8 +204,10 @@ func allowedHost(raw string, allowed []string) bool {
 	return false
 }
 
-func (s *Server) trustedPeer(r *http.Request) bool {
-	if len(s.cfg.TrustedProxies) == 0 {
+func (s *Server) trustedPeer(r *http.Request) bool { return s.cfg.live().trustsPeer(r) }
+
+func (c *Config) trustsPeer(r *http.Request) bool {
+	if len(c.TrustedProxies) == 0 {
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -213,21 +215,25 @@ func (s *Server) trustedPeer(r *http.Request) bool {
 		host = r.RemoteAddr
 	}
 	peer, err := netip.ParseAddr(host)
-	return err == nil && s.trusted(peer.Unmap())
+	return err == nil && c.trusts(peer.Unmap())
 }
 
 func (s *Server) hostAllowed(r *http.Request, loopbackListen bool) bool {
-	if s.trustedPeer(r) {
-		if len(s.cfg.AllowedHosts) == 0 {
+	return s.hostAllowedUnder(s.cfg.live(), r, loopbackListen)
+}
+
+func (s *Server) hostAllowedUnder(c *Config, r *http.Request, loopbackListen bool) bool {
+	if c.trustsPeer(r) {
+		if len(c.AllowedHosts) == 0 {
 			return true
 		}
-		return r.Host != "" && (loopbackHost(r.Host) || ipLiteralHost(r.Host) || allowedHost(r.Host, s.cfg.AllowedHosts))
+		return r.Host != "" && (loopbackHost(r.Host) || ipLiteralHost(r.Host) || allowedHost(r.Host, c.AllowedHosts))
 	}
 	if loopbackListen {
-		return r.Host != "" && (loopbackHost(r.Host) || allowedHost(r.Host, s.cfg.AllowedHosts))
+		return r.Host != "" && (loopbackHost(r.Host) || allowedHost(r.Host, c.AllowedHosts))
 	}
-	if !s.tokens.required() || len(s.cfg.AllowedHosts) > 0 {
-		return r.Host != "" && (loopbackHost(r.Host) || ipLiteralHost(r.Host) || allowedHost(r.Host, s.cfg.AllowedHosts))
+	if !s.tokens.required() || len(c.AllowedHosts) > 0 {
+		return r.Host != "" && (loopbackHost(r.Host) || ipLiteralHost(r.Host) || allowedHost(r.Host, c.AllowedHosts))
 	}
 	return true
 }
@@ -247,6 +253,7 @@ func (s *Server) saveAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	client := s.clientIP(r)
 	s.tokens.mu.Lock()
 	err := s.tokens.loadLocked()
 	var token *Token
@@ -259,9 +266,15 @@ func (s *Server) saveAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if token == nil {
+		if s.tokens.throttled(client) {
+			fail(w, 429, "access_token_throttled")
+			return
+		}
+		s.tokens.authFailed(client)
 		fail(w, 401, "access_token_wrong")
 		return
 	}
+	s.tokens.authSucceeded(client)
 	secret, err := s.tokens.startSession(token)
 	if err != nil {
 		fail(w, 503, "http_internal", "Oops! Couldn't save that session.")
@@ -320,7 +333,10 @@ func scopePath(r *http.Request) (string, bool) {
 
 func routeScope(r *http.Request) string {
 	path, ok := scopePath(r)
-	if !ok {
+	if !ok || path == "/api/logs" || path == "/api/backup" {
+		return "admin"
+	}
+	if rest, ok := strings.CutPrefix(path, "/api/printer-connections/"); ok && strings.HasSuffix(rest, "/credentials") {
 		return "admin"
 	}
 	switch path {
@@ -339,14 +355,14 @@ func routeScope(r *http.Request) string {
 	switch path {
 	case "/api/resolve", "/api/slot-offer", "/api/library/import", "/api/library/import/resolve", "/api/library/export":
 		return "read"
-	case "/api/jobs", "/api/blobs", "/api/patch-preview", "/api/top-surfaces", "/api/top-surfaces/plan", "/api/imports/url":
+	case "/api/jobs", "/api/blobs", "/api/patch-preview", "/api/top-surfaces", "/api/top-surfaces/plan", "/api/stress/inspect", "/api/stress/preview", "/api/stress/orient", "/api/imports/url":
 		return "slice"
 	}
 	if strings.HasPrefix(path, "/api/blobs/") {
 		return "slice"
 	}
 	switch path {
-	case "/api/preferences", "/api/session", "/api/folders":
+	case "/api/preferences", "/api/session", "/api/folders", "/api/workspace":
 		return "slice"
 	}
 	for _, prefix := range []string{"/api/projects/", "/api/drafts/", "/api/project-leases/", "/api/assets/", "/api/folders/"} {
@@ -358,19 +374,24 @@ func routeScope(r *http.Request) string {
 		if strings.Contains(strings.TrimPrefix(path, "/api/jobs/"), "/send") {
 			return "print"
 		}
+		if strings.HasSuffix(path, "/wait") {
+			return "read"
+		}
 		return "slice"
 	}
 	if strings.HasPrefix(path, "/api/versions/") && (strings.HasSuffix(path, "/seal") || strings.HasSuffix(path, "/slice") || strings.HasSuffix(path, "/open-slice")) {
 		return "slice"
 	}
-	if strings.HasPrefix(path, "/api/printer-slots/") {
-		return "print"
+	for _, prefix := range []string{"/api/printer-slots/", "/api/print-queue/", "/api/prints/"} {
+		if strings.HasPrefix(path, prefix) || path+"/" == prefix {
+			return "print"
+		}
 	}
 	if r.Method == "POST" && strings.HasPrefix(path, "/api/printer-connections/") {
 		id, action, ok := strings.Cut(strings.TrimPrefix(path, "/api/printer-connections/"), "/")
 		if ok && id != "" {
 			switch action {
-			case "control", "device", "tray", "unload", "ams", "files":
+			case "control", "device", "skip", "macro", "tray", "unload", "load", "tag", "dry", "ams", "files", "gcode":
 				return "print"
 			}
 		}
@@ -378,7 +399,7 @@ func routeScope(r *http.Request) string {
 	return "admin"
 }
 
-func (s *Server) tokenRoutes(mux *http.ServeMux) {
+func (s *Server) tokenRoutes(mux router) {
 	mux.HandleFunc("GET /api/tokens", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		list, err := s.tokens.list()
@@ -396,7 +417,7 @@ func (s *Server) tokenRoutes(mux *http.ServeMux) {
 			return
 		}
 		actor := s.tokens.identify(r)
-		if actor == nil && !s.tokens.required() && (!loopbackPeer(r) || !loopbackHost(r.Host) || forwarded(r) || !loopbackHost(s.clientIP(r))) {
+		if actor == nil && !s.tokens.required() && !s.directLocal(r) {
 			fail(w, 403, "first_token_local")
 			return
 		}

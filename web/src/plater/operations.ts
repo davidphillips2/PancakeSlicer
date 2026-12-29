@@ -4,11 +4,12 @@ import { arrangeSettings } from './arrangeSettings';
 import { appendLibrary, firstLayer, plateSignature } from '../slice-input';
 import { jobValue } from '../options';
 import { responseError } from '../api/access';
-import { getState, newId, setState, toast, type Instance, type PlateObject, type State, type Volume } from '../state/store';
+import { getState, newId, selectedObjectIds, setState, toast, type Instance, type PlateObject, type State, type Volume } from '../state/store';
 import { listedPlates } from './plates';
 import { undoable } from '../state/history';
 import { bakeStl, centred, instanceBox, instanceMatrix, loadMesh, objectMatrix, plateJson, request } from './geometry';
 import { axisAngle, withRotation } from './rotation';
+import { carryPaint } from './paint';
 import { attachFiles, postJob, type SliceInput } from '../api/blobs';
 
 let busy = false;
@@ -67,7 +68,8 @@ async function splitObject(o: PlateObject): Promise<PlateObject[]> {
       const c = box.getCenter(new Vector3());
       return { ...i, id: newId(), x: c.x, y: c.y, z: 0 };
     });
-    result.push({ ...o, id: newId(), name, source, geometry, simplification: undefined, rotX: 0, rotY: 0, scale: [1, 1, 1], instances, settings: { ...o.settings } });
+    result.push({ ...o, id: newId(), name, source, geometry, simplification: undefined, rotX: 0, rotY: 0, scale: [1, 1, 1], instances, settings: { ...o.settings },
+      paint: carryPaint(o, geometry, objectMatrix(o).invert().multiply(new Matrix4().makeTranslation(...centre.toArray()))) });
   }
   return result;
 }
@@ -88,9 +90,10 @@ async function splitParts(o: PlateObject): Promise<PlateObject[]> {
   const volumes: Volume[] = pieces.slice(1).map((g, k) => {
     const [geometry, back] = centred(g);
     return { id: newId(), name: `${base}_${k + 2}`, type: 'part', geometry,
-      matrix: new Matrix4().makeTranslation(...centre(g).sub(c0).toArray()).multiply(back).elements, extruder: 0, settings: {} };
+      matrix: new Matrix4().makeTranslation(...centre(g).sub(c0).toArray()).multiply(back).elements, extruder: 0, settings: {},
+      paint: carryPaint(o, geometry, new Matrix4().makeTranslation(...centre(g).toArray()).multiply(back)) };
   });
-  const next: PlateObject = { ...o, geometry: pieces[0], source: files[0], simplification: undefined, volumes, paint: undefined };
+  const next: PlateObject = { ...o, geometry: pieces[0], source: files[0], simplification: undefined, volumes, paint: carryPaint(o, pieces[0], new Matrix4().makeTranslation(...c0.toArray())) };
   return [{ ...next, instances: o.instances.map((i) => {
     const before = c0.clone().applyMatrix4(instanceMatrix(o, i)), after = new Vector3().applyMatrix4(instanceMatrix(next, i));
     return { ...i, x: i.x + before.x - after.x, y: i.y + before.y - after.y, z: (i.z ?? 0) + before.z - after.z };
@@ -102,7 +105,8 @@ export async function run(operation: 'orient' | 'split' | 'split-parts', all: bo
   if (busy || s.project || s.tab !== 'prepare') return;
   const plateWide = operation === 'orient' && (all || !s.selected);
   if (plateWide && s.projectPlates.find((p) => p.index === s.plateIndex)?.locked) return toast('plate_locked');
-  const objects = plateWide ? s.objects : s.objects.filter((o) => o.id === s.selected?.object);
+  const picked = operation === 'orient' ? new Set(selectedObjectIds(s)) : new Set([s.selected?.object]);
+  const objects = plateWide ? s.objects : s.objects.filter((o) => picked.has(o.id));
   if (!objects.length) return;
   busy = true;
   const signature = plateSignature(s);
@@ -118,8 +122,12 @@ export async function run(operation: 'orient' | 'split' | 'split-parts', all: bo
     }
     if (signature !== plateSignature(getState())) throw new Error('The plate changed while that tool was running. Give it another try!');
     const next = s.objects.flatMap((o) => replacements.get(o.id) ?? [o]);
+    if (operation === 'orient') {
+      if (next.every((o, i) => o === s.objects[i])) return toast('already_best_orientation', { n: objects.length });
+      return undoable('Orient', () => setState({ objects: next, toast: null }));
+    }
     const first = replacements.get(objects[0].id)![0];
-    undoable(operation === 'orient' ? 'Orient' : operation === 'split' ? 'Split to Objects' : 'Split to Parts',
+    undoable(operation === 'split' ? 'Split to Objects' : 'Split to Parts',
       () => setState({ objects: next, selected: { object: first.id, instance: first.instances[0].id }, toast: null }));
   } catch (error) {
     created.forEach((o) => o.geometry.dispose());

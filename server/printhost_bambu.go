@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -14,7 +15,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -26,7 +29,120 @@ import (
 
 const bambuUser = "bblp"
 
-func sendBambu(ctx context.Context, u *upload) (string, error) {
+type bambuDriver struct{ baseDriver }
+
+func (bambuDriver) capabilities() printerCapabilities {
+	return printerCapabilities{label: "Bambu Lab (LAN)", output: "gcode.3mf", needsSecret: true, accessCode: true, noWebUI: true,
+		pinned: true, keepsModel: true, keepsCard: true, bedLeveling: true, ams: true, skipObjects: true}
+}
+
+func (bambuDriver) address(edit *connectionEdit, sp *storedPrinter) (*url.URL, error) {
+	sp.Host, sp.Serial = edit.Host, edit.Serial
+	return hostAddress(edit.Host, "8883"), nil
+}
+
+func (bambuDriver) validate(p *PrinterConfig, resources, dataDir string) error {
+	if err := validateHost(p); err != nil {
+		return err
+	}
+	if !bambuSerial.MatchString(p.Serial) {
+		return errors.New("Pop in your printer's serial number here.")
+	}
+	if p.URL != "" {
+		return errors.New("Bambu Lab printers want the Host IP field instead of a URL.")
+	}
+	if p.TLS == "" {
+		p.TLS = "bambu-ca"
+	}
+	if p.TLS == "system" {
+		return errors.New("Bambu Lab printers use Bambu-signed certs — set TLS mode to bambu-ca or pin.")
+	}
+	if p.TLS == "bambu-ca" || p.TLS == "tofu" {
+		path, pem, err := bambuCert(resources, dataDir)
+		if err != nil {
+			return fmt.Errorf("tls bambu-ca needs cert/printer.cer in the data dir or engine resources: %w", err)
+		}
+		p.bambuRoots = x509.NewCertPool()
+		if !p.bambuRoots.AppendCertsFromPEM(pem) {
+			return errors.New(path + " holds no certificates")
+		}
+	}
+	return nil
+}
+
+func (bambuDriver) control(ctx context.Context, s *Server, p *PrinterConfig, secret, action string) (*commandResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlWait)
+	defer cancel()
+	if action == "clear_error" {
+		st, ok := s.sends.hub.current(p.Printer)
+		if !ok || !st.Online || st.ErrorCode == 0 {
+			return nil, errors.New("The printer isn't showing an error to clear.")
+		}
+		result := s.runBambuCommand(ctx, p, secret, bambuCommand{scope: "print", body: map[string]any{"command": "clean_print_error", "subtask_id": st.subtask, "print_error": st.ErrorCode},
+			codes: "control", what: "clearing the error", judge: shownBy(func(now PrinterStatus) bool { return now.Online && now.ErrorCode != st.ErrorCode })})
+		return &result, nil
+	}
+	shows := map[string]func(PrinterStatus) bool{
+		"pause":  func(st PrinterStatus) bool { return st.State == "paused" },
+		"resume": func(st PrinterStatus) bool { return st.State == "printing" },
+		"stop": func(st PrinterStatus) bool {
+			return st.State != "printing" && st.State != "paused" && st.State != "busy"
+		},
+	}[action]
+	result := s.runBambuCommand(ctx, p, secret, bambuCommand{scope: "print", body: map[string]any{"command": action, "param": ""},
+		codes: "control", what: "the " + action, judge: shownBy(shows)})
+	return &result, nil
+}
+
+func (bambuDriver) controlDevice(ctx context.Context, s *Server, p *PrinterConfig, secret string, in bambuControlRequest, st PrinterStatus) (*commandResult, error) {
+	scope, command, err := bambuDeviceCommand(st, in)
+	if err != nil {
+		return nil, err
+	}
+	result := s.runBambuCommand(ctx, p, secret, bambuCommand{scope: scope, body: command, codes: "control", what: "the " + in.Control + " change",
+		judge: shownBy(in.shownBy)})
+	return &result, nil
+}
+
+func (bambuDriver) skip(ctx context.Context, s *Server, p *PrinterConfig, secret string, ids []string) (*commandResult, error) {
+	body, err := bambuSkipCommand(ids)
+	if err != nil {
+		return nil, err
+	}
+	result := s.runBambuCommand(ctx, p, secret, bambuCommand{scope: "print", body: body, codes: "control", what: "the skip",
+		judge: shownBy(func(st PrinterStatus) bool { return st.skipped(ids) })})
+	return &result, nil
+}
+
+func (bambuDriver) cameras(_ context.Context, p *PrinterConfig) (cameraList, error) {
+	list, format := cameraList{}, "mjpeg"
+	model := strings.ToUpper(p.model)
+	if model == "" && len(p.Serial) >= 3 {
+		model = strings.ToUpper(bambuModel("", p.Serial[:3]))
+	}
+	switch {
+	case strings.Contains(model, "A1"), strings.Contains(model, "P1"):
+	case strings.Contains(model, "X1"), strings.Contains(model, "H2"), strings.Contains(model, "P2"):
+		format = "mp4"
+	default:
+		return list, nil
+	}
+	list.add(p, "Chamber camera", format, "")
+	return list, nil
+}
+
+func (bambuDriver) stream(ctx context.Context, p *PrinterConfig, camera cameraSource, tap cameraTap) error {
+	secret, err := p.secret()
+	if err != nil {
+		return err
+	}
+	if camera.Format == "mp4" {
+		return rtspCamera(ctx, p, secret, tap)
+	}
+	return jpegCamera(ctx, p, secret, tap)
+}
+
+func (bambuDriver) send(ctx context.Context, u *upload) (string, error) {
 	p := u.printer
 	if strings.ContainsAny(u.filename, "\r\n/") {
 		return "", errors.New("That file name contains characters that can't be sent over FTP.")
@@ -34,7 +150,7 @@ func sendBambu(ctx context.Context, u *upload) (string, error) {
 	plate, digest := "", md5.New()
 	if !strings.HasSuffix(strings.ToLower(u.filename), ".gcode") || u.start {
 		var err error
-		if plate, err = packagePlate(u.file); err != nil {
+		if plate, err = packagePlate(u.file, u.size); err != nil {
 			return "", err
 		}
 		if _, err := io.Copy(digest, u.file); err != nil {
@@ -63,12 +179,8 @@ func sendBambu(ctx context.Context, u *upload) (string, error) {
 
 var plateEntry = regexp.MustCompile(`^Metadata/plate_[0-9]+\.gcode$`)
 
-func packagePlate(f *os.File) (string, error) {
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	z, err := zip.NewReader(f, st.Size())
+func packagePlate(f io.ReaderAt, size int64) (string, error) {
+	z, err := zip.NewReader(f, size)
 	if err != nil {
 		return "", errors.New("The exported file isn't a valid .gcode.3mf package.")
 	}
@@ -97,7 +209,7 @@ func (c *printerTLSConn) Close() error {
 func dialTLS(ctx context.Context, host string, port int, config *tls.Config) (*printerTLSConn, error) {
 	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	raw, err := printerDialer().DialContext(dctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		if cause := context.Cause(ctx); cause != nil {
 			return nil, cause
@@ -290,7 +402,7 @@ func (c *ftpConn) upload(ctx context.Context, host string, config *tls.Config, u
 		return errHostRefused
 	}
 	step = "data connection"
-	raw, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	raw, err := printerDialer().DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
 		return err
 	}
@@ -460,7 +572,7 @@ func mqttProjectFile(ctx context.Context, u *upload, plate, md5sum string) (stri
 	for start.state == StartSending {
 		kind, body, err := mqttRead(r)
 		if err != nil {
-			if os.IsTimeout(err) && ctx.Err() == nil {
+			if ctx.Err() == nil {
 				start.to(StartUnconfirmed, nil)
 			} else {
 				start.to(StartFailed, err)
@@ -479,13 +591,15 @@ func mqttProjectFile(ctx context.Context, u *upload, plate, md5sum string) (stri
 				GcodeFile string `json:"gcode_file"`
 			} `json:"print"`
 		}
-		if json.Unmarshal(payload, &message) != nil {
+		if decodeLoose(payload, &message) != nil {
 			continue
 		}
 		m := message.Print
 		switch {
-		case m.Command == "project_file" && m.Sequence == sequence && m.ErrCode == 0 && strings.EqualFold(m.Result, "success"):
-			start.to(StartAccepted, nil)
+		case m.Command == "project_file" && m.Sequence == sequence && !m.refused():
+			if m.Result != "" {
+				start.to(StartAccepted, nil)
+			}
 		case m.Command == "project_file" && m.Sequence == sequence:
 			reason := cmpOr(m.Reason, m.Result)
 			if refusedForAuth(m.Result, m.Reason, m.ErrCode) {
@@ -503,8 +617,7 @@ func mqttProjectFile(ctx context.Context, u *upload, plate, md5sum string) (stri
 		u.outcome = "printing"
 		return u.placed() + " and started printing.", nil
 	case StartUnconfirmed:
-		u.outcome = "unconfirmed"
-		return u.placed() + ", though " + p.Name + " hasn't said it started printing yet—check its screen before sending again.", nil
+		return u.unconfirmed(), nil
 	}
 	return fail(start.err)
 }
@@ -599,7 +712,7 @@ type PrinterTest struct {
 	Model   string `json:"model,omitempty"`
 }
 
-func testBambu(ctx context.Context, p *PrinterConfig, secret string) PrinterTest {
+func (bambuDriver) test(ctx context.Context, p *PrinterConfig, secret string) PrinterTest {
 	failed := func(err error) PrinterTest {
 		var c *connError
 		if errors.As(err, &c) {
@@ -623,14 +736,8 @@ func testBambu(ctx context.Context, p *PrinterConfig, secret string) PrinterTest
 			break
 		}
 		var message struct {
-			Print struct {
-				Command  string `json:"command"`
-				Sequence string `json:"sequence_id"`
-				Result   string `json:"result"`
-				Reason   string `json:"reason"`
-				ErrCode  int    `json:"err_code"`
-			} `json:"print"`
-			Info struct {
+			Print bambuEcho `json:"print"`
+			Info  struct {
 				Command string `json:"command"`
 				Module  []struct {
 					Product string `json:"product_name"`
@@ -638,7 +745,7 @@ func testBambu(ctx context.Context, p *PrinterConfig, secret string) PrinterTest
 				} `json:"module"`
 			} `json:"info"`
 		}
-		if json.Unmarshal(mqttPayload(kind, body), &message) != nil {
+		if decodeLoose(mqttPayload(kind, body), &message) != nil {
 			continue
 		}
 		if m := message.Print; m.Command == "gcode_line" && m.Sequence == sequence {
@@ -710,16 +817,22 @@ type AMSTray struct {
 	FilamentID string `json:"filament_id,omitempty"`
 	Spool      string `json:"spool,omitempty"`
 	Remaining  *int   `json:"remaining,omitempty"`
+	GramsLeft  *int   `json:"grams_left,omitempty" doc:"Only for spools with a tag"`
 	Active     bool   `json:"active,omitempty"`
+
+	low, high int
 }
 
 type bambuExternalTray struct {
-	ID        string `json:"id"`
-	Type      string `json:"tray_type"`
-	Color     string `json:"tray_color"`
-	Idx       string `json:"tray_info_idx"`
-	UUID      string `json:"tray_uuid"`
-	Remaining *int   `json:"remain"`
+	ID        string          `json:"id"`
+	Type      string          `json:"tray_type"`
+	Color     string          `json:"tray_color"`
+	Idx       string          `json:"tray_info_idx"`
+	UUID      string          `json:"tray_uuid"`
+	Remaining *int            `json:"remain"`
+	Low       int             `json:"nozzle_temp_min"`
+	High      int             `json:"nozzle_temp_max"`
+	Weight    json.RawMessage `json:"tray_weight"`
 }
 
 func spoolID(uuid string) string {
@@ -727,6 +840,14 @@ func spoolID(uuid string) string {
 		return ""
 	}
 	return uuid
+}
+
+func gramsLeft(uuid string, weight json.RawMessage, remaining *int) *int {
+	full := bambuNumber(weight)
+	if full == nil || *full <= 0 || remaining == nil || *remaining < 0 || spoolID(uuid) == "" {
+		return nil
+	}
+	return ptr(int(*full) * *remaining / 100)
 }
 
 type bambuReport struct {
@@ -765,29 +886,57 @@ type bambuReport struct {
 	AuxFan              json.RawMessage `json:"big_fan1_speed"`
 	ChamberFan          json.RawMessage `json:"big_fan2_speed"`
 	Subtask             string          `json:"subtask_name"`
+	SubtaskID           string          `json:"subtask_id"`
 	Error               int64           `json:"print_error"`
 	AMS                 *struct {
-		TrayNow json.RawMessage `json:"tray_now"`
-		AMS     []struct {
-			ID   string `json:"id"`
-			Info string `json:"info"`
-			Tray []struct {
-				Remaining *int   `json:"remain"`
-				ID        string `json:"id"`
-				Type      string `json:"tray_type"`
-				Color     string `json:"tray_color"`
-				Name      string `json:"tray_sub_brands"`
-				Idx       string `json:"tray_info_idx"`
-				UUID      string `json:"tray_uuid"`
+		TrayNow     json.RawMessage `json:"tray_now"`
+		ReadInsert  *bool           `json:"insert_flag"`
+		ReadStartup *bool           `json:"power_on_flag"`
+		Remaining   *bool           `json:"calibrate_remain_flag"`
+		AMS         []struct {
+			ID          string          `json:"id"`
+			Info        string          `json:"info"`
+			HumidityRaw json.RawMessage `json:"humidity_raw"`
+			Temp        json.RawMessage `json:"temp"`
+			DryTime     json.RawMessage `json:"dry_time"`
+			Tray        []struct {
+				Remaining *int            `json:"remain"`
+				Weight    json.RawMessage `json:"tray_weight"`
+				ID        string          `json:"id"`
+				Type      string          `json:"tray_type"`
+				Color     string          `json:"tray_color"`
+				Name      string          `json:"tray_sub_brands"`
+				Idx       string          `json:"tray_info_idx"`
+				UUID      string          `json:"tray_uuid"`
+				Low       int             `json:"nozzle_temp_min"`
+				High      int             `json:"nozzle_temp_max"`
 			} `json:"tray"`
 		} `json:"ams"`
 	} `json:"ams"`
+	Functions          string     `json:"fun"`
+	Functions2         string     `json:"fun2"`
+	Config             *string    `json:"cfg"`
+	Aux                *string    `json:"aux"`
+	Stat               *string    `json:"stat"`
+	HomeFlag           *int64     `json:"home_flag"`
+	RefillSupported    *bool      `json:"support_filament_backup"`
+	RemainingSupported *bool      `json:"support_update_remain"`
+	RecoverySupported  *bool      `json:"support_auto_recovery_step_loss"`
+	SoundSupported     *bool      `json:"support_prompt_sound"`
+	TangleSupported    *bool      `json:"support_filament_tangle_detect"`
+	Xcam               *bambuXcam `json:"xcam"`
+	Camera             *struct {
+		Record string `json:"ipcam_record"`
+	} `json:"ipcam"`
+	Skipped       []json.RawMessage   `json:"s_obj"`
 	External      *bambuExternalTray  `json:"vt_tray"`
 	ExternalSlots []bambuExternalTray `json:"vir_slot"`
 }
 
+func (b *bambuReport) unitsReported() bool { return b.AMS != nil && b.AMS.AMS != nil }
+
 func (b *bambuReport) trays() []AMSTray {
-	if b.AMS == nil && b.External == nil && b.ExternalSlots == nil {
+	if !b.unitsReported() && b.External == nil && b.ExternalSlots == nil {
 		return nil
 	}
 	color := func(c string) string {
@@ -825,7 +974,7 @@ func (b *bambuReport) trays() []AMSTray {
 				if kind == "ams-lite-mixed" {
 					id = 24 + slot
 				}
-				trays = append(trays, AMSTray{ID: id, AMS: a, Slot: slot, Kind: kind, Extruder: extruder, Remaining: t.Remaining, Active: b.activeTray(a, slot, false), Type: t.Type, Color: color(t.Color), Name: t.Name, FilamentID: t.Idx, Spool: spoolID(t.UUID)})
+				trays = append(trays, AMSTray{ID: id, AMS: a, Slot: slot, Kind: kind, Extruder: extruder, Remaining: t.Remaining, GramsLeft: gramsLeft(t.UUID, t.Weight, t.Remaining), Active: b.activeTray(a, slot, false), Type: t.Type, Color: color(t.Color), Name: t.Name, FilamentID: t.Idx, Spool: spoolID(t.UUID), low: t.Low, high: t.High})
 			}
 		}
 	}
@@ -842,7 +991,7 @@ func (b *bambuReport) trays() []AMSTray {
 		if len(externals) > 1 {
 			extruder = ptr(1 - (255 - id))
 		}
-		trays = append(trays, AMSTray{ID: id, AMS: id, Slot: 0, Kind: "external", Active: b.activeTray(id, 0, true), Extruder: extruder, Remaining: e.Remaining, Type: e.Type, Color: color(e.Color), FilamentID: e.Idx, Spool: spoolID(e.UUID)})
+		trays = append(trays, AMSTray{ID: id, AMS: id, Slot: 0, Kind: "external", Active: b.activeTray(id, 0, true), Extruder: extruder, Remaining: e.Remaining, GramsLeft: gramsLeft(e.UUID, e.Weight, e.Remaining), Type: e.Type, Color: color(e.Color), FilamentID: e.Idx, Spool: spoolID(e.UUID), low: e.Low, high: e.High})
 	}
 	return trays
 }
@@ -877,12 +1026,27 @@ func (b *bambuReport) status() PrinterStatus {
 	}
 	if b.Error != 0 && b.Error != bambuCancelled {
 		st.Messages = append(st.Messages, PrinterMessage{Code: fmt.Sprintf("%08X", b.Error)})
+		st.ErrorCode, st.subtask = int(b.Error), b.SubtaskID
 	}
 	st.Messages = describeHMS(st.Messages)
 	st.State = map[string]string{"IDLE": "idle", "PREPARE": "busy", "SLICING": "busy", "RUNNING": "printing", "PAUSE": "paused", "FINISH": "finished", "FAILED": "failed"}[b.State]
 	if st.State == "" {
 		st.State = "busy"
 	}
+	if st.inPrint() {
+		for _, raw := range b.Skipped {
+			if id := bambuNumber(raw); id != nil && *id > 0 {
+				st.SkippedObjects = append(st.SkippedObjects, strconv.Itoa(int(*id)))
+			}
+		}
+	}
+	if functions, err := strconv.ParseUint(strings.TrimPrefix(b.Functions, "0x"), 16, 64); err == nil {
+		st.cannotSkip = functions>>49&1 == 0
+	}
+	st.AMS, st.AMSSettings = b.amsUnits(st.Trays, st.inPrint()), b.amsSettings()
+	st.Options, st.failureLevel = b.options()
+	st.bambuNew = b.newProtocol()
+	st.bambuNewAMS = b.Flag3 != nil && *b.Flag3>>9&1 == 1
 	if b.Percent != nil && (st.State == "printing" || st.State == "paused" || st.State == "busy") {
 		st.Progress = ptr(*b.Percent / 100)
 	}
@@ -917,8 +1081,37 @@ func mergeReport(into, delta map[string]any) {
 				continue
 			}
 		}
+		if units, ok := v.([]any); ok && k == "ams" {
+			mergeUnits(into[k], units)
+		}
 		into[k] = v
 	}
+}
+
+func mergeUnits(into any, delta []any) {
+	known, _ := into.([]any)
+	for i, v := range delta {
+		unit, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, k := range known {
+			if old, ok := k.(map[string]any); ok && fmt.Sprint(old["id"]) == fmt.Sprint(unit["id"]) {
+				merged := maps.Clone(old)
+				maps.Copy(merged, unit)
+				delta[i] = merged
+			}
+		}
+	}
+}
+
+func unitsCarryTrays(print map[string]any) bool {
+	ams, _ := print["ams"].(map[string]any)
+	units, ok := ams["ams"].([]any)
+	return ok && !slices.ContainsFunc(units, func(v any) bool {
+		unit, _ := v.(map[string]any)
+		return unit["tray"] == nil
+	})
 }
 
 func amsBambu(ctx context.Context, p *PrinterConfig, secret string) ([]AMSTray, error) {
@@ -932,24 +1125,35 @@ func amsBambu(ctx context.Context, p *PrinterConfig, secret string) ([]AMSTray, 
 		return nil, err
 	}
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var partial []AMSTray
 	for {
 		kind, body, err := mqttRead(r)
 		if err != nil {
+			if partial != nil && os.IsTimeout(err) {
+				return partial, nil
+			}
 			return nil, fmt.Errorf("Couldn't read AMS status from the printer: %w", err)
 		}
 		var message struct {
-			Print *bambuReport `json:"print"`
+			Print *struct {
+				bambuReport
+				Msg *int `json:"msg"`
+			} `json:"print"`
 		}
-		if bambuDecode(mqttPayload(kind, body), &message) != nil || message.Print == nil {
+		if decodeLoose(mqttPayload(kind, body), &message) != nil || message.Print == nil {
 			continue
 		}
 		if trays := message.Print.trays(); trays != nil {
-			return trays, nil
+			if message.Print.unitsReported() || message.Print.Msg != nil && *message.Print.Msg == 0 {
+				return trays, nil
+			}
+			partial = trays
 		}
 	}
 }
 
-func monitorBambu(ctx context.Context, p *PrinterConfig, secret string, publish func(PrinterStatus), heard func(bambuHeard)) error {
+func (bambuDriver) status(ctx context.Context, mon *monitor, secret string) error {
+	p := mon.cfg
 	conn, r, err := mqttSession(ctx, p, secret)
 	if err != nil {
 		return err
@@ -986,27 +1190,24 @@ func monitorBambu(ctx context.Context, p *PrinterConfig, secret string, publish 
 		if json.Unmarshal(mqttPayload(kind, body), &message) != nil || message.Print == nil {
 			continue
 		}
+		r := bambuHeard{full: fmt.Sprint(message.Print["msg"]) == "0", trays: unitsCarryTrays(message.Print)}
 		mergeReport(state, message.Print)
 		raw, _ := json.Marshal(state)
 		var report bambuReport
-		r := bambuHeard{full: message.Print["msg"] == float64(0)}
-		if bambuDecode(raw, &report) == nil && report.State != "" {
+		if decodeLoose(raw, &report) == nil && report.State != "" {
 			last = time.Now()
 			st := report.status()
-			publish(st)
+			mon.publish(st)
 			r.status = &st
 		}
 		r.state = report.trays()
-		if ams, ok := message.Print["ams"].(map[string]any); ok {
-			_, r.trays = ams["ams"].([]any)
-		}
 		if command, _ := message.Print["command"].(string); command != "" && command != "push_status" {
 			echo := &bambuEcho{}
-			if b, err := json.Marshal(message.Print); err == nil && json.Unmarshal(b, echo) == nil {
+			if b, err := json.Marshal(message.Print); err == nil && decodeLoose(b, echo) == nil {
 				r.echo = echo
 			}
 		}
-		heard(r)
+		mon.hub.heard(mon, r)
 	}
 }
 
@@ -1031,7 +1232,7 @@ func bambuPublish(ctx context.Context, p *PrinterConfig, secret, scope string, c
 				return
 			}
 			var message map[string]bambuEcho
-			if json.Unmarshal(mqttPayload(kind, body), &message) != nil {
+			if decodeLoose(mqttPayload(kind, body), &message) != nil {
 				continue
 			}
 			if e := message[scope]; e.Command == action && e.Sequence == sequence {

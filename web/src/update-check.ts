@@ -39,10 +39,13 @@ const newer = (tag: string, than: string) => {
 
 function target(release: Release): string {
   const page = release.html_url ?? RELEASES;
-  if (!(window as { orcaDesktop?: unknown }).orcaDesktop) return page;
+  const desktop = (window as { orcaDesktop?: { arch?: string } }).orcaDesktop;
+  if (!desktop) return page;
   const ua = navigator.userAgent;
   const kind = /Mac/.test(ua) ? /\.dmg$/i : /Windows/.test(ua) ? /\.(exe|msi)$/i : /\.(AppImage|deb)$/i;
-  return release.assets?.find((a) => a.name && kind.test(a.name))?.browser_download_url ?? page;
+  const arch = desktop.arch === 'arm64' ? /[-_.](arm64|aarch64)[-_.]/i : desktop.arch === 'x64' ? /[-_.](x64|amd64|x86_64)[-_.]/i : null;
+  const assets = release.assets?.filter((a) => a.name && kind.test(a.name)) ?? [];
+  return (assets.find((a) => arch?.test(a.name!)) ?? assets[0])?.browser_download_url ?? page;
 }
 
 async function latest(): Promise<Release | null> {
@@ -53,7 +56,7 @@ async function latest(): Promise<Release | null> {
 }
 
 let timer = 0, generation = 0;
-async function check() {
+export async function checkForUpdates() {
   const mine = ++generation;
   const demo = read(DEMO);
   if (demo === '1') {
@@ -66,8 +69,8 @@ async function check() {
 }
 
 export function startUpdateChecks() {
-  void check();
-  if (!timer) timer = window.setInterval(() => void check(), EVERY_MS);
+  void checkForUpdates();
+  if (!timer) timer = window.setInterval(() => void checkForUpdates(), EVERY_MS);
 }
 
 export const openUpdate = (u: Update) => void window.open(u.url, '_blank', 'noopener');

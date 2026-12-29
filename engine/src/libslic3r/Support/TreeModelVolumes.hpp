@@ -21,6 +21,7 @@
 #include "TreeSupportCommon.hpp"
 
 #include "../Point.hpp"
+#include "../ExPolygon.hpp"
 #include "../Polygon.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -226,7 +227,13 @@ private:
     coord_t ceilRadius(const coord_t radius) const;
 
     void calculateCollision(const std::vector<RadiusLayerPair> &keys, std::function<void()> throw_on_cancel);
-    void calculateCollision(const coord_t radius, const LayerIndex max_layer_idx, std::function<void()> throw_on_cancel);
+    struct CollisionUnions {
+        std::vector<std::vector<ExPolygons>> outlines;
+        std::vector<ExPolygons>              anti_overhang;
+        std::vector<std::vector<LayerIndex>> outline_twins;
+        std::vector<LayerIndex>              anti_overhang_twins;
+    };
+    void calculateCollision(const coord_t radius, const LayerIndex max_layer_idx, std::function<void()> throw_on_cancel, const CollisionUnions *unions = nullptr);
     void calculateCollisionHolefree(const std::vector<RadiusLayerPair> &keys, std::function<void()> throw_on_cancel);
 
     void calculateCollisionHolefree(RadiusLayerPair key)
@@ -241,7 +248,7 @@ private:
         calculateAvoidance(std::vector<RadiusLayerPair>{ RadiusLayerPair(key) }, to_build_plate, to_model, []{});
     }
 
-    void calculatePlaceables(const coord_t radius, const LayerIndex max_required_layer, std::function<void()> throw_on_cancel);
+    void calculatePlaceables(const coord_t radius, const LayerIndex max_required_layer, std::function<void()> throw_on_cancel, const std::vector<ExPolygons> *merged = nullptr);
 
 
     void calculatePlaceables(const std::vector<RadiusLayerPair> &keys, std::function<void()> throw_on_cancel);

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -55,17 +56,41 @@ func nativeOutputHashes(raw []byte) (hashes map[string]bool, failed int) {
 	return hashes, failed
 }
 
+const waveResultLine = "; nonplanar_wave_result = "
+
+func containsText(r io.Reader, text string) bool {
+	buf, kept := make([]byte, 1<<20), 0
+	for {
+		n, err := r.Read(buf[kept:])
+		if bytes.Contains(buf[:kept+n], []byte(text)) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		tail := min(kept+n, len(text)-1)
+		copy(buf, buf[kept+n-tail:kept+n])
+		kept = tail
+	}
+}
+
 func nativeWaveResults(path string) []map[string]any {
-	f, err := os.Open(path)
+	f, err := openStored(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
+	if !containsText(f, waveResultLine) {
+		return nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil
+	}
 	var results []map[string]any
 	scan := bufio.NewScanner(f)
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	for scan.Scan() {
-		value, ok := strings.CutPrefix(scan.Text(), "; nonplanar_wave_result = ")
+		value, ok := strings.CutPrefix(scan.Text(), waveResultLine)
 		if !ok {
 			continue
 		}
@@ -84,6 +109,9 @@ func bindNativeRecord(raw []byte, c Config, j *Job) []byte {
 	}
 	if j.Request.Submission != nil {
 		record["submission"], _ = json.Marshal(j.Request.Submission)
+	}
+	if preflight, err := os.ReadFile(j.OutputPath("preflight.json")); err == nil && json.Valid(preflight) {
+		record["preflight"] = preflight
 	}
 	if c.NativeHealth != nil {
 		snapshot := c.NativeHealth.snapshot(c.Tool)
@@ -105,8 +133,10 @@ func bindNativeRecord(raw []byte, c Config, j *Job) []byte {
 			}
 			if j.Request.Output == "gcode" || j.Request.Output == "gcode.3mf" {
 				delete(record, "print_qualification")
-				if hash, err := bundleFileHash(j.OutputPath(j.Request.Output)); err == nil && c.NativeHealth.qualifiedOutput(hash) {
-					record["print_qualification"], _ = json.Marshal(map[string]any{"passed": true, "output_sha256": hash})
+				if c.NativeHealth.qualifiesOutputs() {
+					if hash, err := bundleFileHash(j.OutputPath(j.Request.Output)); err == nil && c.NativeHealth.qualifiedOutput(hash) {
+						record["print_qualification"], _ = json.Marshal(map[string]any{"passed": true, "output_sha256": hash})
+					}
 				}
 			}
 		}
@@ -138,8 +168,12 @@ func bindNativeRecord(raw []byte, c Config, j *Job) []byte {
 			json.Unmarshal(record["text_summary"], &summary)
 			if summary["clearance_checked"] == "1" {
 				clearance := map[string]any{"checked": true}
-				if previous, ok := report["clearance"].(map[string]any); ok && previous["clearance_override"] == true {
-					clearance["clearance_override"] = true
+				if previous, ok := report["clearance"].(map[string]any); ok {
+					for _, key := range []string{"clearance_override", "duct_grazes"} {
+						if value, exists := previous[key]; exists {
+							clearance[key] = value
+						}
+					}
 				}
 				for target, key := range map[string]string{"hits": "clearance_hit_moves", "body_hits": "clearance_body_hit_moves", "machine_hits": "clearance_machine_hit_moves", "cone_graze_moves": "clearance_cone_graze_moves"} {
 					if n, err := strconv.ParseUint(summary[key], 10, 64); err == nil {
@@ -184,7 +218,7 @@ func bindNativeRecord(raw []byte, c Config, j *Job) []byte {
 	return encoded
 }
 
-var methodLabels = map[string]string{"nonplanar_top": "Curved tops", "smooth_morph": "Smooth morph",
+var methodLabels = map[string]string{"nonplanar_top": "Curved tops", "smooth_morph": "Smooth morph", "stress": "Stress-aligned layers",
 	"slant": "Slant", "conformal_layers": "Conformal layers", "multiplanar": "Multiplanar", "field": "Rotary curved layers"}
 
 func uncurvedObjects(raw, rawInputs json.RawMessage) []map[string]any {
@@ -250,7 +284,7 @@ func uncurvedObjects(raw, rawInputs json.RawMessage) []map[string]any {
 	return out
 }
 
-var verifiedModes = map[string]bool{"smooth_morph": true, "slant": true}
+var verifiedModes = map[string]bool{"smooth_morph": true, "slant": true, "stress": true}
 
 const verifierTimeout = 5 * time.Minute
 
@@ -317,7 +351,7 @@ func collidingObjects(raw json.RawMessage, c Config, j *Job) (failures []map[str
 		}
 		if !refuse {
 			if duct > 0 {
-				warnings = append(warnings, name+": May graze the part with the fan duct in "+strconv.Itoa(duct)+" spots")
+				warnings = append(warnings, name+": Fan duct may touch the part in "+strconv.Itoa(duct)+" places")
 			}
 			continue
 		}
@@ -364,7 +398,7 @@ func ductGrazedObjects(raw json.RawMessage, j *Job) (failures []map[string]any, 
 		}
 		name, _ := o["name"].(string)
 		if duct <= limit {
-			warnings = append(warnings, name+": May graze the part with the fan duct in "+strconv.Itoa(duct)+" spots")
+			warnings = append(warnings, name+": Fan duct may touch the part in "+strconv.Itoa(duct)+" places")
 			continue
 		}
 		failures = append(failures, map[string]any{"object": i, "name": o["name"], "mode": mode, "method": method, "planar_limit": "clearance",
@@ -376,14 +410,14 @@ func ductGrazedObjects(raw json.RawMessage, j *Job) (failures []map[string]any, 
 
 func gcodeSettings(path string, keys ...string) map[string]string {
 	out := map[string]string{}
-	f, err := os.Open(path)
+	f, err := openStored(path)
 	if err != nil {
 		return out
 	}
 	defer f.Close()
 	const tail = 4 << 20
-	if st, err := f.Stat(); err == nil && st.Size() > tail {
-		f.Seek(st.Size()-tail, 0)
+	if f.Size() > tail {
+		f.Seek(f.Size()-tail, 0)
 	}
 	b, _ := io.ReadAll(f)
 	want := map[string]bool{}
@@ -401,11 +435,12 @@ func gcodeSettings(path string, keys ...string) map[string]string {
 
 func (j *Job) morphClearance(c Config) clearanceVerdict {
 	j.clearanceOnce.Do(func() {
-		gcode := j.OutputPath("gcode")
-		if _, err := os.Stat(gcode); err != nil {
+		gcode, done, err := plainPath(j.OutputPath("gcode"), filepath.Join(j.Dir, "tmp"))
+		if err != nil {
 			j.log("server", "clearance verification found no G-code")
 			return
 		}
+		defer done()
 		ctx, cancel := context.WithTimeout(context.Background(), verifierTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, c.Tool, "--verify-gcode", gcode, "--profiles", filepath.Join(c.Resources, "profiles"))

@@ -20,9 +20,13 @@ ipcRenderer.on('orca-desktop:menu', (_e, command: string) => {
   for (const cb of listeners) cb(command);
 });
 
+const layout = process.argv.find((arg) => arg.startsWith('--orca-rail-layout='));
+if (layout && location.protocol === 'http:') try { localStorage.getItem('pancake.rail-layout.v2') ?? localStorage.setItem('pancake.rail-layout.v2', decodeURIComponent(layout.slice(layout.indexOf('=') + 1))); } catch {}
+
 contextBridge.exposeInMainWorld('orcaDesktop', {
   version: 1,
   platform: process.platform,
+  arch: process.argv.includes('--orca-arm64-translated') ? 'arm64' : process.arch,
 
 
   bambuConnect: (jobId: string, filename: string): Promise<void> => ipcRenderer.invoke('orca-desktop:bambu-connect', jobId, filename),
@@ -36,6 +40,11 @@ contextBridge.exposeInMainWorld('orcaDesktop', {
   showDeviceUi: (address: string | null, apiAddress?: string): Promise<void> => ipcRenderer.invoke('orca-desktop:device-ui', address, apiAddress),
   localAccess: (): Promise<{ enabled: boolean; printerControl: boolean; url: string; binaryPath: string }> => ipcRenderer.invoke('orca-desktop:local-access'),
   setLocalAccess: (opts: { enabled: boolean; printerControl: boolean }): Promise<{ enabled: boolean; printerControl: boolean; url: string; binaryPath: string }> => ipcRenderer.invoke('orca-desktop:set-local-access', opts),
+  installCli: (): Promise<{ path: string; on_path: boolean }> => ipcRenderer.invoke('orca-desktop:install-cli'),
+  settings: () => ipcRenderer.invoke('orca-desktop:settings'),
+  setSettings: (patch: object) => ipcRenderer.invoke('orca-desktop:set-settings', patch),
+  chooseEngine: (): Promise<string | null> => ipcRenderer.invoke('orca-desktop:choose-engine'),
+  restart: (): Promise<void> => ipcRenderer.invoke('orca-desktop:restart'),
   onBeforeClose(handler: () => Promise<void>) {
     beforeClose.add(handler);
     markCloseReady();

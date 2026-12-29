@@ -83,7 +83,7 @@ inline uint32_t randomUintFromUint(uint32_t v, uint32_t c) {
 }
 
 inline float randomFloatFromUint(uint32_t v) {
-    return float(randomUintFromUint(v))/std::numeric_limits<uint32_t>::max();
+    return float(randomUintFromUint(v))/float(std::numeric_limits<uint32_t>::max());
 }
 
 inline Vec3 randomDirectionFromUint(uint32_t v) {

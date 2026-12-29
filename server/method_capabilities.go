@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -167,7 +168,7 @@ func methodSelection(config map[string]any, decisions []methodDecision) *methodP
 	}
 	return nil
 }
-func (s *Server) validateJobMethods(j *Job, req JobRequest, presets *jobPresets) *methodProblem {
+func (s *Server) validateJobMethods(ctx context.Context, j *Job, req JobRequest, presets *jobPresets) *methodProblem {
 	if req.SupportFins || req.Output == "3mf" || overlayOutput(req.Output) || req.Orient || req.Arrange || req.WipeTower || req.Explode || req.Cut != "" || req.MeshOp != "" {
 		return nil
 	}
@@ -175,7 +176,7 @@ func (s *Server) validateJobMethods(j *Job, req JobRequest, presets *jobPresets)
 	config := decodeMethodConfig(presets.process.Config)
 	var projectScopes []map[string]any
 	if !req.Plate && len(req.Files) > 0 && strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-		saved, scopes, err := savedProjectMethods(filepath.Join(j.Dir, "input", req.Files[0]))
+		saved, scopes, err := savedProjectMethods(ctx, filepath.Join(j.Dir, "input", req.Files[0]))
 		if err != nil {
 			return &methodProblem{Message: "Oops! Couldn't read the saved project's slicing methods — repair or reimport the project before slicing.", Code: "mode_incompatible", Recovery: "change_method"}
 		}

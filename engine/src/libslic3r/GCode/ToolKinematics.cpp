@@ -1,4 +1,5 @@
 #include "ToolKinematics.hpp"
+#include "libslic3r/PrintConfig.hpp"
 
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/Geometry.hpp"

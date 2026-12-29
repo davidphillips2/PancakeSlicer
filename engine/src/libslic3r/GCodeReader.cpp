@@ -1,4 +1,5 @@
 #include "GCodeReader.hpp"
+#include "GCode/PlainDecimal.hpp"
 #include <Shiny/ShinyMacros.h>
 #include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -61,15 +62,12 @@ static float checked_gcode_float(double value, std::errc error = {})
     return float(value);
 }
 
-const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, GCodeLine &gline, std::pair<const char*, const char*> &command)
+const char* GCodeReader::parse_words(const char *ptr, const char *end, float *axes, uint32_t &mask, std::pair<const char*, const char*> &command)
 {
-    PROFILE_FUNC();
-
     assert(is_decimal_separator_point());
-    
+
     const char *c = ptr;
     {
-        PROFILE_BLOCK(command_and_args);
         command.first = skip_whitespaces(c);
         c = command.second = skip_word(command.first);
 		while (! is_end_of_gcode_line(*c)) {
@@ -96,8 +94,8 @@ const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, G
                 auto [pend, ec] = fast_float::from_chars(++ c, end, v);
                 if (pend != c && is_end_of_word(*pend)) {
                     if (axis != UNKNOWN_AXIS)
-                        gline.m_axis[int(axis)] = checked_gcode_float(v, ec);
-                    gline.m_mask |= 1 << int(axis);
+                        axes[int(axis)] = checked_gcode_float(v, ec);
+                    mask |= 1 << int(axis);
                     c = pend;
                 } else
                     c = skip_word(c);
@@ -105,7 +103,78 @@ const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, G
                 c = skip_word(c);
         }
     }
-    
+    return c;
+}
+
+const char *GCodeReader::parse_plain_move(const char *ptr, ParsedBuffer::Line &line)
+{
+    if (ptr[0] != 'G' || (ptr[1] != '1' && ptr[1] != '0') || ptr[2] != ' ')
+        return nullptr;
+    for (const char *c = ptr + 3;;) {
+        int axis;
+        switch (*c) {
+        case 'X': axis = X; break;
+        case 'Y': axis = Y; break;
+        case 'Z': axis = Z; break;
+        case 'E': axis = E; break;
+        case 'F': axis = F; break;
+        default: return nullptr;
+        }
+        double value;
+        c = read_plain_decimal(c + 1, value);
+        if (c == nullptr || (*c != ' ' && *c != '\n'))
+            return nullptr;
+        line.axis[axis] = float(value);
+        line.mask |= 1u << axis;
+        if (*c == '\n')
+            return c;
+        ++c;
+    }
+}
+
+GCodeReader::ParsedBuffer GCodeReader::parse(std::string text, std::vector<ParsedBuffer::Line> lines)
+{
+    ParsedBuffer out;
+    out.text        = std::move(text);
+    out.lines       = std::move(lines);
+    out.lines.clear();
+    out.text.resize(strlen(out.text.c_str()));
+    out.lines.reserve(out.text.size() / 24);
+    const char *const begin = out.text.c_str(), *const end = begin + out.text.size();
+    std::pair<const char*, const char*> command;
+    for (const char *ptr = begin; *ptr != 0;) {
+        ParsedBuffer::Line &line = out.lines.emplace_back();
+        line.mask = 0;
+        memset(line.axis, 0, sizeof(line.axis));
+        if (const char *line_end = parse_plain_move(ptr, line); line_end != nullptr) {
+            line.move  = true;
+            line.begin = ptr - begin;
+            line.size  = line_end - ptr;
+            ptr        = line_end + 1;
+            continue;
+        }
+        line.mask = 0;
+        memset(line.axis, 0, sizeof(line.axis));
+        const char *c = parse_words(ptr, end, line.axis, line.mask, command);
+        line.move     = command.second - command.first == 2 && command.first[0] == 'G' && (command.first[1] == '0' || command.first[1] == '1');
+        for (; ! is_end_of_line(*c); ++ c);
+        line.begin = ptr - begin;
+        line.size  = c - ptr;
+        if (*c == '\r')
+            ++ c;
+        if (*c == '\n')
+            ++ c;
+        ptr = c;
+    }
+    return out;
+}
+
+const char* GCodeReader::parse_line_internal(const char *ptr, const char *end, GCodeLine &gline, std::pair<const char*, const char*> &command)
+{
+    PROFILE_FUNC();
+
+    const char *c = parse_words(ptr, end, gline.m_axis, gline.m_mask, command);
+
     if (gline.has(E) && m_use_relative_e_distances)
         m_position[E] = 0;
 

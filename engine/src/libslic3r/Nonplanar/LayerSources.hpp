@@ -10,6 +10,24 @@ namespace Slic3r { class PrintObject; }
 
 namespace Slic3r::Nonplanar {
 
+struct HeadEnvelope;
+
+struct SourceParams
+{
+    double h, first, nozzle;
+    double z0;
+    double cap;
+    double min_ratio;
+    double max_ratio;
+    int    morph_layers;
+    double ka() const { return 1. / min_ratio - 1.; }
+    double kb() const { return 1. - 1. / max_ratio; }
+};
+
+SourceParams source_params(const PrintObject &object);
+HeadEnvelope morph_body(const HeadEnvelope &head, double inflation, bool mirror);
+double       banded_slope_cap(const HeadEnvelope &head, double inflation, double cap);
+
 class OffsetLayerField : public LayerField
 {
 public:

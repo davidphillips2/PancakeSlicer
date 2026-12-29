@@ -9,6 +9,11 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <nlohmann/json.hpp>
+#if __has_include(<cereal/external/rapidjson/document.h>)
+#include <cereal/external/rapidjson/document.h>
+#include <cereal/external/rapidjson/writer.h>
+#include <cereal/external/rapidjson/stringbuffer.h>
+#endif
 #include <algorithm>
 #include <memory>
 #include <cstdio>
@@ -22,6 +27,7 @@
 #include <cstdlib>
 #include <set>
 #include <fstream>
+#include <future>
 #include <tuple>
 #include <initializer_list>
 #include <ios>
@@ -97,7 +103,7 @@ template<class Json> void apply_record_values(DynamicPrintConfig &config, const 
 {
     for (const auto &[key, value] : values.items()) {
         ConfigOption *option = config.optptr(key, true);
-        if (option == nullptr || !option->deserialize(value.template get<std::string>()))
+        if (option == nullptr || !option->deserialize(value.template get_ref<const std::string &>()))
             throw std::runtime_error("catalog value of " + key + " is invalid");
     }
 }
@@ -145,35 +151,109 @@ std::vector<std::string> tuning_variants(const DynamicPrintConfig &base, const D
 
 fs::path catalog_file(const std::string &catalog, const std::string &kind) { return fs::path(catalog) / (kind + ".jsonl"); }
 
-nlohmann::json catalog_product(const std::string &catalog, const std::string &kind, const std::string &id)
+class CatalogLines
 {
-    const fs::path          file = catalog_file(catalog, kind);
-    boost::nowide::ifstream in(file.string(), std::ios::binary);
-    std::string             line;
-    if (!in || !std::getline(in, line) || nlohmann::json::parse(line).value("schema", "") != CATALOG_SCHEMA)
+public:
+    explicit CatalogLines(const fs::path &file)
+    {
+        if (fs::exists(file) && fs::file_size(file) > 0)
+            m_file.open(file);
+    }
+    bool next(std::string_view &line)
+    {
+        const std::string_view rest = m_file.is_open() ? std::string_view(m_file.data(), m_file.size()).substr(m_at) : std::string_view();
+        if (rest.empty())
+            return false;
+        line = rest.substr(0, rest.find('\n'));
+        m_at += std::min(line.size() + 1, rest.size());
+        return true;
+    }
+
+private:
+    boost::iostreams::mapped_file_source m_file;
+    size_t                               m_at{ 0 };
+};
+
+nlohmann::json parse_catalog_product(std::string_view line, const std::string &printer)
+{
+#if __has_include(<cereal/external/rapidjson/document.h>)
+    namespace json = CEREAL_RAPIDJSON_NAMESPACE;
+    json::Document product;
+    product.Parse<json::kParseValidateEncodingFlag>(line.data(), line.size());
+    if (!product.HasParseError() && product.IsObject() && product.HasMember("base") &&
+        product.HasMember("tunings") && product["tunings"].IsArray()) {
+        json::StringBuffer buffer;
+        json::Writer<json::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("base");
+        product["base"].Accept(writer);
+        writer.Key("tunings");
+        writer.StartArray();
+        for (const auto &tuning : product["tunings"].GetArray()) {
+            if (!tuning.IsObject() || !tuning.HasMember("fits") || !tuning["fits"].IsArray())
+                return nlohmann::json::parse(line);
+            const auto &fits = tuning["fits"];
+            if (std::any_of(fits.Begin(), fits.End(), [&](const auto &fit) {
+                    return fit.IsString() && std::string_view(fit.GetString(), fit.GetStringLength()) == printer;
+                }))
+                tuning.Accept(writer);
+        }
+        writer.EndArray();
+        writer.EndObject();
+        return nlohmann::json::parse(buffer.GetString(), buffer.GetString() + buffer.GetSize());
+    }
+#endif
+    return nlohmann::json::parse(line);
+}
+
+nlohmann::json read_catalog_product(const std::string &catalog, const std::string &kind, const std::string &id, const std::string &printer)
+{
+    const fs::path   file = catalog_file(catalog, kind);
+    CatalogLines     lines(file);
+    std::string_view line;
+    if (!lines.next(line) || nlohmann::json::parse(line).value("schema", "") != CATALOG_SCHEMA)
         throw std::runtime_error("no " + std::string(CATALOG_SCHEMA) + " catalog at " + file.string());
     const std::string prefix = "{\"id\":" + nlohmann::json(id).dump() + ",";
-    while (std::getline(in, line))
+    while (lines.next(line))
         if (line.compare(0, prefix.size(), prefix) == 0)
-            return nlohmann::json::parse(line);
+            return parse_catalog_product(line, printer);
     throw std::runtime_error(kind + " \"" + id + "\" is not in the catalog");
 }
 
-std::pair<nlohmann::json, nlohmann::json> catalog_variant(const std::string &catalog, const std::string &variant)
+using CatalogVariant = std::pair<nlohmann::json, nlohmann::json>;
+
+CatalogVariant read_catalog_variant(const std::string &catalog, const std::string &variant)
 {
-    const fs::path          file = catalog_file(catalog, "printers");
-    boost::nowide::ifstream in(file.string(), std::ios::binary);
-    const std::string       needle = "{\"id\":" + nlohmann::json(variant).dump() + ",";
-    std::string             line;
-    std::getline(in, line);
-    while (std::getline(in, line))
-        if (line.find(needle) != std::string::npos) {
+    CatalogLines      lines(catalog_file(catalog, "printers"));
+    const std::string needle = "{\"id\":" + nlohmann::json(variant).dump() + ",";
+    std::string_view  line;
+    lines.next(line);
+    while (lines.next(line))
+        if (line.find(needle) != std::string_view::npos) {
             nlohmann::json printer = nlohmann::json::parse(line);
             for (const nlohmann::json &v : printer.at("variants"))
                 if (v.at("id") == variant)
                     return {std::move(printer), v};
         }
     throw std::runtime_error("printer variant \"" + variant + "\" is not in the catalog");
+}
+
+std::shared_future<nlohmann::json> catalog_product(const std::string &catalog, const std::string &kind, const std::string &id, const std::string &printer)
+{
+    static std::map<std::tuple<std::string, std::string, std::string, std::string>, std::shared_future<nlohmann::json>> loaded;
+    auto &product = loaded[{catalog, kind, id, printer}];
+    if (!product.valid())
+        product = std::async(std::launch::async, read_catalog_product, catalog, kind, id, printer).share();
+    return product;
+}
+
+std::shared_future<CatalogVariant> catalog_variant(const std::string &catalog, const std::string &variant)
+{
+    static std::map<std::pair<std::string, std::string>, std::shared_future<CatalogVariant>> loaded;
+    auto &printer = loaded[{catalog, variant}];
+    if (!printer.valid())
+        printer = std::async(std::launch::async, read_catalog_variant, catalog, variant).share();
+    return printer;
 }
 
 namespace flatten {
@@ -457,8 +537,15 @@ struct Catalog
         std::vector<nlohmann::ordered_json> out;
         for (auto &[id, sources] : groups) {
             nlohmann::ordered_json from;
-            const nlohmann::ordered_json base = base_of(id, type, sources, from);
+            nlohmann::ordered_json base = base_of(id, type, sources, from);
             const auto owner = owners(sources);
+            if (type == Preset::TYPE_FILAMENT && from.value("rule", "") == "ancestor" && base.contains("filament_type")) {
+                std::set<std::string> materials;
+                for (const auto &entry : owner)
+                    materials.insert(entry.second->values.value("filament_type", std::string{}));
+                if (materials.size() == 1 && !materials.begin()->empty())
+                    base["filament_type"] = *materials.begin();
+            }
             for (const Source *s : sources) product_of[{type, s->name}] = id;
             nlohmann::ordered_json product = {{"id", id}};
             if (type == Preset::TYPE_FILAMENT) {

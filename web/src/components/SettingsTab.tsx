@@ -5,8 +5,11 @@ import { SettingsSkeleton } from './SettingsSkeleton';
 import { ExtruderRows } from '../profiles/ExtruderRows';
 import { optionIndex, selectedOptionValues, type ExtruderSelection } from '../multinozzle/config';
 import { PresetBar } from '../profiles/PresetBar';
-import { methodModes, RETIRED_GROUPS, SurfaceSettings, TOP_METHOD_KEYS } from './SurfaceSettings';
+import { methodModes, RETIRED_GROUPS, STRESS_ROWS, SurfaceSettings, TOP_METHOD_KEYS } from './SurfaceSettings';
 import { methodAvailability } from '../profiles/method-context';
+import { StressFile } from './StressFile';
+import { AdaptiveInfill } from './AdaptiveInfill';
+import { LOADS } from '../plater/stressLoads';
 import { isMethodSettingSupported } from '../profiles/capabilities';
 import { NozzleField } from '../profiles/SetupRows';
 import { Tabs } from 'radix-ui';
@@ -212,10 +215,11 @@ export function SettingsTab({ type, slot = 0, compact, hidePreset, editor, overr
     const reveal = () => {
       const line = body.current?.querySelector<HTMLElement>(`[data-opt="${CSS.escape(focus.key)}"]`);
       if (!line) { if (++tries < 30) timer = setTimeout(reveal, 33); return; }
-      line.scrollIntoView({ block: 'center' });
-      line.classList.remove('search-flash');
-      void line.offsetWidth;
-      line.classList.add('search-flash');
+      const row = line.closest<HTMLElement>('.option-row') ?? line;
+      row.scrollIntoView({ block: 'center' });
+      row.classList.remove('search-flash');
+      void row.offsetWidth;
+      row.classList.add('search-flash');
       const control = 'input:not([type=checkbox].nullable-toggle),select,textarea,button';
       (line.querySelector<HTMLElement>(`.opt-field :is(${control})`) ?? line.querySelector<HTMLElement>(control))?.focus({ preventScroll: true });
     };
@@ -243,6 +247,14 @@ export function SettingsTab({ type, slot = 0, compact, hidePreset, editor, overr
           ? <div className="settings-load" role="alert"><span>{answer.error ?? 'Hmm, we couldn\'t resolve these settings.'}</span></div>
           : <div className="settings-load" role="status"><span>Resolving…</span></div>)}
         {valuesReady && type === 'process' && pageIdx === 0 && !overrides && <SurfaceSettings config={config} system={system} availability={availability} editor={editor} unsaved={unsaved} uiMode={uiMode} legacyKeys={legacyKeys} readOnly={readOnly}/>}
+        {valuesReady && overrides?.keys.has('nonplanar_stress_file') && pageIdx === 0 && config.nonplanar_mode === 'stress' && <section className="optgroup">
+          <GroupHead id={groupId('Quality', 'Stress-aligned')} title="Stress-aligned" open={isGroupOpen(groupId('Quality', 'Stress-aligned'), true)} modified={markOf(['nonplanar_stress_file', ...STRESS_ROWS], unsaved)}/>
+          {isGroupOpen(groupId('Quality', 'Stress-aligned'), true) && <>
+            <StressFile config={config} onSet={overrides.set} disabled={readOnly}/>
+            {STRESS_ROWS.map((key) => <Field key={key} type="process" optKey={key} value={config[key]} systemValue={system[key]} dirty={unsaved(key)} onSet={overrides.set} onReset={overrides.reset}
+              mixed={overrides.mixed[key]} resetTitle="Reset to project" disabled={readOnly} mode="stress"/>)}
+          </>}
+        </section>}
         {!desc && (error || retryError ? <div className="settings-load" role="alert"><span>Oops! Couldn't load settings</span><button type="button" className="btn" disabled={retrying} onClick={retry}>{retrying ? 'Retrying…' : 'Retry'}</button></div>
           : <SettingsSkeleton tabs={false}/>)}
         {type === 'process' && !overrides && page?.title === 'Multimaterial' && slotFilaments(getState()).length > 1 && <section className="optgroup optgroup-action"><button type="button" className="btn" onClick={() => setState({flushDialog: true})}>Flush volumes</button></section>}
@@ -252,6 +264,8 @@ export function SettingsTab({ type, slot = 0, compact, hidePreset, editor, overr
           const method = type === 'process' ? String(config.nonplanar_mode ?? '') : undefined;
           const field = (line: TabLine, keys: string[], k: string, i: number, labels: string[] | undefined, shared: boolean, tooltip: string | undefined, hide = false) => {
             const [key, column] = splitKey(k);
+            if (key === LOADS) return <AdaptiveInfill key={k} config={config} live={!editor} disabled={readOnly}
+              onSet={(name, value) => fields ? fields.set(name, value) : value === String(system[name] ?? '') ? resetOption(type, name) : setOption(type, name, value)} />;
             const index = !overrides && !line.index_labels ? optionIndex(key, type, config, extruderSelection, column) : null;
             const indexedKey = index === null ? k : `${key}#${index}`;
             const source = sources?.[key];

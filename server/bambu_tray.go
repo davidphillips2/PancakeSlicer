@@ -69,6 +69,7 @@ func trayMaterialSettings(rawType, rawIdx string, minTemp, maxTemp *int) (trayFi
 
 type trayWanted struct {
 	colour, kind, id string
+	external         bool
 }
 
 func (w trayWanted) shownBy(tr AMSTray) bool {
@@ -77,7 +78,7 @@ func (w trayWanted) shownBy(tr AMSTray) bool {
 
 func (w trayWanted) judge(slot, name string) func(bambuHeard, bool) (CommandState, string, []any) {
 	return func(r bambuHeard, accepted bool) (CommandState, string, []any) {
-		if !r.trays {
+		if !r.trays && !w.external {
 			return CommandPending, "", nil
 		}
 		for _, tr := range r.state {
@@ -87,7 +88,7 @@ func (w trayWanted) judge(slot, name string) func(bambuHeard, bool) (CommandStat
 			if w.shownBy(tr) {
 				return CommandConfirmed, "", nil
 			}
-			if accepted || r.full {
+			if r.trays && (r.full || accepted && !w.external) {
 				return CommandRejected, "tray_contradicted", []any{name, cmpOr(tr.Type, "empty"), tr.Color, w.kind, w.colour}
 			}
 			break
@@ -98,8 +99,8 @@ func (w trayWanted) judge(slot, name string) func(bambuHeard, bool) (CommandStat
 
 func (s *Server) setTray(w http.ResponseWriter, r *http.Request) {
 	p := s.sends.printer(r.PathValue("printer"))
-	if p == nil || p.Kind != "bambu-lan" {
-		fail(w, 404, "printer_doesnt_have_bambu")
+	if p == nil || !p.capabilities().ams {
+		s.noPrinter(w, r.PathValue("printer"), "printer_doesnt_have_bambu")
 		return
 	}
 	var body struct {
@@ -132,7 +133,7 @@ func (s *Server) setTray(w http.ResponseWriter, r *http.Request) {
 			tray = &status.Trays[i]
 		}
 	}
-	if tray == nil || tray.Kind == "external" {
+	if tray == nil {
 		fail(w, 409, "only_ams_tray_reported")
 		return
 	}
@@ -164,8 +165,15 @@ func (s *Server) setTray(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	colour := strings.ToUpper(strings.TrimPrefix(rawColour, "#"))
-	want := trayWanted{colour: "#" + colour, kind: settings.kind, id: wantID}
-	command := map[string]any{"command": "ams_filament_setting", "ams_id": tray.AMS, "tray_id": tray.Slot, "slot_id": tray.Slot,
+	want := trayWanted{colour: "#" + colour, kind: settings.kind, id: wantID, external: tray.Kind == "external"}
+	amsID, trayID := tray.AMS, tray.Slot
+	if want.external {
+		amsID, trayID = 255, 254
+		if tray.Extruder != nil {
+			amsID = tray.AMS
+		}
+	}
+	command := map[string]any{"command": "ams_filament_setting", "ams_id": amsID, "tray_id": trayID, "slot_id": tray.Slot,
 		"tray_info_idx": settings.id, "setting_id": "", "tray_color": colour + "FF", "tray_type": settings.kind,
 		"nozzle_temp_min": settings.low, "nozzle_temp_max": settings.high}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -181,8 +189,8 @@ func (s *Server) setTray(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) unloadFilament(w http.ResponseWriter, r *http.Request) {
 	p := s.sends.printer(r.PathValue("printer"))
-	if p == nil || p.Kind != "bambu-lan" {
-		fail(w, 404, "printer_doesnt_have_bambu")
+	if p == nil || !p.capabilities().ams {
+		s.noPrinter(w, r.PathValue("printer"), "printer_doesnt_have_bambu")
 		return
 	}
 	status, ok := s.sends.hub.current(p.Printer)
@@ -256,7 +264,7 @@ func (s *Server) trayFilament(printerID, filamentID string) (trayFilamentSetting
 	if id == "" {
 		id = s.catalog.Resolve("filaments", f.Product, printer.Nozzles[0].Variant).FilamentID
 	}
-	out := trayFilamentSettings{kind: value("filament_type"), id: id}
+	out := trayFilamentSettings{kind: value("filament_type"), id: s.bambuFilamentID(id)}
 	if out.kind == "" {
 		return out, fmt.Errorf("%s doesn't have a filament type to send to the printer.", f.Name)
 	}

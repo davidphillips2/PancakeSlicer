@@ -5,7 +5,7 @@ import { instanceBox } from './geometry';
 
 const DEG = Math.PI / 180;
 
-const cuttable = (o: PlateObject) => !o.volumes?.length && !o.project?.placeholder;
+const cuttable = (o: PlateObject) => !o.project?.placeholder;
 
 export function cutTarget(s: State = getState()): { o: PlateObject; inst: Instance } | null {
   const sel = s.selected;
@@ -18,7 +18,6 @@ export function cutBlocked(s: State = getState()): string | null {
   const o = s.objects.find((ob) => ob.id === s.selected?.object);
   if (!o || s.selected?.all) return 'Select one object to cut';
   if (o.project?.placeholder) return 'Oops! We couldn\'t find the 3D mesh for this object.';
-  if (o.volumes?.length) return 'Objects with multiple parts or modifiers can\'t be cut with the plane tool yet.';
   return null;
 }
 

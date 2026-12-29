@@ -165,7 +165,8 @@
             "wipe_on_loops",
             "wipe_inward",
             "wipe_inward_distance",
-            "wipe_before_external_loop"
+            "wipe_before_external_loop",
+            "prime_on_landing"
           ],
           "lines": [
             {
@@ -347,6 +348,15 @@
               "modes": {
                 "wipe_before_external_loop": "Advanced"
               }
+            },
+            {
+              "options": [
+                "prime_on_landing"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "prime_on_landing": "Simple"
+              }
             }
           ],
           "source": "src/slic3r/GUI/Tab.cpp:2822",
@@ -363,10 +373,15 @@
             "elefant_foot_compensation",
             "elefant_foot_layers_density",
             "elefant_foot_compensation_layers",
+            "widen_round_bottom",
+            "extend_hovering_feet",
             "precise_outer_wall",
             "precise_z_height",
+            "keep_joint_gaps",
             "adaptive_layer_height_error",
             "overhang_layer_contact",
+            "fit_sideways_holes",
+            "round_coarse_curves",
             "hole_to_polyhole",
             "hole_to_polyhole_threshold",
             "hole_to_polyhole_twisted",
@@ -447,6 +462,24 @@
             },
             {
               "options": [
+                "widen_round_bottom"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "widen_round_bottom": "Simple"
+              }
+            },
+            {
+              "options": [
+                "extend_hovering_feet"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "extend_hovering_feet": "Simple"
+              }
+            },
+            {
+              "options": [
                 "precise_outer_wall"
               ],
               "source": "src/slic3r/GUI/Tab.cpp:2854",
@@ -465,6 +498,15 @@
             },
             {
               "options": [
+                "keep_joint_gaps"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "keep_joint_gaps": "Simple"
+              }
+            },
+            {
+              "options": [
                 "adaptive_layer_height_error"
               ],
               "source": "src/slic3r/GUI/Tab.cpp:2856",
@@ -479,6 +521,24 @@
               "source": "src/slic3r/GUI/Tab.cpp:2857",
               "modes": {
                 "overhang_layer_contact": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "fit_sideways_holes"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "fit_sideways_holes": "Simple"
+              }
+            },
+            {
+              "options": [
+                "round_coarse_curves"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "round_coarse_curves": "Simple"
               }
             },
             {
@@ -1085,6 +1145,7 @@
           "title": "Wall generator",
           "options": [
             "wall_generator",
+            "fine_detail_walls",
             "wall_transition_angle",
             "wall_transition_filter_deviation",
             "wall_transition_length",
@@ -1104,6 +1165,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:2938",
               "modes": {
                 "wall_generator": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "fine_detail_walls"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "fine_detail_walls": "Simple"
               }
             },
             {
@@ -1205,6 +1275,7 @@
           "options": [
             "wall_sequence",
             "is_infill_first",
+            "first_layer_holes_last",
             "wall_direction",
             "print_flow_ratio",
             "top_solid_infill_flow_ratio",
@@ -1224,6 +1295,7 @@
             "min_width_top_surface",
             "reduce_crossing_wall",
             "max_travel_detour_distance",
+            "short_strings",
             "small_area_infill_flow_compensation",
             "small_area_infill_flow_compensation_model"
           ],
@@ -1244,6 +1316,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:2952",
               "modes": {
                 "is_infill_first": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "first_layer_holes_last"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "first_layer_holes_last": "Simple"
               }
             },
             {
@@ -1415,6 +1496,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:2971",
               "modes": {
                 "max_travel_detour_distance": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "short_strings"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "short_strings": "Simple"
               }
             },
             {
@@ -1784,6 +1874,15 @@
           "options": [
             "wall_loops",
             "alternate_extra_wall",
+            "brick_walls",
+            "brick_wall_flow",
+            "reinforce_holes",
+            "reinforce_feet",
+            "join_hole_walls",
+            "reinforce_teeth",
+            "grip_ribs",
+            "lines_follow_bands",
+            "seal_floor_edges",
             "detect_thin_wall"
           ],
           "lines": [
@@ -1803,6 +1902,87 @@
               "source": "src/slic3r/GUI/Tab.cpp:3005",
               "modes": {
                 "alternate_extra_wall": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "brick_walls"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "brick_walls": "Simple"
+              }
+            },
+            {
+              "options": [
+                "brick_wall_flow"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "brick_wall_flow": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "reinforce_holes"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "reinforce_holes": "Simple"
+              }
+            },
+            {
+              "options": [
+                "reinforce_feet"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "reinforce_feet": "Simple"
+              }
+            },
+            {
+              "options": [
+                "join_hole_walls"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "join_hole_walls": "Simple"
+              }
+            },
+            {
+              "options": [
+                "reinforce_teeth"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "reinforce_teeth": "Simple"
+              }
+            },
+            {
+              "options": [
+                "grip_ribs"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "grip_ribs": "Simple"
+              }
+            },
+            {
+              "options": [
+                "lines_follow_bands"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "lines_follow_bands": "Simple"
+              }
+            },
+            {
+              "options": [
+                "seal_floor_edges"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "seal_floor_edges": "Simple"
               }
             },
             {
@@ -2035,7 +2215,8 @@
             "gap_fill_target",
             "filter_out_gap_fill",
             "separated_infills",
-            "infill_wall_overlap"
+            "infill_wall_overlap",
+            "weigh_down_base"
           ],
           "lines": [
             {
@@ -2361,6 +2542,79 @@
               "modes": {
                 "infill_wall_overlap": "Advanced"
               }
+            },
+            {
+              "options": [
+                "weigh_down_base"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "weigh_down_base": "Simple"
+              }
+            }
+          ],
+          "source": "src/slic3r/GUI/Tab.cpp:3028",
+          "icon": "param_infill"
+        },
+        {
+          "title": "Where it is stressed",
+          "options": [
+            "adaptive_stress_infill",
+            "adaptive_stress_max_density",
+            "adaptive_stress_walls",
+            "adaptive_stress_source",
+            "adaptive_stress_loads"
+          ],
+          "lines": [
+            {
+              "options": [
+                "adaptive_stress_infill"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "adaptive_stress_infill": "Simple"
+              }
+            },
+            {
+              "options": [
+                "adaptive_stress_max_density"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "adaptive_stress_max_density": "Simple"
+              }
+            },
+            {
+              "options": [
+                "adaptive_stress_walls"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "adaptive_stress_walls": "Simple"
+              }
+            },
+            {
+              "options": [
+                "adaptive_stress_source"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "adaptive_stress_source": "Simple"
+              }
+            },
+            {
+              "options": [
+                "adaptive_stress_loads"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "adaptive_stress_loads": "Simple"
+              },
+              "overrides": {
+                "adaptive_stress_loads": {
+                  "mode": "Simple"
+                }
+              }
             }
           ],
           "source": "src/slic3r/GUI/Tab.cpp:3028",
@@ -2538,6 +2792,7 @@
             "inner_wall_speed",
             "small_perimeter_speed",
             "small_perimeter_threshold",
+            "cool_by_thickness",
             "sparse_infill_speed",
             "internal_solid_infill_speed",
             "top_surface_speed",
@@ -2546,7 +2801,8 @@
             "support_speed",
             "support_interface_speed",
             "small_support_perimeter_speed",
-            "small_support_perimeter_threshold"
+            "small_support_perimeter_threshold",
+            "layer_time_by_height"
           ],
           "lines": [
             {
@@ -2583,6 +2839,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:3086",
               "modes": {
                 "small_perimeter_threshold": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "cool_by_thickness"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "cool_by_thickness": "Advanced"
               }
             },
             {
@@ -2665,6 +2930,15 @@
               "modes": {
                 "small_support_perimeter_threshold": "Advanced"
               }
+            },
+            {
+              "options": [
+                "layer_time_by_height"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "layer_time_by_height": "Simple"
+              }
             }
           ],
           "source": "src/slic3r/GUI/Tab.cpp:3082",
@@ -2679,6 +2953,7 @@
             "overhang_2_4_speed",
             "overhang_3_4_speed",
             "overhang_4_4_speed",
+            "max_overhang_speed_recovery",
             "bridge_speed",
             "internal_bridge_speed"
           ],
@@ -2716,6 +2991,15 @@
                 "overhang_2_4_speed": "Advanced",
                 "overhang_3_4_speed": "Advanced",
                 "overhang_4_4_speed": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "max_overhang_speed_recovery"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp:3106",
+              "modes": {
+                "max_overhang_speed_recovery": "Advanced"
               }
             },
             {
@@ -2768,6 +3052,8 @@
             "top_surface_acceleration",
             "nonplanar_fallback_top_acceleration",
             "travel_acceleration",
+            "gentle_slow_layers",
+            "steady_tall_parts",
             "accel_to_decel_enable",
             "accel_to_decel_factor"
           ],
@@ -2869,6 +3155,24 @@
               "source": "src/slic3r/GUI/Tab.cpp:3127",
               "modes": {
                 "travel_acceleration": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "gentle_slow_layers"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "gentle_slow_layers": "Simple"
+              }
+            },
+            {
+              "options": [
+                "steady_tall_parts"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "steady_tall_parts": "Simple"
               }
             },
             {
@@ -3006,7 +3310,9 @@
           "options": [
             "max_volumetric_extrusion_rate_slope",
             "max_volumetric_extrusion_rate_slope_segment_length",
-            "extrusion_rate_smoothing_external_perimeter_only"
+            "extrusion_rate_smoothing_external_perimeter_only",
+            "max_outer_wall_speed_change",
+            "max_layer_time_change"
           ],
           "lines": [
             {
@@ -3035,6 +3341,24 @@
               "modes": {
                 "extrusion_rate_smoothing_external_perimeter_only": "Advanced"
               }
+            },
+            {
+              "options": [
+                "max_outer_wall_speed_change"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp:3147",
+              "modes": {
+                "max_outer_wall_speed_change": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "max_layer_time_change"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp:3147",
+              "modes": {
+                "max_layer_time_change": "Advanced"
+              }
             }
           ],
           "source": "src/slic3r/GUI/Tab.cpp:3144",
@@ -3061,8 +3385,11 @@
             "raft_first_layer_density",
             "raft_first_layer_expansion",
             "support_on_build_plate_only",
+            "support_strips",
             "support_critical_regions_only",
-            "support_remove_small_overhang"
+            "support_remove_small_overhang",
+            "support_skip_small_gaps",
+            "brace_tall_parts"
           ],
           "lines": [
             {
@@ -3166,6 +3493,15 @@
             },
             {
               "options": [
+                "support_strips"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "support_strips": "Simple"
+              }
+            },
+            {
+              "options": [
                 "support_critical_regions_only"
               ],
               "source": "src/slic3r/GUI/Tab.cpp:3162",
@@ -3180,6 +3516,24 @@
               "source": "src/slic3r/GUI/Tab.cpp:3163",
               "modes": {
                 "support_remove_small_overhang": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "support_skip_small_gaps"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "support_skip_small_gaps": "Simple"
+              }
+            },
+            {
+              "options": [
+                "brace_tall_parts"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "brace_tall_parts": "Simple"
               }
             }
           ],
@@ -3220,6 +3574,7 @@
           "options": [
             "support_filament",
             "support_interface_filament",
+            "support_interface_flat_only",
             "support_interface_not_for_body"
           ],
           "lines": [
@@ -3239,6 +3594,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:3172",
               "modes": {
                 "support_interface_filament": "Simple"
+              }
+            },
+            {
+              "options": [
+                "support_interface_flat_only"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "support_interface_flat_only": "Simple"
               }
             },
             {
@@ -3316,6 +3680,7 @@
             "support_interface_bottom_layers",
             "support_interface_pattern",
             "support_interface_spacing",
+            "support_interface_cross",
             "nonplanar_support_interface",
             "support_bottom_interface_spacing",
             "support_expansion",
@@ -3414,6 +3779,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:3194",
               "modes": {
                 "support_interface_spacing": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "support_interface_cross"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "support_interface_cross": "Simple"
               }
             },
             {
@@ -4000,7 +4374,11 @@
           "options": [
             "flush_into_infill",
             "flush_into_objects",
-            "flush_into_support"
+            "flush_into_support",
+            "fewer_filament_changes",
+            "skip_hidden_colors",
+            "colors_as_line_directions",
+            "purge_inside_part"
           ],
           "lines": [
             {
@@ -4029,6 +4407,42 @@
               "modes": {
                 "flush_into_support": "Simple"
               }
+            },
+            {
+              "options": [
+                "fewer_filament_changes"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "fewer_filament_changes": "Simple"
+              }
+            },
+            {
+              "options": [
+                "skip_hidden_colors"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "skip_hidden_colors": "Simple"
+              }
+            },
+            {
+              "options": [
+                "colors_as_line_directions"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "colors_as_line_directions": "Simple"
+              }
+            },
+            {
+              "options": [
+                "purge_inside_part"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "purge_inside_part": "Simple"
+              }
             }
           ],
           "source": "src/slic3r/GUI/Tab.cpp:3261",
@@ -4037,6 +4451,7 @@
         {
           "title": "Advanced",
           "options": [
+            "one_piece_colors",
             "interlocking_beam",
             "toolchange_ordering",
             "toolchange_cyclic_order",
@@ -4051,6 +4466,15 @@
             "interlocking_boundary_avoidance"
           ],
           "lines": [
+            {
+              "options": [
+                "one_piece_colors"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "one_piece_colors": "Simple"
+              }
+            },
             {
               "options": [
                 "interlocking_beam"
@@ -4276,6 +4700,7 @@
             "brim_width",
             "leading_brim_length",
             "extra_brim_width",
+            "brim_perforated",
             "brim_object_gap",
             "brim_flow_ratio",
             "brim_use_efc_outline",
@@ -4319,6 +4744,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:3295",
               "modes": {
                 "extra_brim_width": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "brim_perforated"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "brim_perforated": "Simple"
               }
             },
             {
@@ -4394,11 +4828,18 @@
             "slicing_mode",
             "print_sequence",
             "print_order",
+            "pause_for_inserts",
+            "hot_layer_after_pause",
             "spiral_mode",
             "spiral_mode_smooth",
+            "spiral_ribs",
             "spiral_mode_max_xy_smoothing",
             "spiral_starting_flow_ratio",
             "spiral_finishing_flow_ratio",
+            "vase_close_slopes",
+            "vase_rim_waves",
+            "vase_rim_height",
+            "vase_rim_twist",
             "timelapse_type",
             "enable_wrapping_detection"
           ],
@@ -4432,6 +4873,24 @@
             },
             {
               "options": [
+                "pause_for_inserts"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "pause_for_inserts": "Simple"
+              }
+            },
+            {
+              "options": [
+                "hot_layer_after_pause"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "hot_layer_after_pause": "Simple"
+              }
+            },
+            {
+              "options": [
                 "spiral_mode"
               ],
               "source": "src/slic3r/GUI/Tab.cpp:3308",
@@ -4446,6 +4905,15 @@
               "source": "src/slic3r/GUI/Tab.cpp:3309",
               "modes": {
                 "spiral_mode_smooth": "Simple"
+              }
+            },
+            {
+              "options": [
+                "spiral_ribs"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "spiral_ribs": "Simple"
               }
             },
             {
@@ -4473,6 +4941,42 @@
               "source": "src/slic3r/GUI/Tab.cpp:3312",
               "modes": {
                 "spiral_finishing_flow_ratio": "Advanced"
+              }
+            },
+            {
+              "options": [
+                "vase_close_slopes"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "vase_close_slopes": "Simple"
+              }
+            },
+            {
+              "options": [
+                "vase_rim_waves"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "vase_rim_waves": "Simple"
+              }
+            },
+            {
+              "options": [
+                "vase_rim_height"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "vase_rim_height": "Simple"
+              }
+            },
+            {
+              "options": [
+                "vase_rim_twist"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "vase_rim_twist": "Simple"
               }
             },
             {
@@ -4624,6 +5128,75 @@
             }
           ],
           "source": "src/slic3r/GUI/Tab.cpp:3317",
+          "icon": "fuzzy_skin"
+        },
+        {
+          "title": "Loop pile",
+          "options": [
+            "loop_pile",
+            "loop_pile_length",
+            "loop_pile_pitch",
+            "loop_pile_layer_interval",
+            "loop_pile_speed",
+            "loop_pile_fan_speed"
+          ],
+          "lines": [
+            {
+              "options": [
+                "loop_pile"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "loop_pile": "Simple"
+              }
+            },
+            {
+              "options": [
+                "loop_pile_length"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "loop_pile_length": "Simple"
+              }
+            },
+            {
+              "options": [
+                "loop_pile_pitch"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "loop_pile_pitch": "Simple"
+              }
+            },
+            {
+              "options": [
+                "loop_pile_layer_interval"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "loop_pile_layer_interval": "Simple"
+              }
+            },
+            {
+              "options": [
+                "loop_pile_speed"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "loop_pile_speed": "Simple"
+              }
+            },
+            {
+              "options": [
+                "loop_pile_fan_speed"
+              ],
+              "source": "src/slic3r/GUI/Tab.cpp",
+              "modes": {
+                "loop_pile_fan_speed": "Simple"
+              }
+            }
+          ],
+          "source": "src/slic3r/GUI/Tab.cpp",
           "icon": "fuzzy_skin"
         },
         {
@@ -4854,6 +5427,7 @@
     "wipe_inward": "Expert",
     "wipe_inward_distance": "Expert",
     "wipe_before_external_loop": "Advanced",
+    "prime_on_landing": "Simple",
     "slice_closing_radius": "Advanced",
     "resolution": "Advanced",
     "enable_arc_fitting": "Advanced",
@@ -4862,10 +5436,15 @@
     "elefant_foot_compensation": "Advanced",
     "elefant_foot_layers_density": "Expert",
     "elefant_foot_compensation_layers": "Advanced",
+    "widen_round_bottom": "Simple",
+    "extend_hovering_feet": "Simple",
     "precise_outer_wall": "Simple",
     "precise_z_height": "Advanced",
+    "keep_joint_gaps": "Simple",
     "adaptive_layer_height_error": "Advanced",
     "overhang_layer_contact": "Advanced",
+    "fit_sideways_holes": "Simple",
+    "round_coarse_curves": "Simple",
     "hole_to_polyhole": "Advanced",
     "hole_to_polyhole_threshold": "Advanced",
     "hole_to_polyhole_twisted": "Advanced",
@@ -4922,6 +5501,7 @@
     "nonplanar_flow_mod": "Expert",
     "nonplanar_strength_roads": "Expert",
     "wall_generator": "Advanced",
+    "fine_detail_walls": "Simple",
     "wall_transition_angle": "Advanced",
     "wall_transition_filter_deviation": "Advanced",
     "wall_transition_length": "Advanced",
@@ -4934,6 +5514,7 @@
     "wall_maximum_deviation": "Expert",
     "wall_sequence": "Advanced",
     "is_infill_first": "Advanced",
+    "first_layer_holes_last": "Simple",
     "wall_direction": "Advanced",
     "print_flow_ratio": "Advanced",
     "top_solid_infill_flow_ratio": "Advanced",
@@ -4953,6 +5534,7 @@
     "min_width_top_surface": "Advanced",
     "reduce_crossing_wall": "Advanced",
     "max_travel_detour_distance": "Advanced",
+    "short_strings": "Simple",
     "small_area_infill_flow_compensation": "Advanced",
     "small_area_infill_flow_compensation_model": "Advanced",
     "bridge_flow": "Advanced",
@@ -4975,6 +5557,15 @@
     "overhang_reverse_threshold": "Advanced",
     "wall_loops": "Simple",
     "alternate_extra_wall": "Advanced",
+    "brick_walls": "Simple",
+    "brick_wall_flow": "Advanced",
+    "reinforce_holes": "Simple",
+    "reinforce_feet": "Simple",
+    "join_hole_walls": "Simple",
+    "reinforce_teeth": "Simple",
+    "grip_ribs": "Simple",
+    "lines_follow_bands": "Simple",
+    "seal_floor_edges": "Simple",
     "detect_thin_wall": "Advanced",
     "top_shell_layers": "Simple",
     "top_shell_thickness": "Simple",
@@ -4994,6 +5585,11 @@
     "center_of_surface_pattern": "Expert",
     "top_bottom_infill_wall_overlap": "Advanced",
     "sparse_infill_density": "Simple",
+    "adaptive_stress_infill": "Simple",
+    "adaptive_stress_source": "Simple",
+    "adaptive_stress_loads": "Simple",
+    "adaptive_stress_max_density": "Simple",
+    "adaptive_stress_walls": "Simple",
     "fill_multiline": "Simple",
     "sparse_infill_pattern": "Simple",
     "z_rivets": "Simple",
@@ -5029,6 +5625,7 @@
     "filter_out_gap_fill": "Advanced",
     "separated_infills": "Expert",
     "infill_wall_overlap": "Advanced",
+    "weigh_down_base": "Simple",
     "align_infill_direction_to_model": "Advanced",
     "extra_solid_infills": "Advanced",
     "bridge_angle": "Advanced",
@@ -5047,6 +5644,7 @@
     "inner_wall_speed": "Advanced",
     "small_perimeter_speed": "Advanced",
     "small_perimeter_threshold": "Advanced",
+    "cool_by_thickness": "Advanced",
     "sparse_infill_speed": "Advanced",
     "internal_solid_infill_speed": "Advanced",
     "top_surface_speed": "Advanced",
@@ -5056,12 +5654,14 @@
     "support_interface_speed": "Advanced",
     "small_support_perimeter_speed": "Advanced",
     "small_support_perimeter_threshold": "Advanced",
+    "layer_time_by_height": "Simple",
     "enable_overhang_speed": "Advanced",
     "slowdown_for_curled_perimeters": "Advanced",
     "overhang_1_4_speed": "Advanced",
     "overhang_2_4_speed": "Advanced",
     "overhang_3_4_speed": "Advanced",
     "overhang_4_4_speed": "Advanced",
+    "max_overhang_speed_recovery": "Advanced",
     "bridge_speed": "Advanced",
     "internal_bridge_speed": "Advanced",
     "travel_speed": "Advanced",
@@ -5076,6 +5676,8 @@
     "top_surface_acceleration": "Advanced",
     "nonplanar_fallback_top_acceleration": "Advanced",
     "travel_acceleration": "Advanced",
+    "gentle_slow_layers": "Simple",
+    "steady_tall_parts": "Simple",
     "accel_to_decel_enable": "Advanced",
     "accel_to_decel_factor": "Advanced",
     "default_junction_deviation": "Advanced",
@@ -5090,6 +5692,8 @@
     "max_volumetric_extrusion_rate_slope": "Advanced",
     "max_volumetric_extrusion_rate_slope_segment_length": "Advanced",
     "extrusion_rate_smoothing_external_perimeter_only": "Advanced",
+    "max_outer_wall_speed_change": "Advanced",
+    "max_layer_time_change": "Advanced",
     "enable_support": "Simple",
     "support_type": "Simple",
     "nonplanar_auto_support": "Advanced",
@@ -5101,12 +5705,16 @@
     "raft_first_layer_density": "Advanced",
     "raft_first_layer_expansion": "Advanced",
     "support_on_build_plate_only": "Simple",
+    "support_strips": "Simple",
     "support_critical_regions_only": "Advanced",
     "support_remove_small_overhang": "Advanced",
+    "support_skip_small_gaps": "Simple",
+    "brace_tall_parts": "Simple",
     "raft_layers": "Advanced",
     "raft_contact_distance": "Advanced",
     "support_filament": "Simple",
     "support_interface_filament": "Simple",
+    "support_interface_flat_only": "Simple",
     "support_interface_not_for_body": "Simple",
     "support_ironing": "Advanced",
     "support_ironing_pattern": "Advanced",
@@ -5122,6 +5730,7 @@
     "support_interface_bottom_layers": "Advanced",
     "support_interface_pattern": "Advanced",
     "support_interface_spacing": "Advanced",
+    "support_interface_cross": "Simple",
     "nonplanar_support_interface": "Advanced",
     "support_bottom_interface_spacing": "Advanced",
     "support_expansion": "Advanced",
@@ -5179,6 +5788,11 @@
     "flush_into_infill": "Simple",
     "flush_into_objects": "Simple",
     "flush_into_support": "Simple",
+    "skip_hidden_colors": "Simple",
+    "fewer_filament_changes": "Simple",
+    "one_piece_colors": "Simple",
+    "colors_as_line_directions": "Simple",
+    "purge_inside_part": "Simple",
     "interlocking_beam": "Advanced",
     "toolchange_ordering": "Advanced",
     "toolchange_cyclic_order": "Expert",
@@ -5204,6 +5818,7 @@
     "brim_width": "Simple",
     "leading_brim_length": "Advanced",
     "extra_brim_width": "Advanced",
+    "brim_perforated": "Simple",
     "brim_object_gap": "Advanced",
     "brim_flow_ratio": "Advanced",
     "brim_use_efc_outline": "Advanced",
@@ -5214,11 +5829,18 @@
     "slicing_mode": "Advanced",
     "print_sequence": "Simple",
     "print_order": "Advanced",
+    "pause_for_inserts": "Simple",
+    "hot_layer_after_pause": "Simple",
     "spiral_mode": "Simple",
     "spiral_mode_smooth": "Simple",
+    "spiral_ribs": "Simple",
     "spiral_mode_max_xy_smoothing": "Advanced",
     "spiral_starting_flow_ratio": "Advanced",
     "spiral_finishing_flow_ratio": "Advanced",
+    "vase_close_slopes": "Simple",
+    "vase_rim_waves": "Simple",
+    "vase_rim_height": "Simple",
+    "vase_rim_twist": "Simple",
     "timelapse_type": "Simple",
     "enable_wrapping_detection": "Advanced",
     "fuzzy_skin": "Simple",
@@ -5233,6 +5855,12 @@
     "fuzzy_skin_ripple_offset": "Advanced",
     "fuzzy_skin_layers_between_ripple_offset": "Advanced",
     "fuzzy_skin_first_layer": "Simple",
+    "loop_pile": "Simple",
+    "loop_pile_length": "Simple",
+    "loop_pile_pitch": "Simple",
+    "loop_pile_layer_interval": "Simple",
+    "loop_pile_speed": "Simple",
+    "loop_pile_fan_speed": "Simple",
     "reduce_infill_retraction": "Advanced",
     "gcode_add_line_number": "Develop",
     "gcode_comments": "Advanced",
@@ -5527,7 +6155,7 @@
       "options": [
         "infill_anchor"
       ],
-      "condition": "((sparse_infill_density > 0) && (sparse_infill_pattern) != \"concentric\" && (sparse_infill_pattern) != \"spiralinset\")",
+      "condition": "((sparse_infill_density > 0) && (sparse_infill_pattern) != \"concentric\" && (sparse_infill_pattern) != \"spiralinset\" && (sparse_infill_pattern) != \"openflow\" && (sparse_infill_pattern) != \"onestroke\")",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:836",
       "condition_source": "have_infill_anchor"
@@ -5536,7 +6164,7 @@
       "options": [
         "infill_anchor_max"
       ],
-      "condition": "((sparse_infill_density > 0) && (sparse_infill_pattern) != \"concentric\" && (sparse_infill_pattern) != \"spiralinset\")",
+      "condition": "((sparse_infill_density > 0) && (sparse_infill_pattern) != \"concentric\" && (sparse_infill_pattern) != \"spiralinset\" && (sparse_infill_pattern) != \"openflow\" && (sparse_infill_pattern) != \"onestroke\")",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:837",
       "condition_source": "have_infill_anchor"
@@ -5590,7 +6218,7 @@
       "options": [
         "fill_multiline"
       ],
-      "condition": "((sparse_infill_pattern) == \"gyroid\" || (sparse_infill_pattern) == \"grid\" || (sparse_infill_pattern) == \"rectilinear\" || (sparse_infill_pattern) == \"tpmsd\" || (sparse_infill_pattern) == \"tpmsfk\" || (sparse_infill_pattern) == \"crosshatch\" || (sparse_infill_pattern) == \"honeycomb\" || (sparse_infill_pattern) == \"lateral-lattice\" || (sparse_infill_pattern) == \"lateral-honeycomb\" || (sparse_infill_pattern) == \"concentric\" || (sparse_infill_pattern) == \"cubic\" || (sparse_infill_pattern) == \"tri-hexagon\" || (sparse_infill_pattern) == \"alignedrectilinear\" || (sparse_infill_pattern) == \"lightning\" || (sparse_infill_pattern) == \"3dhoneycomb\" || (sparse_infill_pattern) == \"adaptivecubic\" || (sparse_infill_pattern) == \"supportcubic\"|| (sparse_infill_pattern) == \"triangles\" || (sparse_infill_pattern) == \"quartercubic\"|| (sparse_infill_pattern) == \"archimedeanchords\" || (sparse_infill_pattern) == \"hilbertcurve\" || (sparse_infill_pattern) == \"octagramspiral\")",
+      "condition": "((sparse_infill_pattern) == \"gyroid\" || (sparse_infill_pattern) == \"grid\" || (sparse_infill_pattern) == \"rectilinear\" || (sparse_infill_pattern) == \"tpmsd\" || (sparse_infill_pattern) == \"tpmsfk\" || (sparse_infill_pattern) == \"crosshatch\" || (sparse_infill_pattern) == \"honeycomb\" || (sparse_infill_pattern) == \"lateral-lattice\" || (sparse_infill_pattern) == \"lateral-honeycomb\" || (sparse_infill_pattern) == \"concentric\" || (sparse_infill_pattern) == \"cubic\" || (sparse_infill_pattern) == \"tri-hexagon\" || (sparse_infill_pattern) == \"alignedrectilinear\" || (sparse_infill_pattern) == \"lightning\" || (sparse_infill_pattern) == \"3dhoneycomb\" || (sparse_infill_pattern) == \"adaptivecubic\" || (sparse_infill_pattern) == \"supportcubic\"|| (sparse_infill_pattern) == \"triangles\" || (sparse_infill_pattern) == \"quartercubic\"|| (sparse_infill_pattern) == \"archimedeanchords\" || (sparse_infill_pattern) == \"hilbertcurve\" || (sparse_infill_pattern) == \"octagramspiral\" || (sparse_infill_pattern) == \"fastgrid\" || (sparse_infill_pattern) == \"adaptivetriangles\")",
       "effect": "enabled",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:860",
       "condition_source": "have_multiline_infill_pattern",
@@ -5699,7 +6327,8 @@
     },
     {
       "options": [
-        "spiral_mode_smooth"
+        "spiral_mode_smooth",
+        "spiral_ribs"
       ],
       "condition": "(spiral_mode)",
       "effect": "visible",
@@ -5735,9 +6364,21 @@
     },
     {
       "options": [
+        "vase_close_slopes",
+        "vase_rim_waves",
+        "vase_rim_height",
+        "vase_rim_twist"
+      ],
+      "condition": "(spiral_mode)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "has_spiral_vase"
+    },
+    {
+      "options": [
         "sparse_infill_smooth_factor"
       ],
-      "condition": "(sparse_infill_density > 0) && (((((sparse_infill_pattern)) == \"hilbertcurve\" || ((sparse_infill_pattern)) == \"octagramspiral\" || ((sparse_infill_pattern)) == \"lightning\" || ((sparse_infill_pattern)) == \"honeycomb\" || ((sparse_infill_pattern)) == \"3dhoneycomb\" || ((sparse_infill_pattern)) == \"concentric\" || ((sparse_infill_pattern)) == \"crosshatch\")) || ((((sparse_infill_pattern)) == \"grid\" || ((sparse_infill_pattern)) == \"triangles\" || ((sparse_infill_pattern)) == \"tri-hexagon\" || ((sparse_infill_pattern)) == \"cubic\") && ((fill_multiline) > 1)))",
+      "condition": "(sparse_infill_density > 0) && (((((sparse_infill_pattern)) == \"hilbertcurve\" || ((sparse_infill_pattern)) == \"octagramspiral\" || ((sparse_infill_pattern)) == \"lightning\" || ((sparse_infill_pattern)) == \"honeycomb\" || ((sparse_infill_pattern)) == \"3dhoneycomb\" || ((sparse_infill_pattern)) == \"concentric\" || ((sparse_infill_pattern)) == \"crosshatch\" || ((sparse_infill_pattern)) == \"fastgrid\")) || ((((sparse_infill_pattern)) == \"grid\" || ((sparse_infill_pattern)) == \"triangles\" || ((sparse_infill_pattern)) == \"tri-hexagon\" || ((sparse_infill_pattern)) == \"cubic\") && ((fill_multiline) > 1)))",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:902",
       "condition_source": "have_infill && is_smoothable_infill_pattern(pattern, config->opt_int(\"fill_multiline\"))"
@@ -5854,7 +6495,7 @@
       "options": [
         "separated_infills"
       ],
-      "condition": "(((((sparse_infill_pattern)) == \"monotonic\" || ((sparse_infill_pattern)) == \"monotonicline\" || ((sparse_infill_pattern)) == \"rectilinear\" || ((sparse_infill_pattern)) == \"alignedrectilinear\" || ((sparse_infill_pattern)) == \"zigzag\" || ((sparse_infill_pattern)) == \"crosszag\" || ((sparse_infill_pattern)) == \"lockedzag\" || ((sparse_infill_pattern)) == \"line\" || ((sparse_infill_pattern)) == \"grid\" || ((sparse_infill_pattern)) == \"triangles\" || ((sparse_infill_pattern)) == \"tri-hexagon\" || ((sparse_infill_pattern)) == \"cubic\" || ((sparse_infill_pattern)) == \"quartercubic\" || ((sparse_infill_pattern)) == \"honeycomb\" || ((sparse_infill_pattern)) == \"3dhoneycomb\" || ((sparse_infill_pattern)) == \"lateral-honeycomb\" || ((sparse_infill_pattern)) == \"lateral-lattice\" || ((sparse_infill_pattern)) == \"crosshatch\" || ((sparse_infill_pattern)) == \"tpmsd\" || ((sparse_infill_pattern)) == \"tpmsfk\" || ((sparse_infill_pattern)) == \"gyroid\" || ((sparse_infill_pattern)) == \"hilbertcurve\" || ((sparse_infill_pattern)) == \"archimedeanchords\" || ((sparse_infill_pattern)) == \"octagramspiral\")))",
+      "condition": "(((((sparse_infill_pattern)) == \"monotonic\" || ((sparse_infill_pattern)) == \"monotonicline\" || ((sparse_infill_pattern)) == \"rectilinear\" || ((sparse_infill_pattern)) == \"alignedrectilinear\" || ((sparse_infill_pattern)) == \"zigzag\" || ((sparse_infill_pattern)) == \"crosszag\" || ((sparse_infill_pattern)) == \"lockedzag\" || ((sparse_infill_pattern)) == \"line\" || ((sparse_infill_pattern)) == \"grid\" || ((sparse_infill_pattern)) == \"triangles\" || ((sparse_infill_pattern)) == \"tri-hexagon\" || ((sparse_infill_pattern)) == \"cubic\" || ((sparse_infill_pattern)) == \"quartercubic\" || ((sparse_infill_pattern)) == \"honeycomb\" || ((sparse_infill_pattern)) == \"3dhoneycomb\" || ((sparse_infill_pattern)) == \"lateral-honeycomb\" || ((sparse_infill_pattern)) == \"lateral-lattice\" || ((sparse_infill_pattern)) == \"crosshatch\" || ((sparse_infill_pattern)) == \"tpmsd\" || ((sparse_infill_pattern)) == \"tpmsfk\" || ((sparse_infill_pattern)) == \"gyroid\" || ((sparse_infill_pattern)) == \"hilbertcurve\" || ((sparse_infill_pattern)) == \"archimedeanchords\" || ((sparse_infill_pattern)) == \"octagramspiral\" || ((sparse_infill_pattern)) == \"fastgrid\" || ((sparse_infill_pattern)) == \"onestroke\" || ((sparse_infill_pattern)) == \"openflow\" || ((sparse_infill_pattern)) == \"staggered-triangles\")))",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:930",
       "condition_source": "is_separable_infill_pattern(pattern)"
@@ -6518,9 +7159,18 @@
     },
     {
       "options": [
+        "brim_perforated"
+      ],
+      "condition": "(brim_type != \"no_brim\") && !(belt_printer == true)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "have_brim && !belt_printer"
+    },
+    {
+      "options": [
         "brim_object_gap"
       ],
-      "condition": "(brim_type != \"no_brim\")",
+      "condition": "(brim_type != \"no_brim\") && !(brim_perforated == true)",
       "effect": "enabled",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:998",
       "condition_source": "have_brim"
@@ -6547,7 +7197,7 @@
       "options": [
         "brim_width"
       ],
-      "condition": "((brim_type != \"no_brim\") && brim_type != \"auto_brim\" && brim_type != \"painted\") || ((brim_type != \"no_brim\") && (belt_printer == true && (belt_slice_rotation == \"x\" || belt_slice_rotation == \"y\") && (belt_slice_rotation_angle >= 1 && belt_slice_rotation_angle <= 85 || belt_slice_rotation_angle <= -1 && belt_slice_rotation_angle >= -85)))",
+      "condition": "((brim_type != \"no_brim\") && brim_type != \"auto_brim\" && brim_type != \"lifting_edges\" && brim_type != \"painted\") || ((brim_type != \"no_brim\") && (belt_printer == true && (belt_slice_rotation == \"x\" || belt_slice_rotation == \"y\") && (belt_slice_rotation_angle >= 1 && belt_slice_rotation_angle <= 85 || belt_slice_rotation_angle <= -1 && belt_slice_rotation_angle >= -85)))",
       "effect": "enabled",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:1006",
       "condition_source": "have_brim_width || (have_brim && is_belt_tilted)"
@@ -6816,6 +7466,24 @@
     },
     {
       "options": [
+        "support_skip_small_gaps"
+      ],
+      "condition": "enable_support && (support_type == \"tree(auto)\" || support_type == \"normal(auto)\")",
+      "effect": "enabled",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "have_support_material && is_auto(support_type)"
+    },
+    {
+      "options": [
+        "support_strips"
+      ],
+      "condition": "enable_support && !support_on_build_plate_only && !support_critical_regions_only && support_top_z_distance > 0 && (support_type == \"tree(auto)\" || support_type == \"normal(auto)\") && support_style != \"native\"",
+      "effect": "enabled",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "support_span(config) > 0"
+    },
+    {
+      "options": [
         "support_critical_regions_only"
       ],
       "condition": "(enable_support || (raft_layers > 0 && !(belt_printer == true)))",
@@ -7034,7 +7702,7 @@
       "options": [
         "max_bridge_length"
       ],
-      "condition": "(enable_support && (support_type == \"tree(auto)\" || support_type == \"tree(manual)\"))",
+      "condition": "(enable_support && (support_type == \"tree(auto)\" || support_type == \"tree(manual)\" || support_strips))",
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:1078",
       "condition_source": "support_is_tree"
@@ -7064,6 +7732,15 @@
       "condition": "(enable_support || (raft_layers > 0 && !(belt_printer == true))) && (support_interface_top_layers > 0 || support_interface_bottom_layers > 0)",
       "effect": "enabled",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:1082",
+      "condition_source": "have_support_material && have_support_interface"
+    },
+    {
+      "options": [
+        "support_interface_cross"
+      ],
+      "condition": "(enable_support || (raft_layers > 0 && !(belt_printer == true))) && support_interface_top_layers > 0 && !support_ironing",
+      "effect": "enabled",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
       "condition_source": "have_support_material && have_support_interface"
     },
     {
@@ -7907,6 +8584,15 @@
     },
     {
       "options": [
+        "fewer_filament_changes"
+      ],
+      "condition": "!((print_sequence == \"by object\"))",
+      "effect": "enabled",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "print_sequence != by object"
+    },
+    {
+      "options": [
         "flush_into_infill"
       ],
       "condition": "(enable_prime_tower)",
@@ -8051,7 +8737,8 @@
     },
     {
       "options": [
-        "overhang_4_4_speed"
+        "overhang_4_4_speed",
+        "max_overhang_speed_recovery"
       ],
       "condition": "(enable_overhang_speed)",
       "effect": "visible",
@@ -8075,6 +8762,15 @@
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:1251",
       "condition_source": "!is_global_config"
+    },
+    {
+      "options": [
+        "support_interface_flat_only"
+      ],
+      "condition": "support_interface_filament&&enable_support",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "config->opt_int(\"support_interface_filament\") && config->opt_bool(\"enable_support\")"
     },
     {
       "options": [
@@ -8183,6 +8879,28 @@
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:1270",
       "condition_source": "is_ripple && has_fuzzy_skin"
+    },
+    {
+      "options": [
+        "loop_pile_length",
+        "loop_pile_pitch",
+        "loop_pile_layer_interval",
+        "loop_pile_speed",
+        "loop_pile_fan_speed"
+      ],
+      "condition": "(loop_pile)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "loop_pile"
+    },
+    {
+      "options": [
+        "fine_detail_walls"
+      ],
+      "condition": "!(wall_generator == \"arachne\") && !(spiral_mode)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "!have_arachne && !spiral_mode"
     },
     {
       "options": [
@@ -8666,7 +9384,7 @@
       "options": [
         "sparse_infill_rotate_template"
       ],
-      "condition": "!(((sparse_infill_pattern) == \"adaptivecubic\" || (sparse_infill_pattern) == \"supportcubic\"))",
+      "condition": "!(((sparse_infill_pattern) == \"adaptivecubic\" || (sparse_infill_pattern) == \"supportcubic\" || (sparse_infill_pattern) == \"adaptivetriangles\"))",
       "effect": "enabled",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp:1359",
       "condition_source": "!FillAdaptive"
@@ -8824,13 +9542,89 @@
       "effect": "visible",
       "source": "src/slic3r/GUI/ConfigManipulation.cpp",
       "condition_source": "z_rivets"
+    },
+    {
+      "options": [
+        "brick_wall_flow"
+      ],
+      "condition": "(brick_walls != \"none\")",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "brick_walls"
+    },
+    {
+      "options": [
+        "adaptive_stress_infill"
+      ],
+      "condition": "((sparse_infill_density > 0) && sparse_infill_density < 100)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "have_infill"
+    },
+    {
+      "options": [
+        "adaptive_stress_max_density"
+      ],
+      "condition": "((sparse_infill_density > 0) && sparse_infill_density < 100 && adaptive_stress_infill)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "have_adaptive_stress"
+    },
+    {
+      "options": [
+        "adaptive_stress_walls"
+      ],
+      "condition": "((sparse_infill_density > 0) && sparse_infill_density < 100 && wall_loops > 1)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "have_infill && have_perimeters"
+    },
+    {
+      "options": [
+        "adaptive_stress_source",
+        "adaptive_stress_loads"
+      ],
+      "condition": "((sparse_infill_density > 0) && sparse_infill_density < 100 && (adaptive_stress_infill || adaptive_stress_walls > 0))",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "have_stress_field"
+    },
+    {
+      "options": [
+        "sparse_infill_pattern",
+        "gyroid_optimized",
+        "infill_complete_top",
+        "infill_lock_depth",
+        "infill_overhang_angle",
+        "infill_shift_step",
+        "lateral_lattice_angle_1",
+        "lateral_lattice_angle_2",
+        "lightning_overhang_angle",
+        "lightning_prune_angle",
+        "lightning_straightening_angle",
+        "skeleton_infill_density",
+        "skeleton_infill_line_width",
+        "skin_infill_density",
+        "skin_infill_depth",
+        "skin_infill_line_width",
+        "sparse_infill_smooth_factor",
+        "symmetric_infill_y_axis",
+        "tpms_adaptive",
+        "tpms_adaptive_gradient",
+        "tpms_interior_density"
+      ],
+      "condition": "!(adaptive_stress_infill)",
+      "effect": "visible",
+      "source": "src/slic3r/GUI/ConfigManipulation.cpp",
+      "condition_source": "!have_adaptive_stress",
+      "when": "((sparse_infill_density > 0) && sparse_infill_density < 100 && adaptive_stress_infill)"
     }
   ],
   "source_counts": [
     {
       "function": "TabPrint::build",
       "pages": 6,
-      "groups": 47
+      "groups": 48
     }
   ],
   "extraction_warnings": [],

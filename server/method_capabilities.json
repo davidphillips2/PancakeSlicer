@@ -56,6 +56,15 @@
       "readiness": "curved_tops"
     },
     {
+      "id": "stress",
+      "target": "mode",
+      "hardware": "known",
+      "readiness": "curved_tops",
+      "settingPrefixes": [
+        "nonplanar_stress_"
+      ]
+    },
+    {
       "id": "slant",
       "target": "mode",
       "hardware": "known",

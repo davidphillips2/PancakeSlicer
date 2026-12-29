@@ -6,16 +6,17 @@ import { Check } from '../components/Check';
 import { Dropdown } from '../components/Dropdown';
 import { confirmDialog } from '../components/Ask';
 import { toast } from '../state/store';
-import { openWithUnsaved, projectListSnapshot, refreshProjects, subscribeProjectList, useProject } from '../flow/project';
+import { openWithUnsaved, projectListSnapshot, refreshProjects, showBeforeSaved, subscribeProjectList, useProject } from '../flow/project';
 import { useMachine } from '../flow/fsm';
 import { projectsOps, runProjectsOp } from '../flow/projects-ops';
 import { createSelection, reduceSelection, selectedVisible, type SelectionEvent } from '../profiles/selection';
 import { deleteProject, duplicateProject, listTrash, openProject, useProjects, type ListedProject } from './api';
-import { childFolders, createFolder, deleteFolder, FOLDER_NAME_MAX, folderPath, folderTree, moveFolder, moveProjects, renameFolder, useFolders, type Folder } from './folders';
+import { childFolders, createFolder, deleteFolder, FOLDER_NAME_MAX, folderPath, folderTree, moveFolder, moveProjects, newFolderId, renameFolder, useFolders, type Folder } from './folders';
 import { fileVerbs, newProjectFrom } from './verbs';
 import { setProjectsQuery, useProjectsQuery } from './query';
 import { projectStore, type ProjectCommandStatus, type ProjectStore } from '../persist/backend';
 import { preferenceJson, preferenceText, savedPreferencesSnapshot, savePreferences, subscribeSavedPreferences, usePreference } from '../saved-preferences';
+import { edited } from './edited';
 import './projects.css';
 import { Caret } from '../components/Caret';
 import { createPortal } from 'react-dom';
@@ -41,16 +42,6 @@ const DRAG = 'application/x-orca-projects', FOLDER_DRAG = 'application/x-orca-fo
 let lastPlace: Place = {kind:'home'};
 const collapsed = new Set<string>();
 
-const ago = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' });
-function edited(t: number) {
-  if(!t)return '—';
-  const s = (t - Date.now()) / 1000;
-  if (s > -60) return ago.format(0, 'minute');
-  if (s > -3600) return ago.format(Math.round(s / 60), 'minute');
-  if (s > -86400) return ago.format(Math.round(s / 3600), 'hour');
-  if (s > -7 * 86400) return ago.format(Math.round(s / 86400), 'day');
-  return new Date(t).toLocaleDateString();
-}
 const objects = (n: number) => `${n} ${n===1?'object':'objects'}`;
 const count = (n: number, one: string, many: string) => `${n} ${n===1?one:many}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -90,8 +81,8 @@ function Item({p,view,trash,current,selected,selecting,focused,favorite,canFavor
   p:ProjectMeta;view:View;trash:boolean;current:boolean;selected:boolean;selecting:boolean;focused:boolean;favorite:boolean;canFavorite:boolean;renaming:boolean;blocked:boolean;folder?:string;
   setRenaming(on:boolean):void;select(event:SelectionEvent):void;onMenu(at:{x:number;y:number}):void;onFavorite():void;onRestore():void;onDrag(e:DragEvent):void;onDragEnd():void;
 }) {
-  const committed=useRef(false),[renameError,setRenameError]=useState<string|null>(null),[renameSaving,setRenameSaving]=useState(false);
-  const commit=async(name:string)=>{if(committed.current)return;if(!name.trim()){setRenameError('Give it a name!');return;}if(name.trim()===p.name){setRenaming(false);return;}committed.current=true;setRenameSaving(true);try{await (await import('../flow/project')).renameProject(p.id,name.trim());setRenameError(null);setRenaming(false);}catch(error){setRenameError(message(error));committed.current=false;}finally{setRenameSaving(false);}};
+  const committed=useRef(false),[renameError,setRenameError]=useState<string|null>(null);
+  const commit=async(name:string)=>{if(committed.current)return;if(!name.trim()){setRenameError('Give it a name!');return;}if(name.trim()===p.name){setRenaming(false);return;}committed.current=true;setRenameError(null);setRenaming(false);try{await (await import('../flow/project')).renameProject(p.id,name.trim());}catch(error){setRenameError(message(error));committed.current=false;}};
   useEffect(()=>{if(renaming)committed.current=false;},[renaming]);
   const click=(e:MouseEvent<HTMLElement>)=>{
     if(renaming || (e.target as Element).closest('button,input,.pj-check'))return;
@@ -102,7 +93,7 @@ function Item({p,view,trash,current,selected,selecting,focused,favorite,canFavor
   };
   const more=(e:MouseEvent<HTMLButtonElement>)=>{const r=e.currentTarget.getBoundingClientRect();onMenu({x:r.left,y:r.bottom+2});};
   const name=renaming
-    ? <input className="text pj-rename" disabled={renameSaving || blocked} aria-busy={renameSaving} autoFocus defaultValue={p.name} aria-label="Project name" onClick={e=>e.stopPropagation()} onFocus={e=>e.currentTarget.select()} onBlur={e=>commit(e.currentTarget.value)} onKeyDown={e=>{e.stopPropagation();if(e.key==='Enter')commit(e.currentTarget.value);else if(e.key==='Escape'){committed.current=true;setRenaming(false);}}}/>
+    ? <input className="text pj-rename" disabled={blocked} autoFocus defaultValue={p.name} aria-label="Project name" onClick={e=>e.stopPropagation()} onFocus={e=>e.currentTarget.select()} onBlur={e=>commit(e.currentTarget.value)} onKeyDown={e=>{e.stopPropagation();if(e.key==='Enter')commit(e.currentTarget.value);else if(e.key==='Escape'){committed.current=true;setRenaming(false);}}}/>
     : <span className="pj-name">{p.name}</span>;
   const check=!trash && <span className="pj-check"><Check checked={selected} aria-label={`Select ${p.name}`} onCheckedChange={()=>select({type:'CLICK',key:p.id,toggle:true})}/></span>;
   const actions=trash
@@ -156,6 +147,8 @@ function Projects() {
   useEffect(()=>{let active=true;void projectStore().then(store=>{if(active)setStorage(store);});return()=>{active=false;};},[status.state==='ready']);
   const commands=useSyncExternalStore(storage ? storage.subscribeCommands : noSubscribe,storage ? storage.commands : emptyCommands);
   const blocked=(id:string)=>commands.some(c=>c.id===id);
+  const waiting=commands.filter(c=>c.state==='preparing' || c.state==='sending').map(c=>c.operationId).join(),[slow,setSlow]=useState('');
+  useEffect(()=>{if(!waiting)return;const timer=setTimeout(()=>setSlow(waiting),3000);return()=>clearTimeout(timer);},[waiting]);
   usePreference('projects.favorites');usePreference('projects.view');usePreference('projects.sort');
   const favoriteIds=preferenceJson<unknown>('projects.favorites',[]),favorites=new Set(Array.isArray(favoriteIds)?favoriteIds.filter((id):id is string=>typeof id==='string'):[]),favoriteKey=[...favorites].join('\n');
   const view:View=preferenceText('projects.view')==='list'?'list':'grid';
@@ -229,7 +222,7 @@ function Projects() {
     if(undo){await restore([undo]);return;}
     await runProjectsOp('retrying',async()=>{
       if(!trashRestores.has(p.id))trashRestores.set(p.id,p.revision);
-      setError(null);
+      setError(null);setTrash(rows=>rows?.filter(x=>x.id!==p.id) ?? null);
       try{await (await import('../flow/project')).restoreArchivedProject(p.id,trashRestores.get(p.id));trashRestores.delete(p.id);toast('restored_3', { name: p.name });}
       catch(error){setError(`Couldn't finish restoring: ${message(error)}`);}
       finally{void loadTrash();}
@@ -264,13 +257,13 @@ function Projects() {
     const unsaved=targets.find(p=>openWithUnsaved(p.id));
     if(unsaved && !await confirmDialog('Discard your unsaved changes?',`Heads up! ${unsaved.name} is open with unsaved changes — moving it to Trash will discard them.`,['Discard and move to Trash','Cancel'],true))return;
     if(ask && !unsaved && !await confirmDialog(targets.length===1?'Move to Trash?':`Move ${targets.length} projects to Trash?`,names(targets),['Move to Trash','Cancel'],true))return;
-    await runProjectsOp('deleting',async()=>{
+    await runProjectsOp('deleting',()=>showBeforeSaved(targets.map(p=>({id:p.id,change:null})),async()=>{
     setError(null);const undo:ProjectUndo[]=[],failed:string[]=[];
     for(const p of targets){const run=await deleteProject(p.id);if(run){const entry={id:p.id,name:p.name,run};undo.push(entry);projectUndos.set(p.id,entry);}else failed.push(p.name);}
       setSelection(s=>reduceSelection(s,{type:'SYNC',scope:'projects',visible:visible.filter(id=>!undo.some(p=>p.id===id))}));
       if(failed.length && undo.length)setError(`Moved ${undo.length} to Trash, but ${failed.length} couldn't be moved: ${failed.join(', ')}.`);
       if(undo.length)toast('moved_trash', { value: undo.length===1?undo[0].name:`${undo.length} projects` }, { action: {label:'Undo',run:()=>void restore(undo)} });
-    });
+    }));
   };
   const onKey=(e:KeyboardEvent)=>{
     const command=e.ctrlKey||e.metaKey,focus=(e.target as Element).closest<HTMLElement>('.pj-item[data-id]')?.dataset.id ?? focusKey;
@@ -318,7 +311,7 @@ function Projects() {
   };
   const uniqueName=(parent:string|null)=>{const taken=new Set(childFolders(folders,parent).map(f=>f.name.toLocaleLowerCase()));let name='New folder';for(let n=2;taken.has(name.toLocaleLowerCase());n++)name=`New folder ${n}`;return name;};
   const newFolder=async(parent:string|null,ids?:readonly string[])=>{
-    try{const id=await createFolder(uniqueName(parent),parent);if(parent)collapsed.delete(parent);if(ids?.length)await moveProjects(ids,id);setEditing(id);}
+    try{const id=newFolderId(),made=createFolder(id,uniqueName(parent),parent);if(parent)collapsed.delete(parent);setEditing(id);if(ids?.length)await Promise.all([made,moveProjects(ids,id)]);else await made;}
     catch(error){setError(`Oops! Couldn't create folder: ${message(error)}`);}
   };
   const named=(f:Folder)=>async(name:string|null)=>{
@@ -352,7 +345,7 @@ function Projects() {
     const n=counts.inFolder.get(f.id) ?? 0,inner=childFolders(folders,f.id).length;
     const detail=[`${count(n,'project moves','projects move')} to Unsorted.`,inner?`${count(inner,'folder moves','folders move')} up a level.`:''].filter(Boolean).join(' ');
     if(!await confirmDialog(`Delete “${f.name}”?`,detail,['Delete folder','Cancel'],true))return;
-    try{await deleteFolder(f.id);if(place.kind==='folder' && place.id===f.id)go(f.parentId?{kind:'folder',id:f.parentId}:{kind:'home'});toast('deleted', { name: f.name });}
+    try{if(place.kind==='folder' && place.id===f.id)go(f.parentId?{kind:'folder',id:f.parentId}:{kind:'home'});await deleteFolder(f.id);toast('deleted', { name: f.name });}
     catch(error){setError(`Oops! Couldn't delete: ${message(error)}`);}
   };
   const moveEntries=(ids:readonly string[]):MenuEntry[]=>{
@@ -442,7 +435,9 @@ function Projects() {
       {failed && !loading && <div className="pj-line" role="alert"><span>{failed}</span><button type="button" className="btn" onClick={()=>{if(inTrash)void loadTrash();else void refreshProjects();}}>Retry</button></div>}
       {error && <div className="pj-line" role="alert"><span>{error}</span><button type="button" className="btn-ghost" onClick={()=>setError(null)}>Dismiss</button></div>}
       {commands.map(command=>{
-        const pending=command.state==='preparing' || command.state==='sending',name=list?.find(p=>p.id===command.id)?.name ?? trash?.find(p=>p.id===command.id)?.name ?? command.name ?? 'Project';
+        const pending=command.state==='preparing' || command.state==='sending';
+        if(pending && !slow.includes(command.operationId) || command.state==='acknowledged' && writing)return null;
+        const name=list?.find(p=>p.id===command.id)?.name ?? trash?.find(p=>p.id===command.id)?.name ?? command.name ?? 'Project';
         const state=pending?'Saving…':command.state==='acknowledged'?'Saved':command.held?command.error:command.state==='conflict'?`Changed elsewhere: ${command.error}`:`Not saved: ${command.error}`;
         return <div className={`pj-line${command.state==='failed'||command.state==='conflict'?' bad':''}`} key={command.operationId} aria-busy={pending} role="status">
           <span><strong>{commandVerb[command.kind]} {name}</strong><Sep/>{state}</span>

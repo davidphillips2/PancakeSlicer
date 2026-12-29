@@ -105,6 +105,7 @@ public:
     bool  ReadSTLFile(const char *input_file, bool repair = true, ImportstlProgressFn stlFn = nullptr, int custom_header_length = 80);
     bool write_ascii(const char* output_file) const;
     bool write_binary(const char* output_file) const;
+    void set_repaired_errors(const RepairedMeshErrors& errors) { m_stats.repaired_errors = errors; }
     float volume();
     void WriteOBJFile(const char* output_file) const;
     void scale(float factor);

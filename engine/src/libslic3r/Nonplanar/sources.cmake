@@ -1,23 +1,12 @@
 set(nonplanar_sources
     Nonplanar/AdaptiveBands.cpp
     Nonplanar/AdaptiveBands.hpp
-    Nonplanar/Atom/border.cpp
-    Nonplanar/Atom/stitcher.cpp
-    Nonplanar/Atom/stripe.cpp
-    Nonplanar/Atom/stripes.cpp
-    Nonplanar/Atom/subdivide.cpp
     Nonplanar/AtomToolpath.cpp
     Nonplanar/AtomToolpath.hpp
     Nonplanar/AutoMode.cpp
     Nonplanar/AutoMode.hpp
-    Nonplanar/AutoOrient.cpp
-    Nonplanar/AutoOrient.hpp
-    Nonplanar/BeadModel.cpp
-    Nonplanar/BeadModel.hpp
     Nonplanar/Calibration.cpp
     Nonplanar/Calibration.hpp
-    Nonplanar/ClearanceTerms.cpp
-    Nonplanar/ClearanceTerms.hpp
     Nonplanar/ConformalBottom.cpp
     Nonplanar/ConformalBottom.hpp
     Nonplanar/ConformalIroning.cpp
@@ -37,66 +26,37 @@ set(nonplanar_sources
     Nonplanar/CurvedTopsBoundary.cpp
     Nonplanar/CurvedTopsContinuous.cpp
     Nonplanar/CurvedTopsContinuous.hpp
-    Nonplanar/CurvedTopsFacet.cpp
-    Nonplanar/CurvedTopsFacet.hpp
-    Nonplanar/CurvedTopsOrder.cpp
-    Nonplanar/CurvedTopsOrder.hpp
     Nonplanar/CurvedTopsSchedule.cpp
     Nonplanar/CurvedTopsSchedule.hpp
     Nonplanar/CurvedTopsSurface.cpp
     Nonplanar/CurvedTopsSurface.hpp
     Nonplanar/DeformSlice.cpp
     Nonplanar/DeformSlice.hpp
-    Nonplanar/FieldObjective.cpp
-    Nonplanar/FieldObjective.hpp
-    Nonplanar/FieldOrder.cpp
-    Nonplanar/FieldOrder.hpp
-    Nonplanar/FieldTerm.cpp
-    Nonplanar/FieldTerm.hpp
-    Nonplanar/FirmwareTime.cpp
-    Nonplanar/FirmwareTime.hpp
-    Nonplanar/FlowMod.cpp
-    Nonplanar/FlowMod.hpp
     Nonplanar/HeadBoxLabel.hpp
-    Nonplanar/HeadEnvelope.cpp
-    Nonplanar/HeadEnvelope.hpp
-    Nonplanar/HeightField.cpp
-    Nonplanar/HeightField.hpp
     Nonplanar/LayerField.hpp
-    Nonplanar/LayerFieldOpt.cpp
-    Nonplanar/LayerFieldOpt.hpp
     Nonplanar/LayerSchedule.cpp
     Nonplanar/LayerSchedule.hpp
     Nonplanar/LayerSources.cpp
     Nonplanar/LayerSources.hpp
     Nonplanar/LeanVase.cpp
     Nonplanar/LeanVase.hpp
-    Nonplanar/MaterialRules.cpp
-    Nonplanar/MaterialRules.hpp
+    Nonplanar/LoopPile.cpp
+    Nonplanar/LoopPile.hpp
     Nonplanar/Multiplanar.cpp
     Nonplanar/Multiplanar.hpp
     Nonplanar/MultiplanarConfirm.cpp
     Nonplanar/MultiplanarConfirm.hpp
-    Nonplanar/NativeLayers.cpp
-    Nonplanar/NativeLayers.hpp
     Nonplanar/NativePrint.cpp
     Nonplanar/NativePrint.hpp
-    Nonplanar/NpField.cpp
-    Nonplanar/NpField.hpp
-    Nonplanar/OneShotField.cpp
-    Nonplanar/OneShotField.hpp
+    Nonplanar/OneShotState.hpp
     Nonplanar/OrientationField.cpp
     Nonplanar/OrientationField.hpp
     Nonplanar/PatchPreview.cpp
     Nonplanar/PatchPreview.hpp
     Nonplanar/PatchTools.cpp
     Nonplanar/PatchTools.hpp
-    Nonplanar/RegionDetect.cpp
-    Nonplanar/RegionDetect.hpp
     Nonplanar/RegionMask.cpp
     Nonplanar/RegionMask.hpp
-    Nonplanar/Repair.cpp
-    Nonplanar/Repair.hpp
     Nonplanar/Report.cpp
     Nonplanar/Report.hpp
     Nonplanar/Rests.cpp
@@ -122,28 +82,88 @@ set(nonplanar_sources
     Nonplanar/StageCache.hpp
     Nonplanar/StrengthRoads.cpp
     Nonplanar/StrengthRoads.hpp
-    Nonplanar/StrengthTerm.cpp
-    Nonplanar/StrengthTerm.hpp
+    Nonplanar/StressField.cpp
+    Nonplanar/StressField.hpp
     Nonplanar/SubLayerWalls.cpp
     Nonplanar/SubLayerWalls.hpp
-    Nonplanar/SurfaceClip.cpp
-    Nonplanar/SurfaceClip.hpp
-    Nonplanar/TiltBudget.cpp
-    Nonplanar/TiltBudget.hpp
     Nonplanar/TopTexture.cpp
     Nonplanar/TopTexture.hpp
     Nonplanar/Validate.cpp
     Nonplanar/Wave.cpp
     Nonplanar/Wave.hpp
+    Nonplanar/WaveVase.cpp
+    Nonplanar/WaveVase.hpp
 )
 
-set(nonplanar_utility_sources
+set(nonplanar_core_sources
+    Nonplanar/Atom/border.cpp
+    Nonplanar/Atom/stitcher.cpp
+    Nonplanar/Atom/stripe.cpp
+    Nonplanar/Atom/stripes.cpp
+    Nonplanar/Atom/subdivide.cpp
+    Nonplanar/AutoOrient.cpp
+    Nonplanar/AutoOrient.hpp
+    Nonplanar/BeadModel.cpp
+    Nonplanar/BeadModel.hpp
+    Nonplanar/CurvedTopsFacet.cpp
+    Nonplanar/CurvedTopsFacet.hpp
+    Nonplanar/CurvedTopsOrder.cpp
+    Nonplanar/CurvedTopsOrder.hpp
+    Nonplanar/FieldOrder.cpp
+    Nonplanar/FieldOrder.hpp
+    Nonplanar/FieldProfile.cpp
+    Nonplanar/FieldProfile.hpp
+    Nonplanar/FlowMod.cpp
+    Nonplanar/FlowMod.hpp
+    Nonplanar/GrainField.cpp
+    Nonplanar/GrainField.hpp
+    Nonplanar/HeadEnvelope.cpp
+    Nonplanar/HeadEnvelope.hpp
+    Nonplanar/HeightField.cpp
+    Nonplanar/HeightField.hpp
+    Nonplanar/LayerFieldOpt.cpp
+    Nonplanar/LayerFieldOpt.hpp
+    Nonplanar/MaterialRules.cpp
+    Nonplanar/MaterialRules.hpp
+    Nonplanar/NativeLayers.cpp
+    Nonplanar/NativeLayers.hpp
+    Nonplanar/NpField.cpp
+    Nonplanar/NpField.hpp
     Nonplanar/Npy.cpp
     Nonplanar/Npy.hpp
+    Nonplanar/RegionDetect.cpp
+    Nonplanar/RegionDetect.hpp
+    Nonplanar/Repair.cpp
+    Nonplanar/Repair.hpp
     Nonplanar/Research.cpp
     Nonplanar/Research.hpp
     Nonplanar/Sha256.cpp
     Nonplanar/Sha256.hpp
+    Nonplanar/SurfaceClip.cpp
+    Nonplanar/SurfaceClip.hpp
+    Nonplanar/TiltBudget.cpp
+    Nonplanar/TiltBudget.hpp
+)
+
+set(nonplanar_research_sources
+    Nonplanar/ClearanceTerms.cpp
+    Nonplanar/ClearanceTerms.hpp
+    Nonplanar/FieldObjective.cpp
+    Nonplanar/FieldObjective.hpp
+    Nonplanar/FieldTerm.cpp
+    Nonplanar/FieldTerm.hpp
+    Nonplanar/OneShotField.cpp
+    Nonplanar/OneShotField.hpp
+    Nonplanar/StrengthTerm.cpp
+    Nonplanar/StrengthTerm.hpp
+)
+
+set(nonplanar_research_core_sources
     Nonplanar/StudentNet.cpp
     Nonplanar/StudentNet.hpp
 )
+
+if (PANCAKE_ENABLE_RESEARCH_OPTIMIZERS)
+    list(APPEND nonplanar_sources ${nonplanar_research_sources})
+    list(APPEND nonplanar_core_sources ${nonplanar_research_core_sources})
+endif ()

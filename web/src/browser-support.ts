@@ -12,10 +12,14 @@ export function graphicsCapability(): GraphicsCapability {
   const canvas = document.createElement('canvas');
   const gl = canvas.getContext('webgl2', { alpha: true, depth: true, stencil: false, antialias: true, premultipliedAlpha: true,
     preserveDrawingBuffer: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false });
+  gl?.flush();
   if (gl) probed = canvas;
   return graphics = gl ? { webgl2: true }
     : { webgl2: false, reason: 'Oops! The 3D viewport needs WebGL2 to run. Please enable hardware acceleration in your browser or update your graphics driver.' };
 }
+let graphicsWarmed = () => {};
+export const graphicsWarm = new Promise<void>((resolve) => { graphicsWarmed = resolve; });
+
 export function takeProbedCanvas(): HTMLCanvasElement | undefined {
   const canvas = probed;
   probed = undefined;
@@ -41,20 +45,23 @@ export async function checkBrowserSupport(): Promise<void> {
       typeof ReadableStream === 'undefined' || typeof TransformStream === 'undefined' ||
       typeof DecompressionStream === 'undefined' || typeof ResizeObserver === 'undefined' ||
       typeof Blob === 'undefined' || typeof Blob.prototype.stream !== 'function' ||
-      typeof BroadcastChannel === 'undefined' || typeof EventSource === 'undefined')
-    throw new Error('Oops! Your browser is missing a few features PancakeSlicer needs (web workers, streaming, ResizeObserver, or tab messaging).');
+      typeof EventSource === 'undefined')
+    throw new Error('Oops! Your browser is missing a few features PancakeSlicer needs (web workers, streaming, or ResizeObserver).');
 
   await new Promise<void>((resolve, reject) => {
     const worker = new Worker(new URL('./browser-support.worker.ts', import.meta.url), { type: 'module' });
     const finish = (error?: string) => {
       clearTimeout(timeout);
-      worker.terminate();
+      setTimeout(stop, error ? 0 : 2000);
       if (error) reject(new Error(error));
       else resolve();
     };
+    const stop = () => { worker.terminate(); graphicsWarmed(); };
     const timeout = setTimeout(() => finish('Oops! A background worker couldn\'t start. Check your browser settings and reload the page.'), 15000);
-    worker.onmessage = (event: MessageEvent<{ module: string; error: string }>) =>
-      finish(event.data.module ? event.data.error || undefined : 'Oops! Background workers aren\'t supported in this browser.');
+    worker.onmessage = (event: MessageEvent<{ module: string; error: string; graphics?: boolean }>) => {
+      if (event.data.graphics) stop();
+      else finish(event.data.module ? event.data.error || undefined : 'Oops! Background workers aren\'t supported in this browser.');
+    };
     worker.onerror = (event) => {
       event.preventDefault();
       finish('Oops! Background workers couldn\'t load. Check your browser settings or ask your admin to allow worker scripts.');

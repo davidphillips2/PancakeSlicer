@@ -12,7 +12,6 @@ import (
 	"maps"
 	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -70,7 +69,13 @@ func (s *Server) compatHandler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		var token *Token
 		if first, tail, ok := compatTokenSegment(rest); ok {
-			token = s.tokens.bySecret(first)
+			if token = s.tokens.bySecret(first); token == nil && s.tokens.required() {
+				if s.tokens.throttled(s.clientIP(r)) {
+					compatError(w, 429, "Too many wrong slice tokens.", "Wait a few minutes and try again.")
+					return
+				}
+				s.tokens.authFailed(s.clientIP(r))
+			}
 			rest = tail
 		} else {
 			token = s.tokens.identify(r)
@@ -86,7 +91,9 @@ func (s *Server) compatHandler() http.Handler {
 			}
 		}
 		if token != nil {
-			r = withToken(r, token)
+			bound, release := s.tokens.bind(r, token)
+			defer release()
+			r = bound
 		}
 		switch {
 		case r.Method == "GET" && rest == "health":
@@ -189,11 +196,11 @@ func projectProfiles(path string) (printer map[string]json.RawMessage, process m
 }
 
 func (s *Server) compatSlice(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadSize)
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.live().MaxUploadSize)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			compatError(w, 413, "Oops! That file is too big", fmt.Sprintf("The upload limit is %d MB.", s.cfg.MaxUploadSize>>20))
+			compatError(w, 413, "Oops! That file is too big", fmt.Sprintf("The upload limit is %d MB.", s.cfg.live().MaxUploadSize>>20))
 			return
 		}
 		compatError(w, 400, "Couldn't read that upload", err.Error())
@@ -313,7 +320,7 @@ func (s *Server) compatSlice(w http.ResponseWriter, r *http.Request) {
 		compatError(w, 422, "Hold on—that path hits the print head", j.curveRefusal())
 		return
 	}
-	out, err := os.Open(j.OutputPath(j.Request.Output))
+	out, err := openStored(j.OutputPath(j.Request.Output))
 	if err != nil {
 		compatError(w, 500, "Couldn't find the sliced file", err.Error())
 		return

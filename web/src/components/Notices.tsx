@@ -75,7 +75,7 @@ export function useNoticeLane(msg: ReactNode): Element | null {
 }
 
 export function SliceFailed({ error, code, onClose }: { error: string; code: string; onClose(): void }) {
-  const { title, step } = sliceFailure(code);
+  const { title, step, known } = sliceFailure(code);
   const canRetry = useStore((s) => s.objects.length > 0);
   const [copied, setCopied] = useState(false);
   return (
@@ -84,7 +84,7 @@ export function SliceFailed({ error, code, onClose }: { error: string; code: str
         <Glyph name="close" size={14} />
       </button>
       <div className="notif-title">{title}</div>
-      <div className="notif-body">{step ?? error}</div>
+      <div className="notif-body">{known || error.length > 240 ? step ?? error : error}</div>
       <div className="slice-failed-actions">
         {canRetry && <button type="button" className="btn-primary" onClick={() => void slice()}>Slice again</button>}
         <details>

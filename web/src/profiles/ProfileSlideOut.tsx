@@ -1,5 +1,5 @@
 import { recordOf } from './view';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { closeSlideOut, openSlideOutEditor } from '../navigation';
 import { getState, useStore, type SlideOutTarget } from '../state/store';
 import { ProfileEditor } from './ProfileEditor';
@@ -7,19 +7,10 @@ import { draftStorageKey, projectDeltaKey, sharedDraft, updateSharedDraft } from
 import { focusSetting } from './settings-focus';
 import './profile-slide-out.css';
 
-const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-
 export default function ProfileSlideOut() {
   const target = useStore((s) => (s.tab === 'prepare' ? s.slideOut : null));
-  const [shown, setShown] = useState<SlideOutTarget | null>(target), [closing, setClosing] = useState(false), panel = useRef<HTMLElement>(null);
+  const panel = useRef<HTMLElement>(null);
   useEffect(() => { if (target) panel.current?.focus({ preventScroll: true }); }, [target?.at]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (target) { setShown(target); setClosing(false); return; }
-    if (!shown) return;
-    setClosing(true);
-    const t = setTimeout(() => { setShown(null); setClosing(false); }, reduced() ? 0 : 150);
-    return () => clearTimeout(t);
-  }, [target]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!target) return;
     const key = (e: KeyboardEvent) => {
@@ -34,12 +25,12 @@ export default function ProfileSlideOut() {
   }, [!!target]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!target?.setting) return;
-    const t = setTimeout(() => focusSetting(target.type, target.setting!), reduced() ? 0 : 220);
+    const t = setTimeout(() => focusSetting(target.type, target.setting!), 0);
     return () => clearTimeout(t);
   }, [target?.at]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!shown) return null;
-  return <aside ref={panel} tabIndex={-1} className="profile-slide-out" data-state={closing ? 'closing' : 'open'} aria-label="Profile settings">
-    <div className="pso-content"><SlideOutEditor key={`${shown.type}:${shown.key}`} target={shown}/></div>
+  if (!target) return null;
+  return <aside ref={panel} tabIndex={-1} className="profile-slide-out" aria-label="Profile settings">
+    <div className="pso-content"><SlideOutEditor key={`${target.type}:${target.key}`} target={target}/></div>
   </aside>;
 }
 

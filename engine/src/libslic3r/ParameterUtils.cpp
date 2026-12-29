@@ -1,5 +1,5 @@
 #include "ParameterUtils.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include <cassert>
 #include <vector>
 #include <cstddef>

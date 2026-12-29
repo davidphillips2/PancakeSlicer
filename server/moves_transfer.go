@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	transferMagic = "ORCAMT02"
-	transferBlock = 16384
-	matchRows     = 3
+	transferMagic  = "ORCAMT02"
+	transferBlock  = 16384
+	transferWindow = 1 << 18
+	matchRows      = 3
 )
 
 func transferBlockSize(k int) uint64 {
@@ -49,20 +50,19 @@ func encodeMoveTransfer(src io.Reader, dst io.Writer, flush func() error) error 
 		return err
 	}
 	words := stride / 4
-	diffs := make([]uint32, int(moves)*words)
-	rowHash := make([]uint64, moves)
-	bits := 16
-	for bits < 24 && uint64(1)<<bits < 2*moves {
-		bits++
-	}
-	table := make([]int32, 1<<bits)
+	const winMask = transferWindow - 1
+	diffs := make([]uint32, transferWindow*words)
+	rowHash := make([]uint64, transferWindow)
+	const tableBits = 17
+	table := make([]int32, 1<<tableBits)
 	key := func(i int) uint32 {
-		h := rowHash[i]*0x9e3779b97f4a7c15 ^ rowHash[i+1]*0xc2b2ae3d27d4eb4f ^ rowHash[i+2]*0x165667b19e3779f9
-		return uint32(h >> (64 - bits))
+		h := rowHash[i&winMask]*0x9e3779b97f4a7c15 ^ rowHash[(i+1)&winMask]*0xc2b2ae3d27d4eb4f ^ rowHash[(i+2)&winMask]*0x165667b19e3779f9
+		return uint32(h >> (64 - tableBits))
 	}
 	same := func(a, b int) bool {
-		x, y := diffs[a*words:(a+1)*words], diffs[b*words:(b+1)*words]
-		for w := range x {
+		ao, bo := (a&winMask)*words, (b&winMask)*words
+		x, y := diffs[ao:ao+words], diffs[bo:bo+words]
+		for w := 0; w < words; w++ {
 			if x[w] != y[w] {
 				return false
 			}
@@ -79,24 +79,27 @@ func encodeMoveTransfer(src io.Reader, dst io.Writer, flush func() error) error 
 			return fmt.Errorf("move stream moves: %w", err)
 		}
 		for i := 0; i < n; i++ {
-			d := diffs[(first+i)*words : (first+i+1)*words]
+			off := ((first + i) & winMask) * words
+			d := diffs[off : off+words]
+			row := rows[i*stride : (i+1)*stride]
 			h := uint64(14695981039346656037)
-			for w := range d {
-				v := le.Uint32(rows[i*stride+w*4:])
-				d[w] = v - prev[w]
+			for w := 0; w < words; w++ {
+				v := le.Uint32(row[w*4:])
+				dv := v - prev[w]
+				d[w] = dv
 				prev[w] = v
-				h = (h ^ uint64(d[w])) * 1099511628211
+				h = (h ^ uint64(dv)) * 1099511628211
 			}
-			rowHash[first+i] = h
+			rowHash[(first+i)&winMask] = h
 		}
 		runs, dists, lens, literals = runs[:0], dists[:0], lens[:0], literals[:0]
-		end, run := first+n, uint32(0)
+		end, run, maxDist := first+n, uint32(0), transferWindow-n
 		for i := first; i < end; {
 			if i+matchRows <= end {
 				slot := key(i)
 				j := int(table[slot]) - 1
 				table[slot] = int32(i + 1)
-				if j >= 0 && same(j, i) && same(j+1, i+1) && same(j+2, i+2) {
+				if j >= 0 && i-j <= maxDist && same(j, i) && same(j+1, i+1) && same(j+2, i+2) {
 					l := matchRows
 					for i+l < end && same(j+l, i+l) {
 						l++
@@ -115,19 +118,34 @@ func encodeMoveTransfer(src io.Reader, dst io.Writer, flush func() error) error 
 			i++
 		}
 		m, t := len(literals), len(runs)
-		out = le.AppendUint32(le.AppendUint32(out[:0], uint32(m)), uint32(t))
-		for _, column := range [][]uint32{runs, dists, lens} {
-			for _, v := range column {
-				out = le.AppendUint32(out, v)
-			}
+		need := 8 + 12*t + m*stride
+		if cap(out) < need {
+			out = make([]byte, need)
+		} else {
+			out = out[:need]
 		}
-		at := len(out)
-		out = out[:at+m*stride]
+		le.PutUint32(out[0:], uint32(m))
+		le.PutUint32(out[4:], uint32(t))
+		pos := 8
+		for _, v := range runs {
+			le.PutUint32(out[pos:], v)
+			pos += 4
+		}
+		for _, v := range dists {
+			le.PutUint32(out[pos:], v)
+			pos += 4
+		}
+		for _, v := range lens {
+			le.PutUint32(out[pos:], v)
+			pos += 4
+		}
+		at := pos
 		for w := 0; w < words; w++ {
 			plane := out[at+w*4*m:]
-			for li, i := range literals {
-				d := diffs[int(i)*words+w]
-				plane[li], plane[m+li], plane[2*m+li], plane[3*m+li] = byte(d), byte(d>>8), byte(d>>16), byte(d>>24)
+			p0, p1, p2, p3 := plane[:m], plane[m:2*m], plane[2*m:3*m], plane[3*m:4*m]
+			for li, idx := range literals {
+				d := diffs[(int(idx)&winMask)*words+w]
+				p0[li], p1[li], p2[li], p3[li] = byte(d), byte(d>>8), byte(d>>16), byte(d>>24)
 			}
 		}
 		if err := writeAll(dst, out); err != nil {
@@ -142,8 +160,40 @@ func encodeMoveTransfer(src io.Reader, dst io.Writer, flush func() error) error 
 	return err
 }
 
-func serveMoves(w http.ResponseWriter, r *http.Request, path string, st os.FileInfo) {
+func serveMoves(w http.ResponseWriter, r *http.Request, path, wide string, st os.FileInfo) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(path)}))
+	form := r.URL.Query().Get("form")
+	if form == "plain" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeFile(w, r, path)
+		return
+	}
+	if form == movePackForm {
+		if ws, err := os.Stat(wide); err == nil && movePackable(wide, ws, movePackSuffix) {
+			serveResumable(w, r, wide, ws, movePackSuffix, `"mp2-%x-%x"`, encodeMovePack)
+			return
+		}
+	}
+	if form == movePackV1Form {
+		if ws, err := os.Stat(wide); err == nil && movePackable(wide, ws, movePackV1Suffix) {
+			serveResumable(w, r, wide, ws, movePackV1Suffix, `"mp1-%x-%x"`, encodeMovePackV1)
+			return
+		}
+	}
+	if r.URL.Query().Get("raw") == "1" {
+		serveResumable(w, r, path, st, ".mt2.gz", `"mt2z-%x-%x"`, gzipped(encodeMoveTransfer))
+		return
+	}
 	serveGzipped(w, r, path, st, ".mt2.gz", `"mt2-%x-%x"`, encodeMoveTransfer)
+}
+
+func movePackable(path string, st os.FileInfo, suffix string) bool {
+	if liveSidecar(path+suffix, st) {
+		return true
+	}
+	if c, err := os.Stat(path + suffix); err == nil && !c.ModTime().Before(st.ModTime()) {
+		return true
+	}
+	return packable(path) == nil
 }

@@ -1,7 +1,7 @@
 #pragma once
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/WarningCode.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #include <cstdint>
 #include <string>

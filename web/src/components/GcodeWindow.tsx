@@ -54,7 +54,9 @@ function jobReader(id: string): Reader {
   };
 }
 
-export function GcodeWindow({ line, file, onClose }: { line: number; file?: File | null; onClose(): void }) {
+export function GcodeWindow({ line, file, onLine, onClose }: { line: number; file?: File | null; onLine(line: number): void; onClose(): void }) {
+  const [at, setAt] = useState(line);
+  useEffect(() => setAt(line), [line]);
   const [shown, setShown] = useState<Shown | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -69,12 +71,12 @@ export function GcodeWindow({ line, file, onClose }: { line: number; file?: File
     if (cache?.key !== key) cache = { key, read: file ? fileReader(file) : jobReader(job!) };
     const read = cache.read;
     let live = true;
-    read(line).then((w) => live && setShown(w), (e) => {
+    read(at).then((w) => live && setShown(w), (e) => {
       if (cache?.read === read) cache = null;
       if (live) setError(String(e instanceof Error ? e.message : e));
     });
     return () => { live = false; };
-  }, [key, line, attempt]);
+  }, [key, at, attempt]);
   return (
     <section className="gcode-window" aria-label="G-code">
       <header className="gcode-head">
@@ -90,9 +92,10 @@ export function GcodeWindow({ line, file, onClose }: { line: number; file?: File
       ) : !shown ? (
         <div className="gcode-lines" role="status" aria-label="Loading G-code">{Array.from({ length: ROWS }, (_, k) => <div key={k} className="gcode-line"><span className="skel-line" /></div>)}</div>
       ) : (
-        <div className="gcode-lines">
+        <div className="gcode-lines" onWheel={(e) => { const middle = shown.first + (ROWS >> 1); if (e.deltaY) setAt(Math.max(1 + (ROWS >> 1), middle + Math.sign(e.deltaY) * 3)); }}>
           {shown.lines.map((l, k) => (
-            <div key={shown.first + k} className={`gcode-line${shown.first + k === line ? ' current' : ''}`} aria-current={shown.first + k === line ? 'true' : undefined}>
+            <div key={shown.first + k} className={`gcode-line${shown.first + k === line ? ' current' : ''}`} aria-current={shown.first + k === line ? 'true' : undefined}
+              onClick={() => { if (!window.getSelection()?.toString()) onLine(shown.first + k); }}>
               <span className="gcode-no">{shown.first + k}</span><span className="gcode-text">{l}</span>
             </div>
           ))}

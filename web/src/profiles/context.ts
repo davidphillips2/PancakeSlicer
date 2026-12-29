@@ -4,7 +4,6 @@ import type { CalibrationRow } from './ownership';
 import { slotExtruder } from '../printers/feeds';
 import type { PrinterRecord, ProcessRecord } from './records';
 
-export type ProfileContextState = State;
 export type SettingOrigin = 'set' | 'auto' | 'printer';
 
 const printer = (s: State, id = s.printer) => s.records.printers.find((p) => p.id === id) as PrinterRecord | undefined;

@@ -21,7 +21,6 @@ export const createPlayback = () => createMachine<'paused' | 'playing' | 'ended'
   },
 });
 export const playback = createPlayback();
-export const playbackRange = () => [0, Math.max(0, playback.get().context.moves - 1)] as const;
 export const usePlayback = () => useMachine(playback);
 if (typeof window !== 'undefined') {
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape') playback.send({ type: 'PAUSE' }); });

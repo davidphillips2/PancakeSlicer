@@ -3,6 +3,7 @@
 #include "Point.hpp"
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <random>
 #include <tbb/parallel_for.h>
@@ -33,6 +34,10 @@ TriangleSetSamples sample_its_uniform_parallel(size_t samples_count, const index
         area_sum_to_triangle_idx[area_sum] = t_idx;
     }
 
+    TriangleSetSamples result;
+    if (!std::isfinite(area_sum) || area_sum <= 0.f)
+        return result;
+
     std::mt19937_64 mersenne_engine { 27644437 };
     std::uniform_real_distribution<double> fdistribution;
 
@@ -43,7 +48,6 @@ TriangleSetSamples sample_its_uniform_parallel(size_t samples_count, const index
     std::vector<Vec3d> random_samples(samples_count);
     std::generate(random_samples.begin(), random_samples.end(), get_random);
 
-    TriangleSetSamples result;
     result.total_area = area_sum;
     result.positions.resize(samples_count);
     result.normals.resize(samples_count);
@@ -54,7 +58,8 @@ TriangleSetSamples sample_its_uniform_parallel(size_t samples_count, const index
                     tbb::blocked_range<size_t> r) {
                 for (size_t s_idx = r.begin(); s_idx < r.end(); ++s_idx) {
                     double t_sample = random_samples[s_idx].x() * area_sum;
-                    size_t t_idx = area_sum_to_triangle_idx.upper_bound(t_sample)->second;
+                    const auto   found = area_sum_to_triangle_idx.upper_bound(t_sample);
+                    const size_t t_idx = found == area_sum_to_triangle_idx.end() ? std::prev(found)->second : found->second;
 
                     double sq_u = std::sqrt(random_samples[s_idx].y());
                     double v = random_samples[s_idx].z();

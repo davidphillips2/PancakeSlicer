@@ -33,12 +33,6 @@ namespace Slic3r::Nonplanar {
 
 constexpr double SmoothTimeMax = 1.03;
 
-bool smooth_layers()
-{
-    static const bool on = [] { const char *v = research_switch("NP_SMOOTH_LAYERS"); return v == nullptr || *v != '0'; }();
-    return on;
-}
-
 void cap_layer_change(std::vector<double> &t, double dz)
 {
     auto grow = [dz](double t) {

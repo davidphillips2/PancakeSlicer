@@ -4,7 +4,7 @@
 #include "BeltTransform.hpp"
 #include "Print.hpp"
 #include "Point.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "libslic3r.h"
 #include <cstdlib>
 

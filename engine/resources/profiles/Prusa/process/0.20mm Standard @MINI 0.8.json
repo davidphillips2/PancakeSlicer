@@ -6,7 +6,6 @@
 	"setting_id": "vKRfqdBwwfZ5f74h",
 	"instantiation": "true",
 	"travel_acceleration": "2500",
-	"nonplanar_mode": "auto",
 	"initial_layer_speed": "20",
 	"initial_layer_infill_speed": "25",
 	"gap_infill_speed": "40",

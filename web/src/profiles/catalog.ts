@@ -2,6 +2,7 @@ import type { PresetType } from '../api/types';
 import { type State } from '../state/store';
 import { NAME_MAX } from './records';
 import { selectCompatibility } from './compatibility';
+import { shownForPrinter } from './printer-scope';
 const recordsOf = (s: State, type: PresetType) => type === 'machine' ? s.records.printers : type === 'process' ? s.records.processes : s.records.filaments;
 
 export interface ProfileRow { key: string; name: string; mine: true }
@@ -11,7 +12,7 @@ export function listProfiles(s: State, type: PresetType, filters: { browseAll?: 
   let cache = profileRows.get(s);
   if (!cache) profileRows.set(s, (cache = new Map()));
   if (!filters.browseAll && cache.has(type)) return cache.get(type)!;
-  const rows: ProfileRow[] = recordsOf(s, type).filter((r) => !r.archived && (filters.browseAll || selectCompatibility(s, type, r.id).ok))
+  const rows: ProfileRow[] = recordsOf(s, type).filter((r) => !r.archived && (filters.browseAll || (selectCompatibility(s, type, r.id).ok && shownForPrinter(s, type, r.id))))
     .map((r) => ({ key: r.id, name: r.name, mine: true as const }));
   if (!filters.browseAll) cache.set(type, rows);
   return rows;

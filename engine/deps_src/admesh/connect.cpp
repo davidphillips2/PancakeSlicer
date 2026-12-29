@@ -26,6 +26,7 @@
 #include <math.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -34,6 +35,8 @@
 // Boost pool: Don't use mutexes to synchronize memory allocation.
 #define BOOST_POOL_NO_MT
 #include <boost/pool/object_pool.hpp>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 #include "stl.h"
 
@@ -46,14 +49,15 @@ struct HashEdge {
 	// All six coordinates mixed (splitmix64): the sums of a few bits of each coordinate this replaced chained
 	// millions of edges into a few buckets on a regular mesh whose edges do not match (a 4M-facet T-junction tube
 	// took 30 s here). The buckets only order the search, so the matches are the same.
-	int  hash(int M) const {
+	int  hash(int M) const { return int(this->mixed() % uint64_t(M)); }
+	uint64_t mixed() const {
 		uint64_t h = 0x9E3779B97F4A7C15ull;
 		for (uint32_t k : key) {
 			h ^= k;
 			h *= 0xBF58476D1CE4E5B9ull;
 			h ^= h >> 31;
 		}
-		return int(h % uint64_t(M));
+		return h;
 	}
 
 	// Index of a facet owning this edge.
@@ -63,12 +67,12 @@ struct HashEdge {
 	int        which_edge;
 	HashEdge  *next;
 
-	void load_exact(stl_file *stl, const stl_vertex *a, const stl_vertex *b)
+	void load_exact(float &shortest_edge, const stl_vertex *a, const stl_vertex *b)
 	{
 		{
 	    	stl_vertex diff = (*a - *b).cwiseAbs();
 	    	float max_diff = std::max(diff(0), std::max(diff(1), diff(2)));
-	    	stl->stats.shortest_edge = std::min(max_diff, stl->stats.shortest_edge);
+	    	shortest_edge = std::min(max_diff, shortest_edge);
 	  	}
 
 	  	// Ensure identical vertex ordering of equal edges.
@@ -254,19 +258,7 @@ private:
 	// Connect edge_a with edge_b, update edge connection statistics.
 	static void record_neighbors(stl_file *stl, const HashEdge &edge_a, const HashEdge &edge_b)
 	{
-		// Facet a's neighbor is facet b
-		stl->neighbors_start[edge_a.facet_number].neighbor[edge_a.which_edge % 3] = edge_b.facet_number;	/* sets the .neighbor part */
-		stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] = (edge_b.which_edge + 2) % 3; /* sets the .which_vertex_not part */
-
-		// Facet b's neighbor is facet a
-		stl->neighbors_start[edge_b.facet_number].neighbor[edge_b.which_edge % 3] = edge_a.facet_number;	/* sets the .neighbor part */
-		stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] = (edge_a.which_edge + 2) % 3; /* sets the .which_vertex_not part */
-
-		if ((edge_a.which_edge < 3 && edge_b.which_edge < 3) || (edge_a.which_edge > 2 && edge_b.which_edge > 2)) {
-			// These facets are oriented in opposite directions, their normals are probably messed up.
-			stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] += 3;
-			stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] += 3;
-		}
+		link_neighbors(stl, edge_a, edge_b);
 
 		// Count successful connects:
 		// Total connects:
@@ -286,6 +278,25 @@ private:
 		}
 	}
 
+public:
+	static void link_neighbors(stl_file *stl, const HashEdge &edge_a, const HashEdge &edge_b)
+	{
+		// Facet a's neighbor is facet b
+		stl->neighbors_start[edge_a.facet_number].neighbor[edge_a.which_edge % 3] = edge_b.facet_number;	/* sets the .neighbor part */
+		stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] = (edge_b.which_edge + 2) % 3; /* sets the .which_vertex_not part */
+
+		// Facet b's neighbor is facet a
+		stl->neighbors_start[edge_b.facet_number].neighbor[edge_b.which_edge % 3] = edge_a.facet_number;	/* sets the .neighbor part */
+		stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] = (edge_a.which_edge + 2) % 3; /* sets the .which_vertex_not part */
+
+		if ((edge_a.which_edge < 3 && edge_b.which_edge < 3) || (edge_a.which_edge > 2 && edge_b.which_edge > 2)) {
+			// These facets are oriented in opposite directions, their normals are probably messed up.
+			stl->neighbors_start[edge_a.facet_number].which_vertex_not[edge_a.which_edge % 3] += 3;
+			stl->neighbors_start[edge_b.facet_number].which_vertex_not[edge_b.which_edge % 3] += 3;
+		}
+	}
+
+private:
 	static void match_neighbors_nearby(stl_file *stl, const HashEdge &edge_a, const HashEdge &edge_b)
 	{
 		record_neighbors(stl, edge_a, edge_b);
@@ -438,6 +449,100 @@ private:
 	}
 };
 
+static void connect_exact_in_shards(stl_file *stl)
+{
+	constexpr uint32_t shards = 64, facets_per_block = 16384;
+	const uint32_t facets = stl->stats.number_of_facets, blocks = (facets + facets_per_block - 1) / facets_per_block;
+	struct EdgeRef { uint32_t facet, edge; uint64_t hash; };
+	struct Block { std::vector<EdgeRef> edges; std::array<uint32_t, shards + 1> starts; float shortest_edge; };
+	std::vector<Block> split(blocks);
+	auto load = [stl](uint32_t facet, uint32_t edge, float &shortest_edge) {
+		HashEdge out;
+		out.facet_number = int(facet);
+		out.which_edge = int(edge);
+		const stl_facet &f = stl->facet_start[facet];
+		out.load_exact(shortest_edge, &f.vertex[edge], &f.vertex[(edge + 1) % 3]);
+		return out;
+	};
+	tbb::parallel_for(tbb::blocked_range<uint32_t>(0, blocks, 1), [&](const tbb::blocked_range<uint32_t> &range) {
+		std::vector<uint64_t> hashes;
+		hashes.reserve(3 * facets_per_block);
+		for (uint32_t b = range.begin(); b != range.end(); ++ b) {
+			Block &block = split[b];
+			const uint32_t begin = b * facets_per_block, end = std::min(facets, begin + facets_per_block);
+			block.shortest_edge = stl->stats.shortest_edge;
+			block.starts.fill(0);
+			hashes.clear();
+			for (uint32_t i = begin; i < end; ++ i)
+				for (uint32_t j = 0; j < 3; ++ j) {
+					hashes.push_back(load(i, j, block.shortest_edge).mixed());
+					++ block.starts[(hashes.back() >> 58) + 1];
+				}
+			for (uint32_t s = 0; s < shards; ++ s)
+				block.starts[s + 1] += block.starts[s];
+			block.edges.resize(hashes.size());
+			std::array<uint32_t, shards + 1> next = block.starts;
+			for (size_t k = 0; k < hashes.size(); ++ k)
+				block.edges[next[hashes[k] >> 58] ++] = { begin + uint32_t(k / 3), uint32_t(k % 3), hashes[k] };
+		}
+	});
+	for (const Block &block : split)
+		stl->stats.shortest_edge = std::min(stl->stats.shortest_edge, block.shortest_edge);
+
+	std::array<int, shards> connected;
+	tbb::parallel_for(tbb::blocked_range<uint32_t>(0, shards, 1), [&](const tbb::blocked_range<uint32_t> &range) {
+		std::vector<EdgeRef> table;
+		float ignored = 0.f;
+		for (uint32_t s = range.begin(); s != range.end(); ++ s) {
+			size_t count = 0;
+			for (const Block &block : split)
+				count += block.starts[s + 1] - block.starts[s];
+			size_t slots = 16;
+			while (slots < count + count / 2)
+				slots *= 2;
+			constexpr uint32_t empty = uint32_t(-1), taken = 3;
+			table.assign(slots, EdgeRef{ empty, 0, 0 });
+			int matches = 0;
+			for (const Block &block : split)
+				for (uint32_t k = block.starts[s]; k < block.starts[s + 1]; ++ k) {
+#if defined(__GNUC__) || defined(__clang__)
+					if (k + 16 < block.starts[s + 1]) {
+						const EdgeRef &next = block.edges[k + 16];
+						__builtin_prefetch(&table[next.hash & (slots - 1)]);
+						__builtin_prefetch(&stl->facet_start[next.facet]);
+					}
+#endif
+					const EdgeRef &ref = block.edges[k];
+					size_t slot = ref.hash & (slots - 1);
+					for (; table[slot].facet != empty; slot = (slot + 1) & (slots - 1)) {
+						EdgeRef &other_ref = table[slot];
+						if (other_ref.edge == taken || other_ref.hash != ref.hash || other_ref.facet == ref.facet)
+							continue;
+						const HashEdge edge = load(ref.facet, ref.edge, ignored);
+						const HashEdge other = load(other_ref.facet, other_ref.edge, ignored);
+						if (edge == other) {
+							HashTableEdges::link_neighbors(stl, edge, other);
+							matches += 2;
+							other_ref.edge = taken;
+							break;
+						}
+					}
+					if (table[slot].facet == empty)
+						table[slot] = ref;
+				}
+			connected[s] = matches;
+		}
+	});
+	for (int count : connected)
+		stl->stats.connected_edges += count;
+	for (const stl_neighbors &neighbors : stl->neighbors_start) {
+		const int count = neighbors.num_neighbors();
+		stl->stats.connected_facets_1_edge += count >= 1;
+		stl->stats.connected_facets_2_edge += count >= 2;
+		stl->stats.connected_facets_3_edge += count >= 3;
+	}
+}
+
 // This function builds the neighbors list.  No modifications are made
 // to any of the facets.  The edges are said to match only if all six
 // floats of the first edge matches all six floats of the second edge.
@@ -466,10 +571,15 @@ void stl_check_facets_exact(stl_file *stl)
 		  	++ i;
   	}
 
-  	// Initialize hash table.
-  	HashTableEdges hash_table(stl->stats.number_of_facets);
 	for (auto &neighbor : stl->neighbors_start)
 		neighbor.reset();
+	if (stl->stats.number_of_facets >= 20000) {
+		connect_exact_in_shards(stl);
+		return;
+	}
+
+  	// Initialize hash table.
+  	HashTableEdges hash_table(stl->stats.number_of_facets);
 
   	// Connect neighbor edges.
 	for (uint32_t i = 0; i < stl->stats.number_of_facets; ++ i) {
@@ -478,7 +588,7 @@ void stl_check_facets_exact(stl_file *stl)
 			HashEdge edge;
 			edge.facet_number = i;
 			edge.which_edge = j;
-			edge.load_exact(stl, &facet.vertex[j], &facet.vertex[(j + 1) % 3]);
+			edge.load_exact(stl->stats.shortest_edge, &facet.vertex[j], &facet.vertex[(j + 1) % 3]);
 			hash_table.insert_edge_exact(stl, edge);
 		}
 	}
@@ -673,7 +783,7 @@ void stl_fill_holes(stl_file *stl)
 			HashEdge edge;
 	  		edge.facet_number = i;
 	  		edge.which_edge = j;
-	  		edge.load_exact(stl, &facet.vertex[j], &facet.vertex[(j + 1) % 3]);
+	  		edge.load_exact(stl->stats.shortest_edge, &facet.vertex[j], &facet.vertex[(j + 1) % 3]);
 	  		hash_table.insert_edge_exact(stl, edge);
 		}
 	}
@@ -723,7 +833,7 @@ void stl_fill_holes(stl_file *stl)
 	      				HashEdge edge;
 	        			edge.facet_number = stl->stats.number_of_facets - 1;
 	        			edge.which_edge = k;
-	        			edge.load_exact(stl, &new_facet.vertex[k], &new_facet.vertex[(k + 1) % 3]);
+	        			edge.load_exact(stl->stats.shortest_edge, &new_facet.vertex[k], &new_facet.vertex[(k + 1) % 3]);
 	        			hash_table.insert_edge_exact(stl, edge);
 	      			}
 	      			break;

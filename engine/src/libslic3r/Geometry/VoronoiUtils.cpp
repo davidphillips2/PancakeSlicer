@@ -230,12 +230,17 @@ VoronoiUtils::compute_segment_cell_range(const VD::cell_type &cell, const Segmen
     bool                 after_start                     = false;
     bool                 ending_edge_is_set_before_start = false;
     const VD::edge_type *edge                            = cell.incident_edge();
+    bool    follows_finite = false;
+    Vec2i64 v1             = Vec2i64::Zero();
     do {
-        if (edge->is_infinite())
+        if (edge->is_infinite()) {
+            follows_finite = false;
             continue;
+        }
 
-        Vec2i64 v0 = Geometry::VoronoiUtils::to_point(edge->vertex0());
-        Vec2i64 v1 = Geometry::VoronoiUtils::to_point(edge->vertex1());
+        const Vec2i64 v0 = follows_finite ? v1 : Geometry::VoronoiUtils::to_point(edge->vertex0());
+        v1               = Geometry::VoronoiUtils::to_point(edge->vertex1());
+        follows_finite   = true;
         assert(v0 != to_i64 || v1 != from_i64);
 
         if (v0 == to_i64 && !after_start) {
@@ -299,27 +304,6 @@ VoronoiUtils::compute_point_cell_range(const VD::cell_type &cell, const SegmentI
     } while (edge = edge->next(), edge != cell.incident_edge());
 
     return cell_range;
-}
-
-Vec2i64 VoronoiUtils::to_point(const VD::vertex_type *vertex)
-{
-    assert(vertex != nullptr);
-    return VoronoiUtils::to_point(*vertex);
-}
-
-Vec2i64 VoronoiUtils::to_point(const VD::vertex_type &vertex)
-{
-    const double x = vertex.x(), y = vertex.y();
-
-    assert(std::isfinite(x) && std::isfinite(y));
-    assert(is_in_range<int64_t>(x) && is_in_range<int64_t>(y));
-
-    return {std::llround(x), std::llround(y)};
-}
-
-bool VoronoiUtils::is_finite(const VD::vertex_type &vertex)
-{
-    return std::isfinite(vertex.x()) && std::isfinite(vertex.y());
 }
 
 VD::vertex_type VoronoiUtils::make_rotated_vertex(VD::vertex_type &vertex, const double angle)

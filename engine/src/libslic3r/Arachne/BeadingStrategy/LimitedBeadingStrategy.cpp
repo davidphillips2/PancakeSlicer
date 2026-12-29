@@ -64,7 +64,9 @@ LimitedBeadingStrategy::Beading LimitedBeadingStrategy::compute(coord_t thicknes
     }
 
     coord_t optimal_thickness = parent->getOptimalThickness(max_bead_count);
-    Beading ret = parent->compute(optimal_thickness, max_bead_count);
+    if (! m_full)
+        m_full = parent->compute(optimal_thickness, max_bead_count);
+    Beading ret = *m_full;
     bead_count = ret.toolpath_locations.size();
     ret.left_over += thickness - ret.total_thickness;
     ret.total_thickness = thickness;

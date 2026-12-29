@@ -13,13 +13,18 @@
 #include <set>
 #include <string>
 #include "Point.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "BoundingBox.hpp"
 #include "ExPolygon.hpp"
 #include "Polygon.hpp"
 
+#include "ClipperUtils.hpp"
+
 #include <limits>
 #include <map>
+#include <numeric>
+
+#include <tbb/parallel_for.h>
 
 namespace Slic3r {
 
@@ -364,6 +369,91 @@ ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::
     measure_nonplanar_relief(instance, config, ap);
     ap.name = obj->name;
     return ap;
+}
+
+namespace {
+
+Polygons mesh_shadow(const TriangleMesh &mesh, const Transform3f &matrix)
+{
+    const indexed_triangle_set &its = mesh.its;
+    Points pts;
+    pts.reserve(its.vertices.size());
+    for (const stl_vertex &v : its.vertices) {
+        const Vec3f p = matrix * v;
+        pts.emplace_back(scaled<coord_t>(p.x()), scaled<coord_t>(p.y()));
+    }
+    const bool closed = its_num_open_edges(its) == 0;
+    struct Edge { int lo, hi, turn; };
+    std::vector<Edge> edges;
+    edges.reserve(its.indices.size() * (closed ? 2 : 3));
+    for (const Vec3i32 &t : its.indices) {
+        const Vec2crd u = pts[t[1]] - pts[t[0]], v = pts[t[2]] - pts[t[0]];
+        const double turn = double(u.x()) * double(v.y()) - double(u.y()) * double(v.x());
+        if (turn == 0. || (closed && turn < 0.))
+            continue;
+        const int side = turn > 0. ? 1 : -1;
+        for (int k = 0; k < 3; ++k) {
+            const int a = t[k], b = t[(k + 1) % 3];
+            edges.push_back(a < b ? Edge{ a, b, side } : Edge{ b, a, -side });
+        }
+    }
+    std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) { return a.lo != b.lo ? a.lo < b.lo : a.hi < b.hi; });
+    std::vector<std::pair<int, int>> rim;
+    for (size_t i = 0, j; i < edges.size(); i = j) {
+        int turn = 0;
+        for (j = i; j < edges.size() && edges[j].lo == edges[i].lo && edges[j].hi == edges[i].hi; ++j)
+            turn += edges[j].turn;
+        for (; turn > 0; --turn)
+            rim.emplace_back(edges[i].lo, edges[i].hi);
+        for (; turn < 0; ++turn)
+            rim.emplace_back(edges[i].hi, edges[i].lo);
+    }
+    std::sort(rim.begin(), rim.end());
+    std::vector<int> next(pts.size() + 1);
+    for (const auto &[from, to] : rim)
+        ++next[from + 1];
+    std::partial_sum(next.begin(), next.end(), next.begin());
+    const std::vector<int> end(next.begin() + 1, next.end());
+    Polygons loops;
+    for (size_t start = 0; start + 1 < next.size(); ++start)
+        while (next[start] < end[start]) {
+            Polygon loop;
+            for (int at = int(start); next[at] < end[at]; at = rim[next[at]++].second)
+                loop.points.push_back(pts[at]);
+            loops.push_back(std::move(loop));
+        }
+    return loops;
+}
+
+}
+
+ExPolygons object_outline(const ModelObject &object, const Transform3d &matrix)
+{
+    Polygons loops;
+    for (const ModelVolume *volume : object.volumes)
+        if (volume->is_model_part())
+            append(loops, mesh_shadow(volume->mesh(), (matrix * volume->get_matrix()).cast<float>()));
+    ExPolygons outline;
+    for (const ExPolygon &part : union_ex(loops, pftNonZero))
+        part.simplify(scaled<double>(0.01), &outline);
+    return outline;
+}
+
+void add_outlines(ArrangePolygons &items, const ModelInstancePtrs &instances)
+{
+    auto pose = [](const ModelInstance &instance) {
+        Geometry::Transformation t(instance.get_transformation());
+        t.set_offset(Vec3d::Zero());
+        t.set_rotation(Z, 0.);
+        return t.get_matrix();
+    };
+    tbb::parallel_for(size_t(0), items.size(), [&](size_t i) {
+        if (i == 0 || instances[i]->get_object() != instances[i - 1]->get_object() || !pose(*instances[i]).isApprox(pose(*instances[i - 1])))
+            items[i].concave_polys = object_outline(*instances[i]->get_object(), pose(*instances[i]));
+    });
+    for (size_t i = 1; i < items.size(); ++i)
+        if (items[i].concave_polys.empty() && instances[i]->get_object() == instances[i - 1]->get_object() && pose(*instances[i]).isApprox(pose(*instances[i - 1])))
+            items[i].concave_polys = items[i - 1].concave_polys;
 }
 
 }

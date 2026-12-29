@@ -88,8 +88,8 @@ async function projectCommand(command: Command) {
 export const serviceStore: ProjectStore = {
   kind: 'service',
   list: () => required<ProjectMeta[]>(appUrl('/api/projects')),
-  load: (id) => serviceJson<ProjectRecord>(projectPath(id), undefined, true),
-  async save(id, meta, doc, thumbnail) {
+  load: (id, signal) => serviceJson<ProjectRecord>(projectPath(id), { signal }, true),
+  async save(id, meta, doc, thumbnail, retireDraft) {
     const capture = await captureProjectWire({ doc, name: meta.name, objects: meta.objects });
     let revision = meta.revision ?? 0;
     for (const [prior, preparation] of [...pendingSaves]) {
@@ -101,17 +101,15 @@ export const serviceStore: ProjectStore = {
     }
     const key = `${id}/${revision}/${capture.digest}`;
     const preparation = prepareOnce(pendingSaves, key, async () => {
-      const previous = revision > 0 ? await required<ProjectRecord>(projectPath(id)) : null;
-      if (previous && (previous.meta.revision ?? 0) !== revision) throw Object.assign(new Error('Heads up: this project was updated elsewhere. Reload the latest version or save your current edits.'), { name: 'ProjectConflictError' });
-      const record = { ...previous, meta: { ...previous?.meta, ...meta, revision, id, thumbnail: thumbnail === undefined ? previous?.meta.thumbnail ?? null : thumbnail }, doc: null };
-      return { request: projectWrite(await capture.project({ operationId: newKey(), expectedRevision: revision, record })), savedAt: meta.savedAt };
+      const record = { meta: { ...meta, revision, id, ...(thumbnail !== undefined || revision === 0 ? { thumbnail: thumbnail ?? null } : {}) }, doc: null };
+      return { request: projectWrite(await capture.project({ operationId: newKey(), expectedRevision: revision, record, ...(retireDraft ? { retireDraft } : {}) })), savedAt: meta.savedAt };
     });
     let pending: Awaited<typeof preparation>;
     try { pending = await preparation; } finally { capture.release(); }
-    const ack = await required<{revision:number}>(projectPath(id), pending.request, 'project');
+    const ack = await required<{ revision: number; project?: ProjectMeta }>(projectPath(id), pending.request, 'project');
     if (ack.revision !== revision + 1) throw new Error('Oops! Couldn\'t verify the saved project version.');
     if (pendingSaves.get(key) === preparation) pendingSaves.delete(key);
-    return { revision: ack.revision, savedAt: pending.savedAt };
+    return { revision: ack.revision, savedAt: pending.savedAt, ...(ack.project?.id === id ? { project: ack.project } : {}) };
   },
   rename: async (id, name) => await projectCommand({ id, kind: 'rename', name }) as ProjectCommandAck,
   duplicate: async (id, newId, name) => await projectCommand({ id, kind: 'duplicate', newId, name }) as ProjectMeta,
@@ -126,5 +124,5 @@ export const serviceStore: ProjectStore = {
   },
   referenceDocuments: () => required<ProfileReferenceDocuments>(appUrl('/api/projects/references')),
   async putBlob(_id, key, data) { await putAsset(key, data); },
-  getBlob: (_id, key) => readAsset(key),
+  getBlob: (_id, key, signal) => readAsset(key, signal),
 };

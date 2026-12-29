@@ -24,7 +24,11 @@ type statusHub struct {
 	status    map[string]PrinterStatus
 	monitors  map[string]*monitor
 	wake      chan struct{}
+	polled    chan struct{}
 	idle      *time.Timer
+	keep      bool
+	closed    bool
+	running   sync.WaitGroup
 	listeners map[string]map[chan bambuHeard]struct{}
 }
 
@@ -42,6 +46,11 @@ type bambuEcho struct {
 	Result   string `json:"result"`
 	Reason   string `json:"reason"`
 	ErrCode  int    `json:"err_code"`
+}
+
+func (e bambuEcho) refused() bool {
+	verdict := cmpOr(e.Result, e.Reason)
+	return e.ErrCode != 0 || verdict != "" && !strings.EqualFold(verdict, "success")
 }
 
 func (h *statusHub) listen(key string) (<-chan bambuHeard, func()) {
@@ -78,10 +87,22 @@ func (h *statusHub) heard(from *monitor, r bambuHeard) {
 }
 
 type monitor struct {
-	cfg    *PrinterConfig
-	cancel context.CancelFunc
-	poke   chan struct{}
-	link   LinkState
+	hub      *statusHub
+	cfg      *PrinterConfig
+	cancel   context.CancelFunc
+	poke     chan struct{}
+	link     LinkState
+	failures int
+	noCFS    bool
+	idlePoll time.Duration
+	pollAt   time.Time
+}
+
+func (mon *monitor) nudge() {
+	select {
+	case mon.poke <- struct{}{}:
+	default:
+	}
 }
 
 type LinkState string
@@ -112,11 +133,34 @@ func (h *statusHub) linkTo(mon *monitor, next LinkState) bool {
 	return true
 }
 
-const pollInterval = 2 * time.Second
-const monitorLinger = time.Minute
+const (
+	pollInterval     = 2 * time.Second
+	idlePollInterval = 15 * time.Second
+	monitorLinger    = time.Minute
+	retryFirst       = 3 * time.Second
+	retryWatched     = 30 * time.Second
+	retryMost        = 5 * time.Minute
+)
 
 func newStatusHub(m *SendManager) *statusHub {
-	return &statusHub{m: m, status: map[string]PrinterStatus{}, monitors: map[string]*monitor{}, wake: make(chan struct{})}
+	return &statusHub{m: m, status: map[string]PrinterStatus{}, monitors: map[string]*monitor{}, wake: make(chan struct{}), polled: make(chan struct{})}
+}
+
+func (h *statusHub) staleLocked(key string) bool {
+	mon := h.monitors[key]
+	if mon == nil || mon.pollAt.IsZero() || !h.status[key].Online || time.Since(mon.pollAt) < pollInterval+time.Second {
+		return false
+	}
+	mon.nudge()
+	return true
+}
+
+func (h *statusHub) heardFrom(mon *monitor, asked time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	mon.pollAt = asked
+	close(h.polled)
+	h.polled = make(chan struct{})
 }
 
 func (h *statusHub) bump() {
@@ -131,19 +175,32 @@ func (h *statusHub) changed() {
 	go h.reconcile()
 }
 
+func (h *statusHub) watching() bool { return h.subs > 0 || h.idle != nil }
+
 func (h *statusHub) subscribe() func() {
+	release, _ := h.attach()
+	return release
+}
+
+func (h *statusHub) attach() (func(), bool) {
 	h.mu.Lock()
+	woken := !h.watching()
 	h.subs++
 	if h.idle != nil {
 		h.idle.Stop()
 		h.idle = nil
+	}
+	if woken {
+		for _, mon := range h.monitors {
+			mon.nudge()
+		}
 	}
 	h.mu.Unlock()
 	h.reconcile()
 	return func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if h.subs--; h.subs == 0 {
+		if h.subs--; h.subs == 0 && !h.closed {
 			var idle *time.Timer
 			idle = time.AfterFunc(monitorLinger, func() {
 				h.mu.Lock()
@@ -157,7 +214,18 @@ func (h *statusHub) subscribe() func() {
 			})
 			h.idle = idle
 		}
+	}, woken
+}
+
+func (h *statusHub) close() {
+	h.mu.Lock()
+	h.closed = true
+	if h.idle != nil {
+		h.idle.Stop()
+		h.idle = nil
 	}
+	h.mu.Unlock()
+	h.reconcile()
 }
 
 func (h *statusHub) reconcile() {
@@ -166,11 +234,12 @@ func (h *statusHub) reconcile() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	conns := h.m.conns
-	watching := h.subs > 0 || h.idle != nil
+	h.keep = h.m.keeps(func(c *Config) bool { return c.BackgroundPrinters })
+	running := h.m.history.running()
 	want := map[string]*PrinterConfig{}
-	if watching {
+	if !h.closed {
 		for _, p := range conns {
-			if p.Printer != "" && p.Kind != "bambu-connect" {
+			if p.Printer != "" && !p.capabilities().external && (h.keep || h.watching() || running[p.Printer]) {
 				want[p.Printer] = p
 			}
 		}
@@ -186,11 +255,17 @@ func (h *statusHub) reconcile() {
 	for key, p := range want {
 		if h.monitors[key] == nil {
 			ctx, cancel := context.WithCancel(context.Background())
-			mon := &monitor{cfg: p, cancel: cancel, poke: make(chan struct{}, 1), link: LinkConnecting}
+			mon := &monitor{hub: h, cfg: p, cancel: cancel, poke: make(chan struct{}, 1), link: LinkConnecting}
 			h.monitors[key] = mon
 			h.status[key] = PrinterStatus{Printer: key, Link: LinkConnecting, State: "connecting", At: time.Now().UTC()}
+			h.running.Add(1)
 			go h.run(ctx, mon)
 		}
+	}
+	if !h.closed && h.keep && h.m.keeps(func(c *Config) bool { return c.WarmCameras }) {
+		h.m.cameras.keep(want)
+	} else {
+		h.m.cameras.keep(nil)
 	}
 	close(h.wake)
 	h.wake = make(chan struct{})
@@ -222,7 +297,7 @@ func (h *statusHub) set(from *monitor, st PrinterStatus) {
 	h.wake = make(chan struct{})
 	h.mu.Unlock()
 	if h.m.history.confirmStarted(st) || h.m.history.recordEnd(st) {
-		h.bump()
+		h.changed()
 	}
 }
 
@@ -233,21 +308,50 @@ func (h *statusHub) current(key string) (PrinterStatus, bool) {
 	return st, ok
 }
 
+func (h *statusHub) awaitOnline(ctx context.Context, key string) bool {
+	for {
+		h.mu.Lock()
+		online, wake := h.status[key].Online, h.wake
+		h.mu.Unlock()
+		if ctx.Err() != nil {
+			return false
+		}
+		if online {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-wake:
+		}
+	}
+}
+
 func (h *statusHub) watched(ctx context.Context, key string, limit time.Duration, ready func(PrinterStatus) bool) (PrinterStatus, bool) {
-	release := h.subscribe()
+	release, woken := h.attach()
 	defer release()
 	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
+	h.mu.Lock()
+	first, failures := h.monitors[key], 0
+	if first != nil {
+		failures = first.failures
+	}
+	h.mu.Unlock()
 	for {
 		h.mu.Lock()
 		st, ok := h.status[key]
-		wake := h.wake
+		wake, polled := h.wake, h.polled
+		mon := h.monitors[key]
+		stale := h.staleLocked(key)
+		retrying := woken && mon != nil && mon == first && failures > 0 && !st.Online && mon.failures == failures
 		h.mu.Unlock()
-		if ok && ready(st) {
+		if ok && !retrying && !stale && ready(st) {
 			return st, ok
 		}
 		select {
 		case <-wake:
+		case <-polled:
 		case <-deadline.C:
 			return st, ok
 		case <-ctx.Done():
@@ -260,51 +364,41 @@ func (h *statusHub) poke(key string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if mon := h.monitors[key]; mon != nil {
-		select {
-		case mon.poke <- struct{}{}:
-		default:
-		}
+		mon.nudge()
 	}
 }
 
 func (h *statusHub) run(ctx context.Context, mon *monitor) {
+	defer h.running.Done()
 	p := mon.cfg
-	backoff := 3 * time.Second
+	retry := backoff{first: retryFirst, most: retryMost}
 	for ctx.Err() == nil {
 		secret, err := p.secret()
 		began := time.Now()
 		if err == nil {
-			publish := func(st PrinterStatus) { h.set(mon, st) }
-			switch p.Kind {
-			case "bambu-lan":
-				err = monitorBambu(ctx, p, secret, publish, func(r bambuHeard) { h.heard(mon, r) })
-			case "flashforge":
-				err = pollFlashforge(ctx, p, publish, mon.poke)
-			case "creality":
-				err = pollCreality(ctx, p, publish, mon.poke)
-			default:
-				err = pollHost(ctx, p, secret, publish, mon.poke)
-			}
+			err = p.driver().status(ctx, mon, secret)
 		}
 		if ctx.Err() != nil {
 			return
 		}
 		h.mu.Lock()
 		h.linkTo(mon, LinkRetrying)
+		mon.failures++
+		limit := retryMost
+		if h.watching() {
+			limit = retryWatched
+		}
 		h.mu.Unlock()
 		h.set(mon, PrinterStatus{State: "offline", Detail: redact(fmt.Sprint(err), secret)})
+		h.bump()
 		if time.Since(began) > time.Minute {
-			backoff = 3 * time.Second
+			retry.reset()
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-mon.poke:
-		case <-time.After(backoff):
+		if rest(ctx, retry.next(limit), mon.poke) {
+			retry.reset()
 		}
-		backoff = min(2*backoff, 30*time.Second)
 		h.mu.Lock()
-		moved := h.monitors[p.Printer] == mon && h.linkTo(mon, LinkConnecting)
+		moved := h.monitors[p.Printer] == mon && h.linkTo(mon, LinkConnecting) && !h.keep
 		h.mu.Unlock()
 		if moved {
 			h.set(mon, PrinterStatus{State: "connecting"})
@@ -312,38 +406,33 @@ func (h *statusHub) run(ctx context.Context, mon *monitor) {
 	}
 }
 
-func pollHost(ctx context.Context, p *PrinterConfig, secret string, publish func(PrinterStatus), poke chan struct{}) error {
-	if p.Kind == "elegoolink" {
-		return pollElegoo(ctx, p, secret, publish, poke)
+func (mon *monitor) publish(st PrinterStatus) { mon.hub.set(mon, st) }
+
+func (mon *monitor) interval() time.Duration {
+	mon.hub.mu.Lock()
+	defer mon.hub.mu.Unlock()
+	switch {
+	case mon.hub.watching():
+		return pollInterval
+	case mon.idlePoll > 0:
+		return mon.idlePoll
 	}
-	h, base, err := httpSession(ctx, p, secret)
-	if err != nil {
-		return err
-	}
-	if p.Kind == "duet" {
-		if _, err := duetConnect(ctx, h, base); err != nil {
-			return err
-		}
-		defer duetDisconnect(h, base)
-	}
+	return idlePollInterval
+}
+
+func (mon *monitor) poll(ctx context.Context, timeout time.Duration, next func(context.Context) (PrinterStatus, error)) error {
 	for {
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		var st PrinterStatus
-		if p.Kind == "duet" {
-			st, err = statusDuet(rctx, h, base)
-		} else {
-			st, err = statusHTTP(rctx, h, base)
-		}
+		asked := time.Now()
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		st, err := next(rctx)
 		cancel()
 		if err != nil {
 			return err
 		}
-		publish(st)
-		select {
-		case <-ctx.Done():
+		mon.publish(st)
+		mon.hub.heardFrom(mon, asked)
+		if rest(ctx, mon.interval(), mon.poke); ctx.Err() != nil {
 			return ctx.Err()
-		case <-poke:
-		case <-time.After(pollInterval):
 		}
 	}
 }
@@ -353,13 +442,16 @@ type statusSnapshot struct {
 	Connections []ConnectionView `json:"connections"`
 	Status      []PrinterStatus  `json:"status"`
 	Transfers   []Transfer       `json:"transfers"`
+	Queue       uint64           `json:"queue"`
 }
 
 func (s *Server) snapshot() statusSnapshot {
 	m := s.sends
-	snap := statusSnapshot{Enabled: m.store != nil, Connections: []ConnectionView{}, Status: []PrinterStatus{}, Transfers: m.activeTransfers()}
+	snap := statusSnapshot{Enabled: m.enabled(), Connections: []ConnectionView{}, Status: []PrinterStatus{}, Transfers: m.activeTransfers(), Queue: m.queue.current()}
 	for _, p := range m.connections() {
-		snap.Connections = append(snap.Connections, p.view())
+		view := p.view()
+		view.Cameras = m.cameras.known(p)
+		snap.Connections = append(snap.Connections, view)
 	}
 	m.hub.mu.Lock()
 	for _, st := range m.hub.status {
@@ -367,7 +459,7 @@ func (s *Server) snapshot() statusSnapshot {
 	}
 	m.hub.mu.Unlock()
 	for i := range snap.Status {
-		snap.Status[i].Job = s.deviceJob(snap.Status[i])
+		snap.Status[i] = s.withJob(snap.Status[i])
 	}
 	sort.Slice(snap.Status, func(i, j int) bool { return snap.Status[i].Printer < snap.Status[j].Printer })
 	active := map[string]bool{}
@@ -533,7 +625,7 @@ func (h *sendHistory) writeLocked() {
 }
 
 func sendStem(name string) string {
-	return strings.TrimSuffix(strings.TrimSuffix(filepath.Base(name), ".3mf"), ".gcode")
+	return strings.ReplaceAll(strings.TrimSuffix(strings.TrimSuffix(filepath.Base(name), ".3mf"), ".gcode"), " ", "_")
 }
 
 func (h *sendHistory) confirmStarted(st PrinterStatus) bool {
@@ -563,7 +655,7 @@ func (h *sendHistory) recordEnd(st PrinterStatus) bool {
 		end = "cancelled"
 	}
 	running := st.State == "printing" || st.State == "paused" || st.State == "busy"
-	if h == nil || !st.Online || end == "" && !running || st.File == "" {
+	if h == nil || !st.Online || end == "" && !running || running && st.File == "" {
 		return false
 	}
 	h.mu.Lock()
@@ -573,8 +665,11 @@ func (h *sendHistory) recordEnd(st PrinterStatus) bool {
 		if t.Printer != st.Printer || !t.Start {
 			continue
 		}
-		if t.Outcome != "printing" || t.JobEnd != "" || st.At.Before(t.Started) || sendStem(t.Filename) != sendStem(st.File) {
+		if t.Outcome != "printing" || t.JobEnd != "" || st.At.Before(t.Started) || st.File != "" && sendStem(t.Filename) != sendStem(st.File) {
 			return false
+		}
+		if st.Layer != nil && *st.Layer > 0 && (st.State == "printing" || st.State == "paused") {
+			t.Layer = *st.Layer
 		}
 		if running || !t.Running {
 			changed := running && !t.Running
@@ -603,11 +698,64 @@ func (h *sendHistory) cards() map[string]string {
 	for _, t := range h.list {
 		key := t.Printer + "\x00" + t.Filename
 		switch {
-		case t.Kind != "bambu-lan" || t.Printer == "":
+		case !kindCapabilities(t.Kind).keepsCard || t.Printer == "":
 		case t.State == "done":
-			out[key] = t.Job
+			out[key] = cmpOr(t.Print, t.Job)
 		case t.Sent > 0 || t.State == "uploading" || t.State == "starting":
 			delete(out, key)
+		}
+	}
+	return out
+}
+
+const runningWindow = 7 * 24 * time.Hour
+const startingWindow = 2 * time.Minute
+
+func (h *sendHistory) running() map[string]bool {
+	out := map[string]bool{}
+	if h == nil {
+		return out
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	seen := map[string]bool{}
+	for i := len(h.list) - 1; i >= 0; i-- {
+		t := h.list[i]
+		if seen[t.Printer] || !t.Start {
+			continue
+		}
+		seen[t.Printer] = true
+		if (t.Outcome == "printing" || t.Outcome == "unconfirmed") && t.JobEnd == "" && time.Since(t.Started) < runningWindow {
+			out[t.Printer] = true
+		}
+	}
+	return out
+}
+
+func (h *sendHistory) starting(printer string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := len(h.list) - 1; i >= 0; i-- {
+		if t := h.list[i]; t.Printer == printer && t.Start {
+			return (t.Outcome == "printing" || t.Outcome == "unconfirmed") && !t.Running && t.JobEnd == "" && t.Finished != nil && time.Since(*t.Finished) < startingWindow
+		}
+	}
+	return false
+}
+
+func (h *sendHistory) prints() map[string]bool {
+	out := map[string]bool{}
+	if h == nil {
+		return out
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, t := range h.list {
+		if t.Print != "" {
+			out[t.Print] = true
 		}
 	}
 	return out
@@ -632,6 +780,11 @@ func (h *sendHistory) recent(age time.Duration) []Transfer {
 	return out
 }
 
+type sendView struct {
+	Transfer
+	Summary *printSummary `json:"summary,omitempty"`
+}
+
 func (s *Server) listSends(w http.ResponseWriter, r *http.Request) {
 	h := s.sends.history
 	out := []Transfer{}
@@ -654,5 +807,9 @@ func (s *Server) listSends(w http.ResponseWriter, r *http.Request) {
 		}
 		h.mu.Unlock()
 	}
-	writeJSON(w, 200, map[string]any{"sends": out, "total": total})
+	views := make([]sendView, len(out))
+	for i, t := range out {
+		views[i] = sendView{Transfer: t, Summary: s.sends.archive.summary(t.Print)}
+	}
+	writeJSON(w, 200, map[string]any{"sends": views, "total": total})
 }

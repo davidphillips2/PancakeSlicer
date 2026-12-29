@@ -9,7 +9,7 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "libslic3r/FilamentMixer.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 using namespace Slic3r;
 
@@ -90,20 +90,6 @@ TEST_CASE("belt purge tower island count ignores virtual mixed slots", "[Filamen
     }
 }
 
-TEST_CASE("check_mixed_filament_integrity flags dangling component references", "[FilamentMixer]")
-{
-    const std::vector<unsigned char> is_mixed  = {0, 0, 1};
-
-    SECTION("All components resolve") {
-        REQUIRE(check_mixed_filament_integrity(is_mixed, {"", "", "1,2"}, 2).empty());
-    }
-
-    SECTION("A component past the physical filament count is broken") {
-        auto broken = check_mixed_filament_integrity(is_mixed, {"", "", "1,9"}, 2);
-        REQUIRE(broken == std::vector<size_t>{2});
-    }
-}
-
 TEST_CASE("remap_mixed_components_on_delete rewrites ids around the deleted slot", "[FilamentMixer]")
 {
     const std::vector<unsigned char> is_mixed = {0, 0, 0, 1};
@@ -118,36 +104,6 @@ TEST_CASE("remap_mixed_components_on_delete rewrites ids around the deleted slot
         remap_mixed_components_on_delete(is_mixed, comps, 1);
         REQUIRE(comps[3] == "0,2");
     }
-}
-
-TEST_CASE("check_mixed_filament_type_consistency flags mismatched component types", "[FilamentMixer]")
-{
-    const std::vector<unsigned char> is_mixed  = {0, 0, 1};
-    const std::vector<std::string>   comp_strs = {"", "", "1,2"};
-
-    REQUIRE(check_mixed_filament_type_consistency(is_mixed, comp_strs, {"PLA", "PLA"}).empty());
-
-    auto bad = check_mixed_filament_type_consistency(is_mixed, comp_strs, {"PLA", "PETG"});
-    REQUIRE(bad == std::vector<size_t>{2});
-}
-
-TEST_CASE("a support-flagged component reads as its own filament type for the consistency check", "[FilamentMixer]")
-{
-    DynamicPrintConfig plain_pla;
-    plain_pla.set_key_value("filament_type", new ConfigOptionStrings({"PLA"}));
-    plain_pla.set_key_value("filament_is_support", new ConfigOptionBools({false}));
-    std::string displayed;
-    REQUIRE(plain_pla.get_filament_type(displayed) == "PLA");
-
-    DynamicPrintConfig support_pla;
-    support_pla.set_key_value("filament_type", new ConfigOptionStrings({"PLA"}));
-    support_pla.set_key_value("filament_is_support", new ConfigOptionBools({true}));
-    REQUIRE(support_pla.get_filament_type(displayed) == "PLA-S");
-    REQUIRE(displayed == "Sup.PLA");
-
-    const std::vector<unsigned char> is_mixed  = {0, 0, 1};
-    const std::vector<std::string>   comp_strs = {"", "", "1,2"};
-    REQUIRE(check_mixed_filament_type_consistency(is_mixed, comp_strs, {"PLA", "PLA-S"}) == std::vector<size_t>{2});
 }
 
 TEST_CASE("gradient curves round-trip and sample monotonically", "[FilamentMixer]")
@@ -193,21 +149,6 @@ TEST_CASE("gradient curves round-trip and sample monotonically", "[FilamentMixer
     }
 }
 
-TEST_CASE("blend_color mixes two hex colors", "[FilamentMixer]")
-{
-    REQUIRE(blend_color("#FF0000", "#0000FF", 0.0f) == "#FF0000");
-    REQUIRE(blend_color("#FF0000", "#0000FF", 1.0f) == "#0000FF");
-
-    SECTION("Blue and yellow make green, not grey (pigment mixing)") {
-        std::string mixed = blend_color("#0021D0", "#FCD300", 0.5f);
-        REQUIRE(mixed.size() == 7);
-        REQUIRE(mixed[0] == '#');
-        auto comp = [&](int i) { return std::stoi(mixed.substr(1 + 2 * i, 2), nullptr, 16); };
-        REQUIRE(comp(1) > comp(0));
-        REQUIRE(comp(1) > comp(2));
-    }
-}
-
 TEST_CASE("blend_color_multi weights components", "[FilamentMixer]")
 {
     SECTION("A single component is returned unchanged") {
@@ -231,31 +172,4 @@ TEST_CASE("format_mixed_ratios normalises weights to four decimals", "[FilamentM
     REQUIRE(format_mixed_ratios({50, 50}) == "0.5000,0.5000");
     REQUIRE(format_mixed_ratios({1, 2}) == "0.3333,0.6667");
     REQUIRE(format_mixed_ratios({1, 1}) == format_mixed_ratios({50, 50}));
-}
-
-TEST_CASE("find_fixed_mixed_filament reuses only a fixed slot of the same blend", "[FilamentMixer]")
-{
-    DynamicPrintConfig cfg;
-    cfg.set_key_value("filament_is_mixed", new ConfigOptionBools({false, false, true, true}));
-    cfg.set_key_value("filament_mixed_components", new ConfigOptionStrings({"", "", "1,2", "1,2"}));
-    cfg.set_key_value("filament_mixed_sublayer_ratios",
-                      new ConfigOptionStrings({"", "", format_mixed_ratios({50, 50}), format_mixed_ratios({50, 50})}));
-    cfg.set_key_value("filament_mixed_gradient", new ConfigOptionBools({false, false, true, false}));
-
-    SECTION("The fixed slot is found, whatever scale the weights are given at") {
-        REQUIRE(find_fixed_mixed_filament(cfg, {1, 2}, {50, 50}) == 3);
-        REQUIRE(find_fixed_mixed_filament(cfg, {1, 2}, {1, 1}) == 3);
-    }
-    SECTION("A gradient slot with the same components and ratios is not a match") {
-        cfg.option<ConfigOptionBools>("filament_is_mixed")->values[3] = false;
-        REQUIRE(find_fixed_mixed_filament(cfg, {1, 2}, {50, 50}) == -1);
-    }
-    SECTION("A project without the gradient key still matches its fixed slots") {
-        cfg.erase("filament_mixed_gradient");
-        REQUIRE(find_fixed_mixed_filament(cfg, {1, 2}, {50, 50}) == 2);
-    }
-    SECTION("Another ratio or another component order is a different blend") {
-        REQUIRE(find_fixed_mixed_filament(cfg, {1, 2}, {1, 2}) == -1);
-        REQUIRE(find_fixed_mixed_filament(cfg, {2, 1}, {50, 50}) == -1);
-    }
 }

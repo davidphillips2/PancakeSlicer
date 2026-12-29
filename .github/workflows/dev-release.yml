@@ -1,0 +1,188 @@
+name: Dev release
+
+on:
+  push:
+    tags: ['v*-dev*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Dev tag to publish, for example v0.6.1-dev
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+  CMAKE_POLICY_VERSION_MINIMUM: '3.10'
+  PYTHONUTF8: '1'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+
+jobs:
+  cli:
+    name: cli
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github
+            server
+      - name: Check the tag
+        run: |
+          case "$TAG" in v*-dev*) ;; *) echo "::error::$TAG is not a dev tag"; exit 1 ;; esac
+          at=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
+          [ -z "$at" ] || [ "$at" = "$(git rev-parse HEAD)" ] || { echo "::error::$TAG points to $at"; exit 1; }
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: server/go.sum
+      - name: Build it for every platform
+        run: .github/scripts/build/cli.sh "${TAG#v}" dist
+      - name: Publish the prerelease
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" --prerelease --title "PancakeSlicer ${TAG#v}" --notes '' \
+            || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+
+  engine:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: linux-x64, os: linux, arch: x64, runner: ubuntu-24.04}
+          - {target: mac-arm64, os: mac, arch: arm64, runner: macos-15}
+          - {target: win-x64, os: win, arch: x64, runner: windows-2025}
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      CCACHE_DEPEND: '1'
+      CACHE_ASSET: ccache-dev-${{ matrix.target }}.tar
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            .github
+            engine
+            desktop/scripts
+      - name: Check the tag
+        run: |
+          case "$TAG" in v*-dev*) ;; *) echo "::error::$TAG is not a dev tag"; exit 1 ;; esac
+          at=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
+          [ -z "$at" ] || [ "$at" = "$(git rev-parse HEAD)" ] || { echo "::error::$TAG points to $at"; exit 1; }
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Set up MSVC
+        if: matrix.os == 'win'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Name the prebuilt assets
+        id: keys
+        run: .github/scripts/build/keys.sh ${{ matrix.target }} ${{ matrix.os }} ${{ matrix.runner }}
+      - name: Fetch the prebuilt engine and dependencies
+        id: fetch
+        run: |
+          get() {
+            rc=0; .github/scripts/build/prebuilt.sh fetch "$2" "$3" || rc=$?
+            case $rc in 0) echo "$1=true" ;; 3) echo "$1=false" ;; *) return $rc ;; esac >> "$GITHUB_OUTPUT"
+          }
+          get engine "${{ steps.keys.outputs.engine }}" build-native/tool
+          get deps "${{ steps.keys.outputs.deps }}" engine/deps/build
+
+      - name: Install build tools (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          pkgs=(patchelf --engine-libs)
+          if [ "${{ steps.fetch.outputs.engine }}" = false ] || [ "${{ steps.fetch.outputs.deps }}" = false ]; then pkgs+=(build-essential cmake ninja-build pkgconf ccache mold); fi
+          if [ "${{ steps.fetch.outputs.deps }}" = false ]; then pkgs+=(--deps-tools); fi
+          .github/scripts/build/apt-install.sh "${pkgs[@]}"
+      - name: Install build tools (macOS)
+        if: matrix.os == 'mac' && (steps.fetch.outputs.engine == 'false' || steps.fetch.outputs.deps == 'false')
+        run: |
+          pkgs=(ninja xz ccache)
+          if [ "${{ steps.fetch.outputs.deps }}" = false ]; then pkgs+=(automake texinfo libtool pkgconf nasm); fi
+          brew install "${pkgs[@]}"
+      - name: Install build tools (Windows)
+        if: matrix.os == 'win' && (steps.fetch.outputs.engine == 'false' || steps.fetch.outputs.deps == 'false')
+        run: .github/scripts/build/engine-tools-win.sh ${{ steps.fetch.outputs.deps == 'false' }}
+      - name: Install CMake
+        if: matrix.os == 'mac' && (steps.fetch.outputs.engine == 'false' || steps.fetch.outputs.deps == 'false')
+        run: |
+          python -m pip install --quiet 'cmake<4.3'
+          python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)' >> "$GITHUB_PATH"
+
+      - name: Build native dependencies
+        if: steps.fetch.outputs.deps == 'false'
+        env:
+          git_commit_hash: ${{ steps.keys.outputs.source }}
+        run: |
+          .github/scripts/build/deps.sh ${{ matrix.os }} ${{ matrix.arch }}
+          .github/scripts/build/engine.sh ${{ matrix.os }} ${{ matrix.arch }} --configure-only
+          .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.deps }}" engine/deps/build OrcaSlicer_dep
+
+      - name: Restore the compiler cache
+        id: ccache
+        if: steps.fetch.outputs.engine == 'false'
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ccache-v3-${{ matrix.runner }}-${{ matrix.arch }}-${{ steps.keys.outputs.engine }}
+          restore-keys: ccache-v3-${{ matrix.runner }}-${{ matrix.arch }}-
+      - name: Add the compiler cache of the last dev tag
+        if: steps.fetch.outputs.engine == 'false' && steps.ccache.outputs.cache-hit != 'true'
+        run: |
+          if gh release download prebuilt --repo "$GITHUB_REPOSITORY" --pattern "$CACHE_ASSET"; then
+            tar -xf "$CACHE_ASSET"
+            rm "$CACHE_ASSET"
+          fi
+      - name: Build the engine
+        id: build
+        if: steps.fetch.outputs.engine == 'false'
+        env:
+          git_commit_hash: ${{ steps.keys.outputs.source }}
+        run: .github/scripts/build/engine.sh ${{ matrix.os }} ${{ matrix.arch }}
+
+      - name: Package the engine
+        run: |
+          python .github/scripts/build/package-engine.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} --version "${TAG#v}" \
+            --tool build-native/tool/nonplanar_slice_tool${{ matrix.os == 'win' && '.exe' || '' }} --output dist
+      - name: Publish the prerelease
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" --prerelease --title "PancakeSlicer ${TAG#v}" --notes '' \
+            || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/PancakeSlicer-*-${{ matrix.target }}.*
+
+      - name: Store the compiled engine
+        if: steps.fetch.outputs.engine == 'false'
+        run: .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.engine }}" build-native/tool .
+      - name: Save the compiler cache
+        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}${{ steps.build.outcome == 'failure' && format('-failed-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+      - name: Keep the compiler cache for the next dev tag
+        if: always() && steps.build.outcome != 'skipped'
+        continue-on-error: true
+        run: |
+          tar -cf "$CACHE_ASSET" .ccache
+          gh release upload prebuilt --repo "$GITHUB_REPOSITORY" --clobber "$CACHE_ASSET"

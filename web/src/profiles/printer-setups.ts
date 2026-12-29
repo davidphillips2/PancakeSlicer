@@ -1,4 +1,5 @@
 import { getState, subscribeStore, type State } from '../state/store';
+import { project } from '../flow/project';
 import { stripRecord } from './material-library';
 import { adoptingLibrary, commitRecords } from './transactions';
 
@@ -16,7 +17,7 @@ export function watchPrinterSetups(): void {
   subscribeStore(() => {
     const current = getState(), before = previous;
     previous = current;
-    if (adoptingLibrary() || before.profileLibraryLoad.state !== 'ready' || current.projectPresets !== before.projectPresets || current.profileSnapshots !== before.profileSnapshots) return;
+    if (project.get().value === 'opening' || adoptingLibrary() || before.profileLibraryLoad.state !== 'ready' || current.projectPresets !== before.projectPresets || current.profileSnapshots !== before.profileSnapshots) return;
     if (current.printer === before.printer && current.process === before.process) return;
     saveSelectionStrip(current);
   });

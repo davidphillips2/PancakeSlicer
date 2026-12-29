@@ -47,7 +47,6 @@ export interface WriteContext {
 const MAX_REBASES = 8;
 let transport: LibraryTransport | undefined;
 let known: LibraryRecords | undefined;
-export const knownLibrary = () => known;
 export function configureLibraryWrites(t: LibraryTransport) { transport = t; }
 export function knowLibrary(doc: LibraryRecords) { if (!known || doc.revision >= known.revision || doc.epoch !== known.epoch) known = doc; }
 

@@ -2,7 +2,8 @@
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Point.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -36,27 +37,67 @@ public:
         std::vector<PreparedBox> boxes;
         Vec2d finite_min { Vec2d::Constant(std::numeric_limits<double>::infinity()) };
         Vec2d finite_max { Vec2d::Constant(-std::numeric_limits<double>::infinity()) };
+        bool  all_finite = true;
     };
     static PreparedHead prepare(const Nonplanar::HeadEnvelope &head);
     double swept_clearance(const Vec3d &a, const Vec3d &b, const PreparedHead &head, double bound, int *box = nullptr,
                            int hint = -1) const;
     double tilted_clearance(const Vec3d &tip, const Matrix3d &frame, const Nonplanar::HeadEnvelope &head) const;
-    void merge(const MaterialColumns &other);
+    static std::vector<MaterialColumns> laid_before(const std::vector<const MaterialColumns *> &runs);
     double tile_bound(const BoundingBoxf &rect) const;
+    double tile_bound_raw(double rx0, double ry0, double rx1, double ry1) const;
+    bool   tile_exceeds_raw(double rx0, double ry0, double rx1, double ry1, double limit) const;
+    size_t tile_count() const { return m_blocks.size(); }
+    size_t tile_bytes() const { return size_t(m_tile) * size_t(m_tile + 1) * sizeof(double); }
+    template<class Fn> void visit_tiles(const Vec3d &a, const Vec3d &b, double width, Fn fn) const
+    {
+        const double r = 0.5 * std::max(0., width);
+        int x0, y0, x1, y1;
+        cells_raw(std::min(a.x(), b.x()) - r, std::min(a.y(), b.y()) - r, std::max(a.x(), b.x()) + r, std::max(a.y(), b.y()) + r, x0, y0, x1, y1);
+        if (x0 >= x1 || y0 >= y1) return;
+        const int ty0 = m_tile_shift >= 0 ? (y0 >> m_tile_shift) : (y0 / m_tile);
+        const int ty1 = m_tile_shift >= 0 ? ((y1 - 1) >> m_tile_shift) : ((y1 - 1) / m_tile);
+        const int tx0 = m_tile_shift >= 0 ? (x0 >> m_tile_shift) : (x0 / m_tile);
+        const int tx1 = m_tile_shift >= 0 ? ((x1 - 1) >> m_tile_shift) : ((x1 - 1) / m_tile);
+        for (int ty = ty0; ty <= ty1; ++ty)
+            for (int tx = tx0; tx <= tx1; ++tx) fn(size_t(ty) * m_tx + tx);
+    }
 private:
+    inline void cells_raw(double rx0, double ry0, double rx1, double ry1, int &x0, int &y0, int &x1, int &y1) const
+    {
+        auto bound = [&](double value, double origin, int count, bool upper) {
+            const double cell = m_pitch_pow2 ? (value - origin) * m_inv_pitch : (value - origin) / m_pitch;
+            return cell < 0. ? 0 : cell >= double(count) ? count : int(cell) + int(upper);
+        };
+        x0 = bound(rx0, m_bbox.min.x(), m_nx, false);
+        y0 = bound(ry0, m_bbox.min.y(), m_ny, false);
+        x1 = bound(rx1, m_bbox.min.x(), m_nx, true);
+        y1 = bound(ry1, m_bbox.min.y(), m_ny, true);
+    }
     void cells(const BoundingBoxf &rect, int &x0, int &y0, int &x1, int &y1) const;
     double cell_top(int x, int y) const
     {
-        const auto &block = m_blocks[size_t(y / m_tile) * m_tx + x / m_tile];
-        return !block ? -std::numeric_limits<double>::infinity() : (*block)[size_t(y % m_tile) * m_tile + x % m_tile];
+        const size_t t = m_tile_shift >= 0
+            ? (size_t(y >> m_tile_shift) * m_tx + size_t(x >> m_tile_shift))
+            : (size_t(y / m_tile) * m_tx + size_t(x / m_tile));
+        const double *block = m_ptrs[t];
+        if (!block) return -std::numeric_limits<double>::infinity();
+        const size_t ry = m_tile_shift >= 0 ? size_t(y & m_tile_mask) : size_t(y % m_tile);
+        const size_t rx = m_tile_shift >= 0 ? size_t(x & m_tile_mask) : size_t(x % m_tile);
+        return block[ry * size_t(m_tile) + rx];
     }
     double top_above(const BoundingBoxf &rect, double floor) const;
+    double top_above_raw(double rx0, double ry0, double rx1, double ry1, double floor) const;
     std::vector<double> &writable(size_t t);
     BoundingBoxf m_bbox;
     double m_pitch;
+    double m_inv_pitch = 0.;
+    bool   m_pitch_pow2 = false;
     int m_nx, m_ny, m_tile, m_tx;
+    int m_tile_shift = -1, m_tile_mask = 0;
     std::vector<double> m_tiles;
     std::vector<std::shared_ptr<std::vector<double>>> m_blocks;
+    std::vector<const double *> m_ptrs;
     double m_ceiling = -std::numeric_limits<double>::infinity();
 };
 
@@ -114,10 +155,13 @@ public:
 private:
     using MoveKey = std::array<uint32_t, 9>;
     static void fingerprint(const GCodeProcessorResult &result, std::vector<MoveKey> &moves, std::vector<std::array<uint64_t, 5>> &joints);
-    bool                                 m_valid = false;
-    ClearanceParams                      m_params;
-    std::type_index                      m_kinematics = typeid(void);
-    ClearanceReport                      m_report;
+    struct Checked
+    {
+        ClearanceParams params;
+        std::type_index kinematics;
+        ClearanceReport report;
+    };
+    std::vector<Checked>                 m_checked;
     std::vector<MoveKey>                 m_moves, m_scratch_moves;
     std::vector<std::array<uint64_t, 5>> m_joints, m_scratch_joints;
     std::vector<unsigned char>           m_states, m_scratch_states;

@@ -2,17 +2,21 @@ import { openUrlImport } from './url-import';
 import { UrlImportHost } from './components/UrlImport';
 import { Modal, ModalTitle } from './components/Modal';
 import { openPalette } from './commands/registry';
+import { openSettings } from './app-settings/open';
 import { Suspense, useEffect, useRef, useState, type ComponentType } from 'react';
 import { isPaint, paintKeyTool, setPaintTool, togglePaint, type PaintKind } from './plater/paint';
 import { toggleViewOption } from './plater/viewOptions';
-import { addInstance, arrangeAll, download, importFiles, newProject, openFileDialog, openProjectDialog, removeInstance, toolbarOperation, saveProject, toggleBoolean, toggleText } from './actions';
+import { addInstance, arrangeAll, download, importFiles, newProject, openFileDialog, openPreview, openProjectDialog, removeInstance, toolbarOperation, saveProject, slice, toggleBoolean, toggleText } from './actions';
+import { autoSlice } from './flow/auto-slice';
+import { PrintEstimate } from './components/PrintEstimate';
 import { setCut, toggleCut } from './plater/cut';
 import { LoadingState } from './components/Notices';
 import { SidebarSkeleton } from './components/SidebarSkeleton';
 import WorkspaceRail from './components/WorkspaceRail';
 import { AskHost } from './components/Ask';
+import { StepImportHost } from './components/StepImportDialog';
 import { TopBar } from './components/TopBar';
-import { graphicsCapability } from './browser-support';
+import { graphicsCapability, graphicsWarm } from './browser-support';
 const overlays = () => import('./components/CanvasOverlays'), heights = () => import('./components/LayerHeight');
 const CanvasToolbar = preloadable(() => overlays().then(m => ({default: m.CanvasToolbar})));
 const CutPanel = preloadable(() => overlays().then(m => ({default: m.CutPanel})));
@@ -26,6 +30,7 @@ const PreviewLoading = preloadable(() => import('./components/PreviewLoading').t
 const Sidebar = preloadable(() => import('./components/Sidebar').then(m => ({default: m.Sidebar})));
 const ControlHints = preloadable(() => import('./components/ControlHints').then(m => ({default: m.ControlHints})));
 const BrimEarsPanel = preloadable(() => import('./components/BrimEarsPanel'));
+const StrengthPanel = preloadable(() => import('./components/StrengthPanel'));
 const TransformPanel = preloadable(() => import('./components/Transform').then(m => ({ default: m.TransformPanel })));
 const ObjectsPanel = preloadable(() => import('./components/ObjectsPanel'));
 const ProfileSlideOut = preloadable(() => import('./profiles/ProfileSlideOut'));
@@ -43,12 +48,11 @@ const SessionNotice = preloadable(() => import('./components/SessionNotice'));
 const LeaseBar = preloadable(() => import('./components/LeaseBar'));
 const Setup = preloadable(() => import('./onboarding/Setup'));
 const ProjectStatus = preloadable(() => import('./projects/ProjectStatus').then((m) => ({ default: m.ProjectStatus })));
-const HeldProjectBanner = preloadable(() => import('./projects/ProjectBanner').then((m) => ({ default: m.HeldProjectBanner })));
 const ProjectBanner = preloadable(() => import('./projects/ProjectBanner').then((m) => ({ default: m.ProjectBanner })));
-const Plater3D = preloadable(() => Promise.all([import('./plater/Plater3D'), threeReady])
+const Plater3D = preloadable(() => Promise.all([import('./plater/Plater3D'), threeReady, graphicsWarm])
   .then(([m]) => graphicsCapability().webgl2 ? m : { default: NoGraphics }));
-import { deleteAll, getState, isSelected, removeSelected, setState, subscribeStore, togglePrintable, updateInstance, useStore } from './state/store';
-import { ownsKeys } from './keys';
+import { deleteAll, getState, isSelected, removeSelected, setState, subscribeStore, togglePrintable, updateInstances, useStore, type Instance, type PlateObject } from './state/store';
+import { inText, ownsKeys } from './keys';
 import { copySelection, cutSelection, pasteClipboard, selectAll, startRename } from './edit';
 const ContextMenu = preloadable(() => import('./components/ContextMenu'));
 const MeasurePanel = preloadable(() => import('./components/MeasurePanel'));
@@ -58,29 +62,33 @@ import { assembly, setAssembly, useAssembly } from './plater/assembly';
 import { toggleSidebar, useRailWidth, useSidebarHidden } from './sidebar';
 import { RailResizer } from './components/RailResizer';
 import { loadedPreviewView, loadPreviewView } from './components/preview-loader';
+import { warmPreviewCanvas } from './preview/warm-canvas';
 
 const PresetDialog = preloadable(() => import('./components/Dialogs').then((m) => ({ default: m.PresetDialog })));
 const PresetUx = preloadable(() => import('./components/PresetUx'));
 const FlushDialog = preloadable(() => import('./components/FlushDialog').then((m) => ({ default: m.FlushDialog })));
-const LibraryPage = preloadable(() => import('./profiles/LibraryPage').then((m) => ({ default: m.LibraryPage })));
-const DeviceView = preloadable(() => import('./printers/DeviceView').then((m) => ({ default: m.DeviceView })));
-const PreviewView = preloadable(() => loadPreviewView().then((viewer) => ({ default: viewer })));
-const ProjectsView = preloadable(() => import('./projects/ProjectsView'));
+const LibraryPage = preloadable(() => import('./profiles/LibraryPage').then((m) => ({ default: m.LibraryPage })), { page: 'library' });
+const SettingsPage = preloadable(() => import('./app-settings/SettingsPage'), { page: 'settings' });
+const DeviceView = preloadable(() => import('./printers/DeviceView').then((m) => ({ default: m.DeviceView })), { page: 'device' });
+const PreviewView = preloadable(() => loadPreviewView().then((viewer) => ({ default: viewer })), { page: 'preview' });
+const ProjectsView = preloadable(() => import('./projects/ProjectsView'), { page: 'projects' });
 export const preloadProjects = ProjectsView.preload;
 const Palette = preloadable(() => import('./commands/Palette'));
 
 import { useSyncExternalStore } from 'react';
 import { paletteQuery, subscribePalette } from './commands/registry';
-import { preloadable } from './preloadable';
+import { preloadable, whenIdle, whenQuiet } from './preloadable';
 import { useMachine } from './flow/fsm';
 import { setup as setupFlow } from './onboarding/setup-flow';
 const useSetup = <T,>(sel: (s: ReturnType<typeof setupFlow.get>) => T) => useMachine(setupFlow, sel);
 import { threeReady } from './three-runtime';
+import { isCalibrationSave } from './calibration-result';
 import { slotFilaments } from './profiles/slots';
 import './components/prepare.css';
 import { PageScope } from './components/PageLayer';
 const AppDialog = preloadable(() => import('./components/AppDialogs'));
 const CalibDialog = preloadable(() => import('./components/CalibDialog'));
+const CalibSaveDialog = preloadable(() => import('./components/CalibSaveDialog'));
 const NonplanarCalibDialog = preloadable(() => import('./components/NonplanarCalibDialog'));
 
 function nudge(key: string, fine: boolean) {
@@ -89,12 +97,10 @@ function nudge(key: string, fine: boolean) {
   const d = ({ ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] } as Record<string, number[]>)[key];
   const turn = key === 'PageUp' ? 45 : key === 'PageDown' ? -45 : 0;
   if (!d && !turn) return false;
-  const targets = s.objects.filter((o) => !o.project?.placeholder).flatMap((o) => o.instances
-    .filter((i) => isSelected(s.selected, o.id, i.id))
-    .map((i) => [o.id, i] as const));
-  if (!targets.length) return false;
-  undoable(d ? 'Move Object' : 'Rotate Object', () => targets.forEach(([o, i]) =>
-    updateInstance(o, i.id, d ? { x: i.x + d[0], y: i.y + d[1] } : { rotZ: i.rotZ + turn })), d ? 'nudge-move' : 'nudge-rotate');
+  const picked = (o: PlateObject, i: Instance) => !o.project?.placeholder && isSelected(s.selected, o.id, i.id);
+  if (!s.objects.some((o) => o.instances.some((i) => picked(o, i)))) return false;
+  const name = d ? 'Move Object' : 'Rotate Object';
+  undoable(name, () => updateInstances(name, picked, (i) => d ? { x: i.x + d[0], y: i.y + d[1] } : { rotZ: i.rotZ + turn }), d ? 'nudge-move' : 'nudge-rotate');
   return true;
 }
 
@@ -137,11 +143,14 @@ export default function App() {
   useEffect(() => { if (tab === 'library') setLibraryOpened(true); }, [tab]);
   const [deviceOpened, setDeviceOpened] = useState(false);
   useEffect(() => { if (tab === 'device') setDeviceOpened(true); }, [tab]);
+  const [settingsOpened, setSettingsOpened] = useState(false);
+  useEffect(() => { if (tab === 'settings') setSettingsOpened(true); }, [tab]);
   const gizmo = useStore((s) => s.gizmo);
   const loading = useStore((s) => s.loading);
   const [platerLoaded, setPlaterLoaded] = useState(false);
-  useEffect(() => { if (!loading && !platerLoaded) void Plater3D.preload().then(() => setPlaterLoaded(true), () => setPlaterLoaded(true)); }, [loading, platerLoaded]);
+  useEffect(() => { if (!loading && !platerLoaded) void Plater3D.preload().catch(() => {}).then(() => whenIdle(() => setPlaterLoaded(true), 200)); }, [loading, platerLoaded]);
   const jobDone = useStore((s) => s.job.state === 'done');
+  const autoReady = useMachine(autoSlice, (s) => s.value === 'ready');
   const empty = useStore((s) => !s.objects.length && !s.project && s.projectPlates.length < 2);
   const assemblyOn = useAssembly().on;
   const sidebarHidden = useSidebarHidden(), railWidth = useRailWidth();
@@ -149,7 +158,18 @@ export default function App() {
   const previewOpened = useRef(false);
   const slideOutOpened = useRef(false);
   if (useStore((s) => !!s.slideOut)) slideOutOpened.current = true;
-  if (tab === 'preview' || jobDone) previewOpened.current = true;
+  const [previewWarm, setPreviewWarm] = useState(false);
+  if (tab === 'preview' || jobDone || autoReady || previewWarm) previewOpened.current = true;
+  useEffect(() => {
+    if (!platerLoaded || empty || !graphicsCapability().webgl2) return;
+    let stop = whenQuiet(() => {
+      if (previewOpened.current) return;
+      warmPreviewCanvas();
+      const timer = window.setTimeout(() => { stop = whenQuiet(() => void PreviewView.preload().then(() => setPreviewWarm(true), () => {})); }, 1000);
+      stop = () => clearTimeout(timer);
+    });
+    return () => stop();
+  }, [platerLoaded, empty]);
   const previewViewer = useRef<ComponentType>(undefined);
   if (previewOpened.current) previewViewer.current ??= loadedPreviewView() ?? PreviewView;
   const Viewer = previewViewer.current ?? PreviewView;
@@ -157,10 +177,16 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f') return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      const tab = getState().tab;
+      const find = e.key.toLowerCase() === 'f' && tab !== 'settings';
+      const slicing = e.key === 'Enter' && ['prepare', 'preview'].includes(tab) && !(e.target instanceof Element && e.target.closest('[role="dialog"],dialog,[role="menu"],[role="listbox"]'));
+      if (!find && !slicing) return;
       e.preventDefault();
       e.stopPropagation();
-      openPalette('/');
+      if (find) return openPalette('/');
+      inText(e)?.blur();
+      if (!e.repeat) void slice();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
@@ -171,9 +197,11 @@ export default function App() {
       if (ownsKeys(e) || getState().dialog || getState().flushDialog || getState().appDialog || getState().calibDialog || getState().sessionDialog) return;
       const ctrl = e.ctrlKey || e.metaKey;
       const prepare = getState().tab === 'prepare';
+      if (ctrl) inText(e)?.blur();
       if (ctrl && e.key.toLowerCase() === 'z') e.shiftKey ? redo() : undo();
       else if (ctrl && e.key.toLowerCase() === 'y') redo();
-      else if (ctrl && e.key.toLowerCase() === 'p') setState({ appDialog: 'preferences' });
+      else if (ctrl && e.key.toLowerCase() === 'p') openSettings();
+      else if (e.key === '/' && !ctrl && !e.altKey) openPalette('/');
       else if (e.key === '?') setState({ appDialog: 'shortcuts' });
       else if (ctrl && e.key.toLowerCase() === 'd') deleteAll();
       else if (ctrl && e.key.toLowerCase() === 'i') openFileDialog();
@@ -193,12 +221,13 @@ export default function App() {
       else if (ctrl) return;
       else if (e.key === 'Tab' && !e.shiftKey && !e.altKey && document.activeElement instanceof HTMLCanvasElement) {
         e.preventDefault();
-        setState((s) => ({ tab: s.tab === 'prepare' ? 'preview' : 'prepare' }));
+        if (getState().tab === 'prepare') openPreview(); else setState({ tab: 'prepare' });
         focusSoon(visibleCanvas);
       }
       else if (!prepare) return;
       else if (getState().gizmo === 'measure' && (e.key === 'Delete' || e.key === 'Backspace')) setMeasure({});
       else if (getState().gizmo === 'measure' && e.key === 'Escape') { if (!dropLastFeature()) setState({ gizmo: 'none' }); }
+      else if (getState().gizmo === 'loads' && (e.key === 'Delete' || e.key === 'Backspace')) void import('./plater/loadsTool').then((m) => m.removePicked());
       else if (e.key === 'Delete' || e.key === 'Backspace') removeSelected();
       else if (isPaint(getState().gizmo) && !e.altKey && paintKeyTool(getState().gizmo as PaintKind, e.key)) setPaintTool({ tool: paintKeyTool(getState().gizmo as PaintKind, e.key)! });
       else if (e.key.toLowerCase() === 'q') toolbarOperation('orient', e.shiftKey);
@@ -230,7 +259,7 @@ export default function App() {
         if (s.gizmo === 'slant') { setState({ gizmo: 'none', slant: null }); e.preventDefault(); return; }
         if (!s.selected && s.gizmo === 'none' && !assembly().on && document.activeElement instanceof HTMLCanvasElement) document.activeElement.blur();
         if (assembly().on) setAssembly({ on: false });
-        if (s.gizmo === 'move' || s.gizmo === 'rotate' || s.gizmo === 'scale') setState({gizmo: 'none'});
+        if (s.gizmo === 'move' || s.gizmo === 'rotate' || s.gizmo === 'scale' || s.gizmo === 'loads') setState({gizmo: 'none'});
         else setState({ selected: null, gizmo: 'none' });
       }
       else return;
@@ -268,27 +297,34 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let middleUp = -Infinity;
+    const onPointerUp = (e: PointerEvent) => { if (e.button === 1) middleUp = performance.now(); };
     const onPaste = (e: ClipboardEvent) => {
       const s = getState();
       if (e.target instanceof Element && e.target.closest('input,select,textarea,[contenteditable="true"],[role="dialog"],dialog')) return;
+      if (performance.now() - middleUp < 500) return;
       if (s.dialog || s.flushDialog || s.appDialog || s.calibDialog || s.sessionDialog) return;
       const files = [...(e.clipboardData?.files ?? [])].filter((f) => /\.(stl|obj|3mf|step|stp)$/i.test(f.name));
       e.preventDefault();
-      if (files.length) void importFiles(files);
+      if (files.length) void importFiles(files, { direct: true });
       else {
         const url = e.clipboardData?.getData('text/plain').trim();
         if (url && /^https?:\/\/\S+$/i.test(url)) openUrlImport(url, !s.objects.length);
         else pasteClipboard();
       }
     };
+    window.addEventListener('pointerup', onPointerUp, true);
     window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('paste', onPaste);
+    };
   }, []);
 
   useEffect(() => {
     let depth = 0;
     const isFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
-    const accepts = (e: DragEvent) => isFiles(e) && !document.querySelector('dialog[open]');
+    const accepts = (e: DragEvent) => isFiles(e) && !document.querySelector('dialog[open]') && !document.documentElement.dataset.readonly;
     const enter = (e: DragEvent) => { if (isFiles(e)) { depth++; setDragOver(accepts(e)); } };
     const leave = (e: DragEvent) => { if (isFiles(e) && --depth <= 0) { depth = 0; setDragOver(false); } };
     const over = (e: DragEvent) => { if (accepts(e)) e.preventDefault(); };
@@ -297,7 +333,7 @@ export default function App() {
       setDragOver(false);
       if (!accepts(e) || e.defaultPrevented) return;
       e.preventDefault();
-      void importFiles(e.dataTransfer!.files);
+      void importFiles(e.dataTransfer!.files, { direct: true, entries: [...e.dataTransfer!.items].filter((i) => i.kind === 'file').map((i) => i.webkitGetAsEntry()) });
     };
     const events = { dragenter: enter, dragleave: leave, dragover: over, drop } as const;
     for (const [k, f] of Object.entries(events)) window.addEventListener(k, f as EventListener);
@@ -305,21 +341,22 @@ export default function App() {
   }, []);
 
   return (
-    <div className="app" style={railWidth ? { '--user-rail-width': `${railWidth}px` } as React.CSSProperties : undefined}>
+    <div className={dragOver ? 'app drag-over' : 'app'} style={railWidth ? { '--user-rail-width': `${railWidth}px` } as React.CSSProperties : undefined}>
       <TopBar />
       <Suspense fallback={null}><LeaseBar /></Suspense>
       <Suspense fallback={null}><SavedPreferencesNotice /></Suspense>
       <Suspense fallback={null}><SessionNotice /></Suspense>
-      {!projects && <Suspense fallback={null}><HeldProjectBanner/><ProjectBanner /></Suspense>}
+      {!projects && <Suspense fallback={null}><ProjectBanner /></Suspense>}
       {setupOpen && <Suspense fallback={null}><Setup /></Suspense>}
       {projects && <PageScope page="projects"><Suspense fallback={null}><ProjectsView /></Suspense></PageScope>}
       {(deviceOpened || tab === 'device') && <PageScope page="device"><Suspense fallback={tab === 'device' ? <div role="status">Loading devices…</div> : null}><DeviceView hidden={tab !== 'device'} /></Suspense></PageScope>}
       {libraryOpened && <PageScope page="library"><Suspense fallback={null}><LibraryPage hidden={tab !== 'library' || projects} /></Suspense></PageScope>}
-      <div style={{ display: projects || tab === 'device' || tab === 'library' ? 'none' : undefined }} className={`main ${sidebarHidden ? 'sidebar-hidden' : ''} ${dragOver ? 'drag-over' : ''}`}>
+      {(settingsOpened || tab === 'settings') && <PageScope page="settings"><Suspense fallback={null}><SettingsPage hidden={tab !== 'settings'} /></Suspense></PageScope>}
+      <div style={{ display: projects || tab === 'device' || tab === 'library' || tab === 'settings' ? 'none' : undefined }} className={`main ${sidebarHidden ? 'sidebar-hidden' : ''}`}>
         <Suspense fallback={<SidebarSkeleton />}><WorkspaceRail><Suspense fallback={<SidebarSkeleton />}><Sidebar /></Suspense></WorkspaceRail></Suspense>
         {!sidebarHidden && <RailResizer />}
         <div className="canvas-area" data-viewport={tab}>
-          <PageScope page="prepare">{!empty && tab === 'prepare' && <Suspense fallback={null}><ObjectsPanel/></Suspense>}
+          <PageScope page="prepare">{!empty && <div style={{ display: tab === 'prepare' ? 'contents' : 'none' }}><Suspense fallback={null}><ObjectsPanel/></Suspense></div>}
           {sidebarHidden && (
             <button type="button" className="btn sidebar-reveal" aria-expanded={false} onClick={() => toggleSidebar(false)}>Settings</button>
           )}
@@ -331,7 +368,9 @@ export default function App() {
             {gizmo === 'measure' && <Suspense fallback={null}><MeasurePanel /></Suspense>}
             {!empty && <Suspense fallback={null}><CanvasTools /></Suspense>}
             {!empty && <Suspense fallback={null}><ObjectInfo /></Suspense>}
+            {!empty && <PrintEstimate />}
             {gizmo === 'brimears' && <Suspense fallback={null}><BrimEarsPanel /></Suspense>}
+            {gizmo === 'loads' && <Suspense fallback={null}><StrengthPanel /></Suspense>}
             {gizmo === 'boolean' && <Suspense fallback={null}><BooleanPanel /></Suspense>}
             {gizmo === 'text' && <Suspense fallback={null}><TextPanel /></Suspense>}
             {gizmo === 'svg' && <Suspense fallback={null}><SvgPanel /></Suspense>}
@@ -358,7 +397,7 @@ export default function App() {
         {flushDialog && <FlushDialog />}
         {presetUx && <PresetUx />}
         {appDialog && <AppDialog which={appDialog} />}
-        {calibDialog === 'nonplanar' ? <NonplanarCalibDialog /> : calibDialog && <CalibDialog which={calibDialog} />}
+        {calibDialog === 'nonplanar' ? <NonplanarCalibDialog /> : isCalibrationSave(calibDialog) ? <CalibSaveDialog which={calibDialog} /> : calibDialog && <CalibDialog which={calibDialog} />}
         {contextMenu && <ContextMenu />}
         <UrlImportHost />
         {sessionDialog && <Modal size="window" label="Projects" onClose={() => setState({ sessionDialog: null })}><ModalTitle title="Projects" onClose={() => setState({ sessionDialog: null })} /><ProjectsView /></Modal>}
@@ -366,6 +405,7 @@ export default function App() {
       </Suspense>
       <Suspense fallback={null}><ControlHints /></Suspense>
       <AskHost />
+      <StepImportHost />
       <Suspense fallback={null}><Toast /></Suspense>
     </div>
   );

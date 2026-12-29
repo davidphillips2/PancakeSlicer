@@ -68,7 +68,7 @@ func TestRepetierStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := &hostSession{client: server.Client(), printer: &PrinterConfig{Kind: "repetier", Slug: "printer"}, secret: "test-key"}
-			st, err := statusHTTP(context.Background(), h, base)
+			st, err := statusRepetier(context.Background(), h, base)
 			if tc.wantErr {
 				if err == nil || st.Online {
 					t.Fatalf("failed probe returned status %+v, error %v", st, err)

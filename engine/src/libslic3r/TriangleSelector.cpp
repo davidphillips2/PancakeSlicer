@@ -2246,21 +2246,48 @@ TriangleSelector::TriangleSplittingData TriangleSelector::remap_painting(
     TriangleSelector source_selector(source_mesh);
     source_selector.deserialize(source_painting, false);
 
+    TriangleMesh target_mesh(target_its);
+    target_mesh.transform(target_transform);
+    AABBTreeIndirect::Tree3f target_tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(target_mesh.its.vertices, target_mesh.its.indices);
+
+    constexpr float same_vertex = 2e-4f;
+    std::vector<int>  copied_from(target_mesh.its.indices.size(), -1);
+    std::vector<bool> copied(source_its.indices.size(), false);
+    bool              any_copied = false;
+    for (size_t i = 0; i < source_painting.triangles_to_split.size(); ++i) {
+        const int source_idx = source_painting.triangles_to_split[i].triangle_idx;
+        if (source_idx < 0 || source_idx >= int(source_its.indices.size()))
+            continue;
+        const Vec3i32 &face = source_its.indices[source_idx];
+        Eigen::AlignedBox3f box;
+        for (int k = 0; k < 3; ++k)
+            box.extend(source_its.vertices[face(k)]);
+        box.min() -= Eigen::Vector3f::Constant(same_vertex);
+        box.max() += Eigen::Vector3f::Constant(same_vertex);
+        AABBTreeIndirect::traverse(target_tree, AABBTreeIndirect::intersecting(box), [&](const AABBTreeIndirect::Tree3f::Node &node) {
+            if (node.idx >= copied_from.size() || copied_from[node.idx] >= 0)
+                return true;
+            const Vec3i32 &target = target_mesh.its.indices[node.idx];
+            for (int k = 0; k < 3; ++k)
+                if ((target_mesh.its.vertices[target(k)] - source_its.vertices[face(k)]).squaredNorm() > same_vertex * same_vertex)
+                    return true;
+            copied_from[node.idx] = int(i);
+            copied[source_idx] = any_copied = true;
+            return false;
+        });
+    }
+
     std::vector<std::reference_wrapper<const Triangle>> painted_triangles;
     painted_triangles.reserve(source_selector.m_triangles.size());
     for (const Triangle& tr : source_selector.m_triangles) {
-        if (tr.valid() && !tr.is_split() && tr.get_state() != EnforcerBlockerType::NONE) {
+        if (tr.valid() && !tr.is_split() && tr.get_state() != EnforcerBlockerType::NONE && !copied[tr.source_triangle]) {
             painted_triangles.push_back(std::ref(tr));
         }
     }
 
-    if (painted_triangles.empty())
+    if (painted_triangles.empty() && !any_copied)
         return result;
 
-    TriangleMesh target_mesh(target_its);
-    target_mesh.transform(target_transform);
-    AABBTreeIndirect::Tree3f target_tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(target_mesh.its.vertices, target_mesh.its.indices);
-    
     auto check_overlap = [&](const Vec3f& pa, const Vec3f& pb, const Vec3f& pc,
                              const Vec3f& ta, const Vec3f& tb, const Vec3f& tc) -> bool {
         if (is_point_inside_triangle(ta, pa, pb, pc)) return true;
@@ -2312,7 +2339,7 @@ TriangleSelector::TriangleSplittingData TriangleSelector::remap_painting(
 
         AABBTreeIndirect::traverse(target_tree, AABBTreeIndirect::intersecting(pt_bbox), [&](const AABBTreeIndirect::Tree3f::Node& node) -> bool {
             size_t face_idx = node.idx;
-            if (face_idx >= target_mesh.its.indices.size())
+            if (face_idx >= target_mesh.its.indices.size() || copied_from[face_idx] >= 0)
                 return true;
 
             const Vec3f& norm_a = source_selector.m_face_normals[tri.source_triangle];
@@ -2331,7 +2358,30 @@ TriangleSelector::TriangleSplittingData TriangleSelector::remap_painting(
         });
     }
 
-    return target_selector.serialize();
+    TriangleSplittingData remapped = target_selector.serialize();
+    if (!any_copied)
+        return remapped;
+
+    const auto append = [&result](const TriangleSplittingData &from, size_t i, int target_idx) {
+        const auto  &all   = from.triangles_to_split;
+        const size_t begin = all[i].bitstream_start_idx;
+        const size_t end   = i + 1 < all.size() ? size_t(all[i + 1].bitstream_start_idx) : from.bitstream.size();
+        const size_t start = result.bitstream.size();
+        result.triangles_to_split.emplace_back(target_idx, int(start));
+        result.bitstream.insert(result.bitstream.end(), from.bitstream.begin() + begin, from.bitstream.begin() + end);
+        result.update_used_states(start);
+    };
+    size_t next = 0;
+    for (int face = 0; face < int(copied_from.size()); ++face) {
+        const bool painted = next < remapped.triangles_to_split.size() && remapped.triangles_to_split[next].triangle_idx == face;
+        if (copied_from[face] >= 0)
+            append(source_painting, size_t(copied_from[face]), face);
+        else if (painted)
+            append(remapped, next, face);
+        if (painted)
+            ++next;
+    }
+    return result;
 }
 
 }

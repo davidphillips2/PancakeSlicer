@@ -8,22 +8,26 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } fr
 import { effectiveConfig, getState, useStore } from '../state/store';
 import {
   CURVED_COLOR, EXTENDED_VIEWS, clearanceColor, NONPLANAR_COLORS, NONPLANAR_HUES, NONPLANAR_PLANAR_COLOR, OPTION_COLORS, RANGE_PALETTE, ROLE_COLORS, VIEW_TYPES, hexToRgb,
-  nonplanarIndexColor, type ColorRange, type RGB, type Ranges, type ViewType,
+  LINE_CHANGES, nonplanarIndexColor, type ColorRange, type RGB, type Ranges, type ViewType,
 } from '../preview/colors';
 import type { PreviewData } from '../preview/data';
 import { ROLE_NAMES, spacedTime, type PrintStatistics } from '../preview/format';
 import type { PreviewScene } from '../preview/PreviewScene';
 import { canExtend, type PreviewUi } from './PreviewView';
 import { clearanceScale } from '../preview/clearance';
+import { jumpToMove } from '../preview/jump';
 import { BP } from '../breakpoints';
 import { phoneSheetQuery } from '../workspace-sheet';
+import { objectTotals } from '../preview/by-object';
 import { Sep } from '../separator';
 import { slotFilaments } from '../profiles/slots';
+import { PhysicsKey, type Physics } from './PhysicsPanel';
 
 const css = (c: RGB) => `rgb(${c[0]},${c[1]},${c[2]})`;
 
 const SHOW_STATS = new URLSearchParams(location.search).has('stats');
 
+const lineWeight = (g = 0) => g >= 0.05 ? spacedWeight(g) : '';
 const spacedWeight = (g: number) => g >= 1000 ? `${(g / 1000).toFixed(2)} kg` : `${g.toFixed(1)} g`;
 
 function compactWeight(g: number): string {
@@ -33,7 +37,7 @@ function compactWeight(g: number): string {
 }
 
 
-const folds: Record<string, boolean> = { key: true, curved: true, show: false };
+const folds: Record<string, boolean> = { key: true, curved: true, objects: true, show: false };
 
 export function Fold({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   const [open, setOpen] = useState(folds[id] ?? true);
@@ -94,11 +98,13 @@ export const Legend = memo(function Legend(props: {
   ui: PreviewUi;
   setUi(f: (u: PreviewUi) => PreviewUi): void;
   ranges: Ranges | null;
+  physics?: Physics;
   scene: PreviewScene | null;
   explain?: ReactNode;
   explainOnly?: boolean;
   summary?: ReactNode;
   headAction?: ReactNode;
+  preflight?: ReactNode;
 }) {
   const { data: d, ui, setUi, ranges } = props;
   const [open, setOpen] = useState(true);
@@ -132,6 +138,7 @@ export const Legend = memo(function Legend(props: {
     return () => { ro.disconnect(); views.setInsets(0, 0); };
   }, [open, props.scene]);
   const total = d.totalTime(0);
+  const prepare = d.meta.estimated_times?.[0]?.prepare_time ?? 0;
   const state = getState();
   const record = d.sourceUrl && state.job.id && d.sourceUrl === state.api?.movesUrl(state.job.id)
     ? state.job.status?.record : undefined;
@@ -142,6 +149,8 @@ export const Legend = memo(function Legend(props: {
     ? [...printStats.per_extruder].sort((a, b) => a.extruder_id - b.extruder_id)
       .map((f) => ({ id: f.extruder_id, mm: f.used_filament_mm, grams: f.used_filament_g }))
     : fil.map((f, id) => ({ ...f, id }));
+  const gramsPerMm = fil.map((f) => f.mm > 0 ? f.grams / f.mm : 0);
+  const roleGrams = d.roleFilamentByExtruder.reduce<number[]>((sum, roles, e) => { roles?.forEach((mm, r) => { sum[r] = (sum[r] ?? 0) + mm * (gramsPerMm[e] ?? 0); }); return sum; }, []);
   const filG = fil.reduce((a, f) => a + f.grams, 0);
   const toggle = (k: keyof PreviewUi['vis']) => setUi((u) => ({ ...u, vis: { ...u.vis, [k]: !u.vis[k] } }));
   const toggleRole = (r: number) =>
@@ -164,9 +173,15 @@ export const Legend = memo(function Legend(props: {
             {ROLE_NAMES.map((name, r) => (d.roleTime[r] > 0 || d.roleFilament[r] > 0) && (
               <button key={r} type="button" className="lg-role-row" aria-pressed={!ui.vis.hiddenRoles.has(r)} onClick={() => toggleRole(r)}
                 onMouseEnter={() => focusRole(r)} onMouseLeave={() => focusRole(null)} onFocus={() => focusRole(r)} onBlur={() => focusRole(null)}>
-                <Swatch c={ROLE_COLORS[r]} /><span className="lg-role-name">{name}</span><span className="lg-role-time">{d.roleTime[r] > 0 ? spacedTime(d.roleTime[r]) : ''}</span>
+                <Swatch c={ROLE_COLORS[r]} /><span className="lg-role-name">{name}</span><span className="lg-role-time">{d.roleTime[r] > 0 ? spacedTime(d.roleTime[r]) : ''}</span><span className="lg-role-weight">{lineWeight(roleGrams[r])}</span>
               </button>
             ))}
+            {d.travelTime > 0 && (
+              <button type="button" className="lg-role-row" aria-pressed={!!ui.vis.travel} onClick={() => toggle('travel')}>
+                <Swatch c={OPTION_COLORS.travel} /><span className="lg-role-name">Travel</span><span className="lg-role-time">{spacedTime(d.travelTime)}</span><span />
+              </button>
+            )}
+            {prepare > 0 && <div className="lg-role-row fixed"><span /><span className="lg-role-name">Prepare</span><span className="lg-role-time">{spacedTime(prepare)}</span><span /></div>}
           </div>
         );
       case 'height': return <RangeRows range={ranges?.height} decimals={2} />;
@@ -211,12 +226,14 @@ export const Legend = memo(function Legend(props: {
           </table>
         );
       }
+      case 'physics': return props.physics ? <PhysicsKey p={props.physics} /> : null;
+      case 'visible_lines': return <VisibleLinesKey d={d} />;
       case 'nonplanar': return <NonplanarKey d={d} ui={ui} setUi={setUi} ranges={ranges} mode={String((record as { inputs?: { mode?: unknown } } | undefined)?.inputs?.mode ?? '')} />;
     }
   };
 
   const options: [keyof PreviewUi['vis'], string, RGB][] = [
-    ['travel', 'Travel', OPTION_COLORS.travel],
+    ...(ui.view === 'feature' ? [] : [['travel', 'Travel', OPTION_COLORS.travel] as [keyof PreviewUi['vis'], string, RGB]]),
     ['wipe', 'Wipe', OPTION_COLORS.wipe],
     ['retract', 'Retract', OPTION_COLORS.retract],
     ['unretract', 'Unretract', OPTION_COLORS.unretract],
@@ -224,6 +241,7 @@ export const Legend = memo(function Legend(props: {
   ];
   const stats = props.scene?.lastFrame;
   const totalG = printStats?.total_weight_g ?? filG;
+  const objects = objectTotals(d, record, gramsPerMm, total, totalG);
   const totalMm = totalsByExtruder.reduce((a, f) => a + f.mm, 0);
   return (
     <div ref={panel} className={open ? 'legend' : 'legend closed'} aria-label="Legend">
@@ -241,11 +259,15 @@ export const Legend = memo(function Legend(props: {
       )}
       {open && (
         <div className="lg-scroll">
+          {props.preflight}
           {props.explain}
           {!props.explainOnly && (
             <>
               <div className="lg-body">{body()}</div>
-              <Fold id="show" title="Travel, seams and shells">
+              {objects.length > 0 && <Fold id="objects" title="Objects">
+                <div className="lg-objects">{objects.map((o, i) => <div key={i} className="lg-object-row"><span className="lg-role-name">{o.name}</span><span className="lg-role-time">{spacedTime(o.timeS)}</span><span className="lg-role-weight">{lineWeight(o.grams)}</span></div>)}</div>
+              </Fold>}
+              <Fold id="show" title={ui.view === 'feature' ? 'Seams, retracts and shells' : 'Travel, seams and shells'}>
                 <div className="lg-options">
                   {options.map(([k, label, c]) => (
                     <label key={k} className="lg-opt">
@@ -273,6 +295,26 @@ export const Legend = memo(function Legend(props: {
     </div>
   );
 });
+
+function VisibleLinesKey({ d }: { d: PreviewData }) {
+  const lines = d.computeVisibleLines();
+  if (!lines) return <div className="lg-row" role="status">Loading…</div>;
+  return (
+    <>
+      <div className="lg-sec label-caps">Change from the layer below (%)</div>
+      {[...LINE_CHANGES].reverse().map((c) => <div className="lg-row" key={c.label}><Swatch c={c.color} /><span className="lg-num">{c.label}</span></div>)}
+      <div className="lg-sec label-caps">Most visible</div>
+      {lines.worst.length === 0 && <div className="lg-row lg-dim">None</div>}
+      <div className="lg-roles lg-lines">
+        {lines.worst.map((l) => (
+          <button key={l.move} type="button" className="lg-role-row" onClick={() => jumpToMove(l.move)}>
+            <Swatch c={LINE_CHANGES.find((c) => l.change < c.upTo)!.color} /><span className="lg-role-name lg-num">{l.z.toFixed(2)} mm</span><span className="lg-role-time">{(l.change * 100).toFixed(0)}%</span>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
 
 function NonplanarKey({ d, ui, setUi, ranges, mode }: { d: PreviewData; ui: PreviewUi; setUi(f: (u: PreviewUi) => PreviewUi): void; ranges: Ranges | null; mode?: string }) {
   const st = d.states!;

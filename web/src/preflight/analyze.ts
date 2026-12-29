@@ -6,7 +6,7 @@ export interface AnalyzeIn {
   matrix: ArrayLike<number>;
   firstLayer: number;
   threshold: number;
-  nozzle: number;
+  waves: boolean;
 }
 
 export interface Region {
@@ -14,24 +14,16 @@ export interface Region {
   area: number;
   reach: number;
   bridge: boolean;
-  span: number;
-  z: number;
 }
 
 export interface Analysis {
   height: number;
   contact: number;
-  foot: Uint32Array;
+  floating: { tris: Uint32Array; area: number }[];
   overhangs: Region[];
-  thin: { tris: Uint32Array; mm: Float32Array; area: Float32Array };
-  slender: { ratio: number; width: number; z: number };
-  sway: Uint32Array;
-  ms: number;
 }
 
-function section(W: Float32Array, index: Uint32Array, N: Float32Array, z: number): { area: number; width: number } {
-  const dirs = [[1, 0], [0, 1], [Math.SQRT1_2, Math.SQRT1_2], [Math.SQRT1_2, -Math.SQRT1_2]];
-  const lo = [Infinity, Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity, -Infinity];
+function sectionArea(W: Float32Array, index: Uint32Array, N: Float32Array, z: number): number {
   let area = 0;
   const pts: number[] = [];
   for (let t = 0, T = index.length / 3; t < T; t++) {
@@ -47,12 +39,8 @@ function section(W: Float32Array, index: Uint32Array, N: Float32Array, z: number
     let [px, py, qx, qy] = pts;
     if ((qx - px) * -N[3 * t + 1] + (qy - py) * N[3 * t] < 0) [px, py, qx, qy] = [qx, qy, px, py];
     area += (px * qy - qx * py) / 2;
-    for (let d = 0; d < 4; d++) {
-      const u = px * dirs[d][0] + py * dirs[d][1], v = qx * dirs[d][0] + qy * dirs[d][1];
-      lo[d] = Math.min(lo[d], u, v), hi[d] = Math.max(hi[d], u, v);
-    }
   }
-  return { area: Math.max(0, area), width: area > 0 ? Math.min(...hi.map((h, d) => h - lo[d])) : 0 };
+  return Math.max(0, area);
 }
 
 class Grid {
@@ -103,51 +91,151 @@ function samples(W: Float32Array, index: Uint32Array, t: number, step: number, a
     }
 }
 
-function oriented(P: ArrayLike<number>, index: Uint32Array): Uint32Array {
+function welded(P: Float32Array, index: Uint32Array): Uint32Array {
+  const bits = new Uint32Array(Float32Array.from(P, (v) => v + 0).buffer), V = P.length / 3;
+  let size = 1;
+  while (size < V * 2) size *= 2;
+  const slots = new Int32Array(size).fill(-1), same = new Uint32Array(V);
+  for (let v = 0; v < V; v++) {
+    const x = bits[3 * v], y = bits[3 * v + 1], z = bits[3 * v + 2];
+    let h = Math.imul(x, 0x9e3779b1) ^ Math.imul(y, 0x85ebca6b) ^ Math.imul(z, 0xc2b2ae35);
+    h = (h ^ (h >>> 15)) & (size - 1);
+    while (slots[h] >= 0 && (bits[3 * slots[h]] !== x || bits[3 * slots[h] + 1] !== y || bits[3 * slots[h] + 2] !== z)) h = (h + 1) & (size - 1);
+    if (slots[h] < 0) slots[h] = v;
+    same[v] = slots[h];
+  }
+  return index.map((v) => same[v]);
+}
+
+function oriented(P: ArrayLike<number>, index: Uint32Array): { index: Uint32Array; across: Int32Array } {
   const T = index.length / 3, out = Uint32Array.from(index), V = P.length / 3;
   const key = (a: number, b: number) => (a < b ? a * V + b : b * V + a);
-  const edges = new Map<number, number[]>();
-  for (let t = 0; t < T; t++)
-    for (let e = 0; e < 3; e++) {
-      const k = key(index[3 * t + e], index[3 * t + ((e + 1) % 3)]);
-      const l = edges.get(k);
-      if (l) l.push(t);
-      else edges.set(k, [t]);
+  const edges = new Map<number, number>(), across = new Int32Array(3 * T).fill(-1), crowded = new Set<number>();
+  for (let h = 0; h < 3 * T; h++) {
+    const k = key(index[h], index[h - (h % 3) + ((h + 1) % 3)]), other = edges.get(k);
+    if (other === undefined) edges.set(k, h);
+    else if (across[other] < 0 && !crowded.has(k)) (across[other] = h), (across[h] = other);
+    else {
+      crowded.add(k);
+      if (across[other] >= 0) (across[across[other]] = -1), (across[other] = -1);
     }
-  const hasDirected = (t: number, a: number, b: number) => [0, 1, 2].some((e) => out[3 * t + e] === a && out[3 * t + ((e + 1) % 3)] === b);
-  const flip = (t: number) => { const x = out[3 * t + 1]; out[3 * t + 1] = out[3 * t + 2]; out[3 * t + 2] = x; };
-  const seen = new Uint8Array(T);
+  }
+  const flipped = new Uint8Array(T), seen = new Uint8Array(T);
   for (let s0 = 0; s0 < T; s0++) {
     if (seen[s0]) continue;
     const part: number[] = [s0];
     seen[s0] = 1;
+    let vol = 0;
     for (let q = 0; q < part.length; q++) {
-      const t = part[q];
+      const t = part[q], a = 3 * index[3 * t], b = 3 * index[3 * t + 1], c = 3 * index[3 * t + 2];
+      const six = P[a] * (P[b + 1] * P[c + 2] - P[b + 2] * P[c + 1]) - P[a + 1] * (P[b] * P[c + 2] - P[b + 2] * P[c]) + P[a + 2] * (P[b] * P[c + 1] - P[b + 1] * P[c]);
+      vol += flipped[t] ? -six : six;
       for (let e = 0; e < 3; e++) {
-        const a = out[3 * t + e], b = out[3 * t + ((e + 1) % 3)];
-        const l = edges.get(key(a, b))!;
-        if (l.length !== 2) continue;
-        const n = l[0] === t ? l[1] : l[0];
+        const h = 3 * t + e, o = across[h];
+        if (o < 0) continue;
+        const n = Math.floor(o / 3);
         if (seen[n]) continue;
         seen[n] = 1;
-        if (hasDirected(n, a, b)) flip(n);
+        flipped[n] = index[h] === index[o] ? 1 - flipped[t] : flipped[t];
         part.push(n);
       }
     }
-    let vol = 0;
-    for (const t of part) {
-      const a = 3 * out[3 * t], b = 3 * out[3 * t + 1], c = 3 * out[3 * t + 2];
-      vol += P[a] * (P[b + 1] * P[c + 2] - P[b + 2] * P[c + 1]) - P[a + 1] * (P[b] * P[c + 2] - P[b + 2] * P[c]) + P[a + 2] * (P[b] * P[c + 1] - P[b + 1] * P[c]);
-    }
-    if (vol < 0) part.forEach(flip);
+    if (vol < 0) for (const t of part) flipped[t] = 1 - flipped[t];
   }
+  for (let t = 0; t < T; t++) {
+    if (!flipped[t]) continue;
+    out[3 * t + 1] = index[3 * t + 2], out[3 * t + 2] = index[3 * t + 1];
+    const [x, y, z] = [across[3 * t], across[3 * t + 1], across[3 * t + 2]];
+    across[3 * t] = z, across[3 * t + 1] = y, across[3 * t + 2] = x;
+  }
+  return { index: out, across: across.map((h) => (h < 0 ? -1 : Math.floor(h / 3))) };
+}
+
+
+function floatingParts(W: Float32Array, index: Uint32Array, N: Float32Array, A: Float32Array, firstLayer: number, inside: (x: number, y: number, z: number) => boolean) {
+  const V = W.length / 3, T = index.length / 3;
+  const start = new Uint32Array(V + 1);
+  for (const v of index) start[v + 1]++;
+  for (let v = 0; v < V; v++) start[v + 1] += start[v];
+  const fill = start.slice(), around = new Uint32Array(3 * T);
+  for (let h = 0; h < 3 * T; h++) around[fill[index[h]]++] = Math.floor(h / 3);
+  const order = new Uint32Array(V);
+  for (let v = 0; v < V; v++) order[v] = v;
+  order.sort((a, b) => W[3 * a + 2] - W[3 * b + 2] || a - b);
+  const rank = new Uint32Array(V);
+  order.forEach((v, i) => (rank[v] = i));
+  const parent = new Int32Array(V).fill(-1), held = new Uint8Array(V), foot = new Float64Array(V), birth = new Float32Array(V), high = new Float32Array(V), first = new Int32Array(V).fill(-1), last = new Int32Array(V).fill(-1), next = new Int32Array(T).fill(-1);
+  const find = (v: number) => {
+    while (parent[v] !== v) v = parent[v] = parent[parent[v]];
+    return v;
+  };
+  const out: { tris: Uint32Array; area: number }[] = [];
+  const report = (r: number) => {
+    const tall = high[r] - birth[r];
+    if (held[r] || tall < 0.2 || !(foot[r] >= 2 || (foot[r] >= 0.25 && tall >= 2))) return;
+    const tris: number[] = [];
+    for (let t = first[r]; t >= 0; t = next[t]) if (N[3 * t + 2] < 0) tris.push(t);
+    const below = birth[r] - 0.1;
+    for (const t of tris) {
+      const c = [0, 0];
+      for (let k = 0; k < 3; k++) {
+        const v = 3 * index[3 * t + k];
+        (c[0] += W[v] / 3), (c[1] += W[v + 1] / 3);
+        if (W[v + 2] < birth[r] + 0.3 && inside(W[v], W[v + 1], below)) return;
+      }
+      if (W[3 * index[3 * t] + 2] < birth[r] + 0.3 && inside(c[0], c[1], below)) return;
+    }
+    out.push({ tris: Uint32Array.from(tris), area: foot[r] });
+  };
+  for (const v of order) {
+    if (start[v] === start[v + 1]) continue;
+    let r = -1, down = 0;
+    for (let i = start[v]; i < start[v + 1]; i++) {
+      const t = around[i];
+      down += N[3 * t + 2] * A[t];
+      for (let k = 0; k < 3; k++) {
+        const u = index[3 * t + k];
+        if (rank[u] >= rank[v]) continue;
+        const q = find(u);
+        if (r < 0) r = q;
+        else if (q !== r) {
+          if (held[q] !== held[r]) {
+            high[q] = high[r] = W[3 * v + 2];
+            report(held[q] ? r : q);
+          }
+          parent[q] = r;
+          held[r] |= held[q];
+          birth[r] = Math.min(birth[r], birth[q]);
+          foot[r] += foot[q];
+          if (first[q] >= 0) {
+            if (first[r] < 0) first[r] = first[q];
+            else next[last[r]] = first[q];
+            last[r] = last[q];
+          }
+        }
+      }
+    }
+    if (r < 0) (r = v), (birth[v] = W[3 * v + 2]), (held[v] = down >= 0 || W[3 * v + 2] < firstLayer ? 1 : 0);
+    parent[v] = r;
+    high[r] = W[3 * v + 2];
+    for (let i = start[v]; i < start[v + 1]; i++) {
+      const t = around[i];
+      if (rank[index[3 * t]] > rank[v] || rank[index[3 * t + 1]] > rank[v] || rank[index[3 * t + 2]] > rank[v]) continue;
+      foot[r] += A[t] * Math.max(0, -N[3 * t + 2]);
+      if (first[r] < 0) first[r] = t;
+      else next[last[r]] = t;
+      last[r] = t;
+    }
+  }
+  for (const v of order) if (parent[v] === v) report(v);
   return out;
 }
 
+const FLAT = -Math.cos((10 * Math.PI) / 180);
+
 export function analyze(inp: AnalyzeIn): Analysis {
-  const t0 = performance.now();
-  const { positions: P, matrix: m, firstLayer, nozzle } = inp;
-  const index = oriented(P, inp.index);
+  const { positions: P, matrix: m, firstLayer, waves } = inp;
+  const { index, across } = oriented(P, welded(P, inp.index));
   const V = P.length / 3, T = index.length / 3;
   const W = new Float32Array(P.length);
   let zMin = Infinity, zMax = -Infinity;
@@ -169,26 +257,38 @@ export function analyze(inp: AnalyzeIn): Analysis {
     A[t] = l / 2;
     if (l > 0) (N[3 * t] = nx / l), (N[3 * t + 1] = ny / l), (N[3 * t + 2] = nz / l);
   }
-  const zOf = (t: number, f: (a: number, b: number) => number) => f(f(W[3 * index[3 * t] + 2], W[3 * index[3 * t + 1] + 2]), W[3 * index[3 * t + 2] + 2]);
+  const top = (t: number) => Math.max(W[3 * index[3 * t] + 2], W[3 * index[3 * t + 1] + 2], W[3 * index[3 * t + 2] + 2]);
 
-  const cut = firstLayer / 2 + 1e-5;
-  const foot: number[] = [];
   let flat = 0;
-  for (let t = 0; t < T; t++) {
-    if (zOf(t, Math.min) < firstLayer) foot.push(t);
-    if (zOf(t, Math.max) < 1e-3 && Math.abs(N[3 * t + 2]) > 0.99) flat += A[t];
-  }
-  const contact = Math.max(section(W, index, N, cut).area, flat);
+  for (let t = 0; t < T; t++) if (top(t) < 1e-3 && Math.abs(N[3 * t + 2]) > 0.99) flat += A[t];
+  const contact = Math.max(sectionArea(W, index, N, firstLayer / 2 + 1e-5), flat);
+
+  const bvh = buildBvh(W, index);
+  const downward = [0, 0, -1], probe = [0, 0, 0], hit = { tri: -1 };
+  const inside = (x: number, y: number, z: number) => {
+    (probe[0] = x), (probe[1] = y), (probe[2] = z);
+    let wound = 0;
+    for (let i = 0; i < 64; i++) {
+      hit.tri = -1;
+      const d = raycastBvh(bvh, W, index, probe, downward, Infinity, hit);
+      if (!(d < Infinity)) break;
+      wound += N[3 * hit.tri + 2] < 0 ? 1 : -1;
+      probe[2] -= d + 1e-3;
+    }
+    return wound > 0;
+  };
+  const floating = floatingParts(W, index, N, A, firstLayer, inside);
 
   const limit = -Math.cos((inp.threshold * Math.PI) / 180);
-  const inRegion = new Uint8Array(T);
+  const inRegion = new Uint8Array(T), waved = (t: number) => waves && N[3 * t + 2] < FLAT;
+  for (const part of floating) for (const t of part.tris) inRegion[t] = 2;
   const parent = new Int32Array(V).fill(-1);
   const find = (v: number) => {
     while (parent[v] !== v) v = parent[v] = parent[parent[v]];
     return v;
   };
   for (let t = 0; t < T; t++) {
-    if (!(N[3 * t + 2] < limit) || zOf(t, Math.max) < firstLayer) continue;
+    if (inRegion[t] || !(N[3 * t + 2] < limit) || top(t) < firstLayer || waved(t)) continue;
     inRegion[t] = 1;
     for (let k = 0; k < 3; k++) if (parent[index[3 * t + k]] < 0) parent[index[3 * t + k]] = index[3 * t + k];
     const r = find(index[3 * t]);
@@ -196,114 +296,51 @@ export function analyze(inp: AnalyzeIn): Analysis {
     parent[find(index[3 * t + 2])] = r;
   }
   const groups = new Map<number, number[]>();
-  for (let t = 0; t < T; t++) if (inRegion[t]) {
+  for (let t = 0; t < T; t++) if (inRegion[t] === 1) {
     const r = find(index[3 * t]);
     const g = groups.get(r);
     if (g) g.push(t);
     else groups.set(r, [t]);
   }
-  const edgeKey = (a: number, b: number) => (a < b ? a * V + b : b * V + a);
-  const regions: number[][] = [];
+  const overhangs: Region[] = [];
   for (const g of groups.values()) {
     let area = 0;
     for (const t of g) area += A[t];
-    if (area >= 4) regions.push(g);
-  }
-  const bvh = buildBvh(W, index);
-  const down = [0, 0, -1], probe = [0, 0, 0], hitDown = { tri: -1 };
-  const solid = (x: number, y: number, z: number) => {
-    (probe[0] = x), (probe[1] = y), (probe[2] = z);
-    hitDown.tri = -1;
-    return raycastBvh(bvh, W, index, probe, down, Infinity, hitDown) < Infinity && N[3 * hitDown.tri + 2] < 0;
-  };
-  const anchors = regions.map((g) => {
+    if (area < 4) continue;
     const grid = new Grid(2);
-    const open = new Map<number, number>();
     for (const t of g)
       for (let e = 0; e < 3; e++) {
-        const k = edgeKey(index[3 * t + e], index[3 * t + ((e + 1) % 3)]);
-        if (open.has(k)) open.delete(k);
-        else open.set(k, 3 * t + e);
+        const n = across[3 * t + e];
+        if (n >= 0 && inRegion[n] === 1) continue;
+        const a = 3 * index[3 * t + e], b = 3 * index[3 * t + ((e + 1) % 3)], c = 3 * index[3 * t + ((e + 2) % 3)];
+        const low = Math.min(W[a + 2], W[b + 2]);
+        const carried = n >= 0 && (waved(n) || [0, 1, 2].some((k) => W[3 * index[3 * n + k] + 2] < low - 1e-3));
+        const ex = W[b] - W[a], ey = W[b + 1] - W[a + 1], len = Math.hypot(ex, ey);
+        let ox = -ey / (len || 1), oy = ex / (len || 1);
+        if ((W[c] - W[a]) * ox + (W[c + 1] - W[a + 1]) * oy > 0) (ox = -ox), (oy = -oy);
+        const steps = Math.max(1, Math.ceil(len / 0.5));
+        for (let i = 0; i <= steps; i++) {
+          const x = W[a] + (ex * i) / steps, y = W[a + 1] + (ey * i) / steps, z = W[a + 2] + ((W[b + 2] - W[a + 2]) * i) / steps;
+          if (carried || z < firstLayer || (len > 0 && (inside(x + 0.3 * ox, y + 0.3 * oy, z - 0.5) || inside(x + 0.8 * ox, y + 0.8 * oy, z - 0.5)))) grid.add(x, y);
+        }
       }
-    for (const at of open.values()) {
-      const t = Math.floor(at / 3), e = at % 3;
-      const a = 3 * index[at], b = 3 * index[3 * t + ((e + 1) % 3)], c = 3 * index[3 * t + ((e + 2) % 3)];
-      const ex = W[b] - W[a], ey = W[b + 1] - W[a + 1], len = Math.hypot(ex, ey);
-      let ox = -ey / (len || 1), oy = ex / (len || 1);
-      if ((W[c] - W[a]) * ox + (W[c + 1] - W[a + 1]) * oy > 0) (ox = -ox), (oy = -oy);
-      const n = Math.max(1, Math.ceil(len / 0.5));
-      for (let i = 0; i <= n; i++) {
-        const x = W[a] + (ex * i) / n, y = W[a + 1] + (ey * i) / n, z = W[a + 2] + ((W[b + 2] - W[a + 2]) * i) / n;
-        if (z < firstLayer || (len > 0 && (solid(x + 0.3 * ox, y + 0.3 * oy, z - 0.5) || solid(x + 0.8 * ox, y + 0.8 * oy, z - 0.5)))) grid.add(x, y);
-      }
-    }
-    return grid;
-  });
-  const overhangs: Region[] = [];
-  for (let q = 0; q < regions.length; q++) {
-    const g = regions[q];
-    let area = 0, z = Infinity;
-    for (const t of g) (area += A[t]), (z = Math.min(z, zOf(t, Math.min)));
+    if (grid.empty) continue;
     const pts: number[] = [];
     for (const t of g) samples(W, index, t, area > 4000 ? 2 : 1, (x, y, _z, w) => pts.push(x, y, w));
-    const grid = anchors[q];
     const d = new Float32Array(pts.length / 3);
-    for (let i = 0; i < d.length; i++) d[i] = grid.empty ? FAR : (grid.nearest(pts[3 * i], pts[3 * i + 1], FAR)?.[0] ?? FAR);
+    for (let i = 0; i < d.length; i++) d[i] = grid.nearest(pts[3 * i], pts[3 * i + 1], FAR)?.[0] ?? FAR;
     const order = [...d.keys()].sort((i, j) => d[i] - d[j]);
     let acc = 0, worst = order[order.length - 1];
     for (const i of order) if ((acc += pts[3 * i + 2]) >= 0.95 * area) { worst = i; break; }
     const reach = d[worst];
-    let bridge = false, span = reach;
-    if (!grid.empty && reach < FAR) {
+    let bridge = false;
+    if (reach < FAR) {
       const x = pts[3 * worst], y = pts[3 * worst + 1];
       const n = grid.nearest(x, y, FAR)!;
       const ux = (n[1] - x) / (n[0] || 1), uy = (n[2] - y) / (n[0] || 1);
-      const far = grid.nearest(x, y, Math.min(FAR, 4 * reach + 2), (px, py) => (px - x) * ux + (py - y) * uy < -0.5 * Math.hypot(px - x, py - y));
-      if (far) (bridge = true), (span = reach + far[0]);
+      bridge = !!grid.nearest(x, y, Math.min(FAR, 4 * reach + 2), (px, py) => (px - x) * ux + (py - y) * uy < -0.5 * Math.hypot(px - x, py - y));
     }
-    overhangs.push({ tris: Uint32Array.from(g), area, reach, bridge, span, z });
+    overhangs.push({ tris: Uint32Array.from(g), area, reach, bridge });
   }
-
-  let total = 0;
-  for (let t = 0; t < T; t++) total += A[t];
-  const step = Math.max(0.5, Math.sqrt(total / 40000));
-  const thinMin = new Map<number, number>();
-  const dir = [0, 0, 0], org = [0, 0, 0], hit = { tri: -1 };
-  for (let t = 0; t < T; t++) {
-    const nx = N[3 * t], ny = N[3 * t + 1], nz = N[3 * t + 2];
-    if (!A[t] || Math.abs(nz) > 0.5) continue;
-    if (A[t] < step * step && ((t * 2654435761) >>> 0) / 4294967296 > A[t] / (step * step)) continue;
-    (dir[0] = -nx), (dir[1] = -ny), (dir[2] = -nz);
-    const probe = (x: number, y: number, z: number) => {
-      (org[0] = x - nx * 1e-3), (org[1] = y - ny * 1e-3), (org[2] = z - nz * 1e-3);
-      const d = raycastBvh(bvh, W, index, org, dir, nozzle, hit);
-      if (d >= nozzle || hit.tri === t) return;
-      if (nx * N[3 * hit.tri] + ny * N[3 * hit.tri + 1] + nz * N[3 * hit.tri + 2] > -0.8) return;
-      if (!(thinMin.get(t)! <= d)) thinMin.set(t, d);
-    };
-    if (A[t] < step * step) {
-      const a = 3 * index[3 * t], b = 3 * index[3 * t + 1], c = 3 * index[3 * t + 2];
-      probe((W[a] + W[b] + W[c]) / 3, (W[a + 1] + W[b + 1] + W[c + 1]) / 3, (W[a + 2] + W[b + 2] + W[c + 2]) / 3);
-    } else samples(W, index, t, step * 1.5, probe);
-  }
-  const thinTris = Uint32Array.from(thinMin.keys());
-
-  let slender = { ratio: 0, width: 0, z: 0 };
-  if (height > 20)
-    for (let k = 0; k < 24; k++) {
-      const z = cut + ((height - cut) * k) / 24;
-      if (height - z < 20) break;
-      const s = section(W, index, N, z + 1e-4);
-      if (s.width <= 0) continue;
-      const ratio = (height - z) / s.width;
-      if (ratio > slender.ratio) slender = { ratio, width: s.width, z };
-    }
-  const sway: number[] = [];
-  if (slender.ratio > 0) for (let t = 0; t < T; t++) if (zOf(t, Math.min) >= slender.z) sway.push(t);
-
-  return {
-    height, contact, foot: Uint32Array.from(foot), overhangs,
-    thin: { tris: thinTris, mm: Float32Array.from(thinTris, (t) => thinMin.get(t)!), area: Float32Array.from(thinTris, (t) => A[t]) },
-    slender, sway: Uint32Array.from(sway), ms: performance.now() - t0,
-  };
+  return { height, contact, floating, overhangs };
 }

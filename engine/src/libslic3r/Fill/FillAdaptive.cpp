@@ -1,4 +1,5 @@
 #include "../AABBTreeLines.hpp"
+#include "libslic3r/SVG.hpp"
 #include "../ClipperUtils.hpp"
 #include "../ExPolygon.hpp"
 #include "../Surface.hpp"
@@ -1632,27 +1633,44 @@ void Filler::_fill_surface_single(
             append(all_polylines, intersection_pl(std::move(lines), boundary));
         }
 #else
-        std::vector<Line> lines;
-        lines.reserve(num_lines);
-        for (auto &context : contexts) {
-            append(lines, context.output_lines);
-            for (const Line &line : context.temp_lines)
-                if (line.a.x() != std::numeric_limits<coord_t>::max())
-                    lines.emplace_back(line);
-        }
-        all_polylines.reserve(lines.size());
-        std::transform(lines.begin(), lines.end(), std::back_inserter(all_polylines), [](const Line& l) { return Polyline{ l.a, l.b }; });
-
         if (params.multiline > 1) {
+            std::vector<Line> lines;
+            lines.reserve(num_lines);
+            for (auto &context : contexts) {
+                append(lines, context.output_lines);
+                for (const Line &line : context.temp_lines)
+                    if (line.a.x() != std::numeric_limits<coord_t>::max())
+                        lines.emplace_back(line);
+            }
             const double d1    = scale_(this->spacing) * params.multiline;
             BoundingBox  cover = get_extents(expolygon);
             cover.offset(coord_t(4. * d1));
             const int sweep = int((this->layer_id / std::max(thickness_layers, 1u)) % 3);
             if (Polylines paths = multiline_paths(lines, d1, 0.5 * scale_(this->spacing), sweep, cover); !paths.empty())
                 all_polylines = std::move(paths);
+            else {
+                all_polylines.reserve(lines.size());
+                for (const Line &l : lines)
+                    all_polylines.emplace_back(Polyline{ l.a, l.b });
+            }
+            multiline_fill(all_polylines, params, spacing);
+        } else {
+            const BoundingBox bb = expolygon.contour.bounding_box();
+            all_polylines.reserve(num_lines);
+            auto emit_line = [&all_polylines, &bb](const Line &l) {
+                if (std::max(l.a.x(), l.b.x()) < bb.min.x() || std::min(l.a.x(), l.b.x()) > bb.max.x() ||
+                    std::max(l.a.y(), l.b.y()) < bb.min.y() || std::min(l.a.y(), l.b.y()) > bb.max.y())
+                    return;
+                all_polylines.emplace_back(Polyline{ l.a, l.b });
+            };
+            for (auto &context : contexts) {
+                for (const Line &l : context.output_lines)
+                    emit_line(l);
+                for (const Line &l : context.temp_lines)
+                    if (l.a.x() != std::numeric_limits<coord_t>::max())
+                        emit_line(l);
+            }
         }
-
-        multiline_fill(all_polylines, params, spacing);
 
         all_polylines = intersection_pl(std::move(all_polylines), expolygon);
 #endif

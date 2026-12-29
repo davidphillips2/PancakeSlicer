@@ -1,4 +1,5 @@
 #include "CustomGCode.hpp"
+#include "Config.hpp"
 #include <vector>
 #include <utility>
 #include <cstddef>

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OrcaSlicer/OrcaSlicer/server/resolve"
@@ -35,18 +36,27 @@ type Server struct {
 	jobs          *JobManager
 	catalog       *resolve.Catalog
 	library       *libraryStore
+	live          *liveFeed
 	workspace     *workspaceStore
 	sends         *SendManager
 	blobs         *blobStore
-	fontsOnce     sync.Once
+	fontsMu       sync.Mutex
 	fonts         []byte
-	fontsErr      error
 	filamentSlots *filamentSlotStore
+	bambuIDs      map[string]string
 	userHeadsMu   sync.Mutex
+	meter         storageMeter
+	routes        *routeTable
 }
 
-func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handler {
-	s := &Server{cfg: c, jobs: jobs, catalog: catalog, library: &libraryStore{dir: c.DataDir}, sends: NewSendManager(c.PrinterStore), filamentSlots: newFilamentSlotStore(filepath.Join(c.DataDir, "printers"))}
+func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) (http.Handler, func(context.Context)) {
+	_, handler, stop := newServer(c, jobs, catalog)
+	return handler, stop
+}
+
+func newServer(c Config, jobs *JobManager, catalog *resolve.Catalog) (*Server, http.Handler, func(context.Context)) {
+	s := &Server{cfg: c, jobs: jobs, catalog: catalog, library: &libraryStore{dir: c.DataDir}, sends: NewSendManager(c.PrinterStore), filamentSlots: newFilamentSlotStore(filepath.Join(c.DataDir, "printers")),
+		bambuIDs: loadBambuFilamentIDs(c.Resources)}
 	var err error
 	s.tokens, err = newTokenStore(c.DataDir)
 	if err == nil && c.BearerToken != "" {
@@ -58,9 +68,9 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	}
 	if err != nil {
 		log.Printf("token store: %v", err)
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return s, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fail(w, 503, "http_internal", "Token storage is unavailable.")
-		})
+		}), func(context.Context) {}
 	}
 	s.library.swap, s.library.catalog = catalog.Swap, catalog
 	s.library.extruders = func(variant string) int {
@@ -78,17 +88,39 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 		}
 		s.library.reportLoad()
 	}
+	s.live = newLiveFeed(s)
+	s.sends.cfg = &s.cfg
 	s.reconcileStoredConnections("startup")
+	c.Live.onChange(func(before, after *Config) {
+		s.sends.retune(before, after)
+		if before.PrinterNetwork != after.PrinterNetwork {
+			go s.reconcileStoredConnections("printer network change")
+		}
+		if before.UploadCacheMB != after.UploadCacheMB {
+			go s.blobs.evict()
+		}
+	})
+	s.sends.hub.reconcile()
 	desktopReadyNonce := os.Getenv("ORCA_DESKTOP_READY_NONCE")
 	healthProbe := jobs.cfg.NativeHealth
-	mux := http.NewServeMux()
+	mux := newRouteTable()
+	s.routes = mux
 	workspace := &workspaceStore{root: filepath.Join(c.DataDir, "workspace")}
 	workspace.register(mux)
 	s.workspace = workspace
+	workspace.changed = s.projectChanged
+	go func() {
+		for wait := time.Minute; ; wait = 6 * time.Hour {
+			time.Sleep(wait)
+			workspace.sweepAssets(7 * 24 * time.Hour)
+		}
+	}()
 	s.versionRoutes(mux)
-	s.blobs = &blobStore{root: filepath.Join(c.DataDir, "blobs"), limit: blobCacheBytes}
-	s.blobs.register(mux, c.MaxUploadSize)
+	s.blobs = &blobStore{root: filepath.Join(c.DataDir, "blobs"), limit: func() int64 { return int64(c.live().UploadCacheMB) << 20 }, assets: workspace}
+	workspace.blobs = s.blobs
+	s.blobs.register(mux, func() int64 { return c.live().MaxUploadSize })
 	s.tokenRoutes(mux)
+	s.settingsRoutes(mux)
 	s.v1Routes(mux)
 	s.inspectRoutes(mux)
 	mux.Handle(compatPrefix, s.compatHandler())
@@ -102,31 +134,34 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 		}
 		health["status"], health["queued"], health["running"] = "ok", q, n
 		w.Header().Set("Cache-Control", "no-store")
-		health["access_required"] = s.tokens.required() && s.tokens.identify(r) == nil
+		tokens := s.tokens.required()
+		health["access_required"], health["access_tokens"] = tokens && s.tokens.identify(r) == nil, tokens
 		health["library_schema"] = schemas.Library
 		health["workspace_schema"] = schemas.Workspace
 		health["server_revision"] = buildAbout(c).Revision
-		health["max_concurrency"], health["max_queue"] = jobs.cfg.MaxJobs, jobs.cfg.MaxQueue
-		if jobResultStats != nil {
-			health["result_cache"] = jobResultStats(jobs)
-		}
+		health["max_concurrency"], health["max_queue"] = c.live().MaxJobs, c.live().MaxQueue
+		health["result_cache"] = jobResultStats(jobs)
 		writeJSON(w, 200, health)
 	})
 	mux.HandleFunc("GET /api/source", s.source)
 	mux.HandleFunc("GET /api/about", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, buildAbout(c))
 	})
+	mux.HandleFunc("GET /api/access", s.getAccess)
 	mux.HandleFunc("POST /api/access", s.saveAccess)
 	mux.HandleFunc("DELETE /api/access", s.forgetAccess)
 	mux.HandleFunc("POST /api/jobs", s.createJob)
 	mux.HandleFunc("POST /api/patch-preview", s.createJob)
 	mux.HandleFunc("POST /api/top-surfaces", s.topSurfaces)
 	mux.HandleFunc("POST /api/top-surfaces/plan", s.createJob)
+	mux.HandleFunc("POST /api/stress/inspect", s.inspectStress)
+	mux.HandleFunc("POST /api/stress/preview", s.createJob)
+	mux.HandleFunc("POST /api/stress/orient", s.createJob)
 	mux.HandleFunc("GET /api/jobs/{id}", s.getJob)
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.deleteJob)
 	mux.HandleFunc("GET /api/jobs/{id}/events", s.events)
-	mux.HandleFunc("GET /api/jobs/{id}/transitions", s.jobTransitions)
 	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.cancelJob)
+	mux.HandleFunc("POST /api/jobs/{id}/claim", s.claimJob)
 	mux.HandleFunc("POST /api/jobs/{id}/retry", s.retryJob)
 	mux.HandleFunc("GET /api/jobs/{id}/download", s.download)
 	mux.HandleFunc("GET /api/jobs/{id}/moves", s.moves)
@@ -138,9 +173,18 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	mux.HandleFunc("GET /api/jobs/{id}/send", s.getSend)
 	mux.HandleFunc("GET /api/jobs/{id}/send/plan", s.getSendPlan)
 	mux.HandleFunc("POST /api/jobs/{id}/send/cancel", s.cancelSend)
+	mux.HandleFunc("GET /api/jobs/{id}/preflight", s.getPreflight)
+	mux.HandleFunc("GET /api/jobs/{id}/wait", s.waitJob)
+	mux.HandleFunc("POST /api/jobs/{id}/wait", s.waitJob)
+	mux.HandleFunc("GET /api/fleet/summary", s.fleetSummary)
+	mux.HandleFunc("GET /api/diagnostics", s.diagnostics)
 	mux.HandleFunc("GET /api/printer-connections", s.listConnections)
+	mux.HandleFunc("GET /api/printer-connections/{printer}", s.getConnection)
+	mux.HandleFunc("GET /api/printer-connections/{printer}/credentials", s.printerCredentials)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/gcode", s.printerGcode)
 	mux.HandleFunc("GET /api/events", s.liveEvents)
 	mux.HandleFunc("GET /api/printer-connections/{printer}/camera", s.printerCameras)
+	mux.HandleFunc("GET /api/printer-connections/{printer}/cfs", s.crealityFilaments)
 	mux.HandleFunc("GET /api/printer-connections/{printer}/job-thumbnail", s.printerJobThumbnail)
 	mux.HandleFunc("GET /api/printer-connections/{printer}/camera/{camera}", s.printerCamera)
 	mux.HandleFunc("POST /api/printer-connections/test", s.testConnection)
@@ -152,13 +196,20 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	mux.HandleFunc("POST /api/printer-connections/{printer}/ams", s.amsConnection)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/tray", s.setTray)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/unload", s.unloadFilament)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/load", s.loadFilament)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/tag", s.readTrayTag)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/dry", s.dryFilament)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/control", s.controlConnection)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/macro", s.runMacro)
+	mux.HandleFunc("POST /api/printer-connections/{printer}/skip", s.skipObjects)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/files", s.sendFile)
 	mux.HandleFunc("POST /api/printer-connections/{printer}/device", s.deviceControl)
 	mux.HandleFunc("GET /api/printer-sends", s.listSends)
+	s.printQueueRoutes(mux)
 	s.printerSlotRoutes(mux)
 	s.catalogRoutes(mux)
 	s.updateRoutes(mux)
+	s.mcpRoutes(mux)
 	s.libraryRoutes(mux)
 	s.libraryIORoutes(mux)
 	mux.HandleFunc("POST /api/resolve", s.postResolve)
@@ -170,14 +221,16 @@ func NewServer(c Config, jobs *JobManager, catalog *resolve.Catalog) http.Handle
 	mux.HandleFunc("GET /api/emboss-fonts", s.embossFonts)
 	mux.HandleFunc("GET /api/user-heads", s.listUserHeads)
 	mux.HandleFunc("POST /api/user-heads", s.saveUserHead)
-	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, 404, "unknown_api_endpoint") })
+	mux.HandleFunc("/api/", s.unknownRoute)
 	mux.HandleFunc("GET /api/boot", s.getBoot)
+	mux.HandleFunc("GET /api/workspace", s.getWorkspace)
+	mux.HandleFunc("PATCH /api/workspace", s.patchWorkspace)
 	mux.HandleFunc("POST /api/slot-offer", s.postSlotOffer)
 	mux.Handle("/", spaFiles(c.StaticDir, c.Resources, s.indexPage))
 	if c.Metrics {
 		mux.HandleFunc("GET /metrics", s.metrics)
 	}
-	return underBasePath(c.BasePath, gzipJSON(s.middleware(revalidate(mux))))
+	return s, underBasePath(c.BasePath, gzipJSON(s.middleware(revalidate(mux)))), s.sends.close
 }
 
 func underBasePath(base string, next http.Handler) http.Handler {
@@ -223,8 +276,12 @@ func pageBase(p string) string {
 }
 
 func (s *Server) indexPage(r *http.Request, page []byte) []byte {
-	if script := s.bootScript(r); script != nil {
-		page = withBoot(page, script)
+	if shape := s.pageShape(r); shape != nil {
+		page = withBoot(page, shape)
+	}
+	switch clean := path.Clean("/" + r.URL.Path); clean {
+	case "/projects", "/device", "/library", "/settings":
+		page = bytes.Replace(page, []byte("<html "), []byte(`<html data-page="`+clean[1:]+`" `), 1)
 	}
 	return bytes.Replace(page, []byte("<head>"), []byte(`<head><base href="`+pageBase(r.URL.EscapedPath())+`">`), 1)
 }
@@ -243,28 +300,40 @@ func presetDisplayName(name string) string {
 	return path.Base(strings.ReplaceAll(name, "\\", "/"))
 }
 
-const uploadIdleTimeout = 10 * time.Second
-const uploadProgressBytes = 64 << 10
+const uploadIdleTimeout = 30 * time.Second
+const uploadRateGrace = 60 * time.Second
 
 type uploadBody struct {
 	io.ReadCloser
-	controller   *http.ResponseController
-	rate         int64
-	pending      int
-	rateDeadline time.Time
+	controller *http.ResponseController
+	rate       int64
+	received   int64
+	started    time.Time
+}
+
+func newUploadBody(body io.ReadCloser, controller *http.ResponseController, rate int64) (*uploadBody, error) {
+	b := &uploadBody{ReadCloser: body, controller: controller, rate: rate, started: time.Now()}
+	return b, b.extend()
+}
+
+func (b *uploadBody) extend() error {
+	deadline := time.Now().Add(uploadIdleTimeout)
+	earned := time.Duration(float64(b.received) / float64(b.rate) * float64(time.Second))
+	if slowest := b.started.Add(uploadRateGrace + earned); slowest.Before(deadline) {
+		deadline = slowest
+	}
+	return b.controller.SetReadDeadline(deadline)
 }
 
 func (b *uploadBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.pending += n
-	if b.pending >= uploadProgressBytes {
-		b.rateDeadline = b.rateDeadline.Add(time.Duration(float64(b.pending) / float64(b.rate) * float64(time.Second)))
-		b.pending = 0
-		deadline := time.Now().Add(uploadIdleTimeout)
-		if b.rateDeadline.Before(deadline) {
-			deadline = b.rateDeadline
-		}
-		if deadlineErr := b.controller.SetReadDeadline(deadline); deadlineErr != nil && err == nil {
+	if err == io.EOF {
+		b.controller.SetReadDeadline(time.Time{})
+		return n, err
+	}
+	if n > 0 {
+		b.received += int64(n)
+		if deadlineErr := b.extend(); deadlineErr != nil && err == nil {
 			err = deadlineErr
 		}
 	}
@@ -306,21 +375,33 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 		s.writeSliceStatus(w, r, j, false)
 		return
 	}
+	if wait := waitPreference(r); wait > 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		ctx, cancel := context.WithTimeout(r.Context(), wait)
+		defer cancel()
+		waitForJob(ctx, j)
+	}
 	v, echo := j.View(), r.URL.Query().Get("request") != "0"
 	v.Request.Session = ""
 	if echo {
 		writeJSON(w, 200, v)
 		return
 	}
+	writeJSON(w, 200, statusView(v))
+}
+
+type jobStatusView struct {
+	JobView
+	Request *struct{} `json:"request,omitempty"`
+}
+
+func statusView(v JobView) jobStatusView {
 	var record map[string]json.RawMessage
 	if json.Unmarshal(v.Slice, &record) == nil && record["submission"] != nil {
 		delete(record, "submission")
 		v.Slice, _ = json.Marshal(record)
 	}
-	writeJSON(w, 200, struct {
-		JobView
-		Request *struct{} `json:"request,omitempty"`
-	}{JobView: v})
+	return jobStatusView{JobView: v}
 }
 
 func (s *Server) surfaceGrid(w http.ResponseWriter, r *http.Request) {
@@ -368,7 +449,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	if j.Request.MeshOp != "" {
 		path, name = j.OutputPath(meshExt(j.Request)), outputBase(j.Request)+"."+meshExt(j.Request)
 	}
-	if j.Request.Cut != "" {
+	if j.Request.Cut != "" && j.Request.Output != "3mf" {
 		side := r.URL.Query().Get("piece")
 		if !validPiece(side) {
 			fail(w, 400, "cut_jobs_download_needs")
@@ -384,7 +465,7 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	f, err := os.Open(path)
+	f, err := openStored(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			j.setState(StateStale, "completed output is unavailable; slice again")
@@ -395,18 +476,19 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		fail(w, 500, "http_internal", err.Error())
-		return
-	}
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	w.Header().Set("Content-Type", "application/octet-stream")
 	if strings.HasSuffix(path, ".3mf") || r.Header.Get("Range") != "" {
-		http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+		w.Header().Set("Cache-Control", jobOutputCache)
+		w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, f.ModTime().UnixNano(), f.Size()))
+		http.ServeContent(w, r, name, f.ModTime(), f)
 		return
 	}
-	serveGzipped(w, r, path, st, ".gz", `W/"%x-%x"`, func(src io.Reader, dst io.Writer, _ func() error) error {
+	if packed, ok := f.(*packedFile); ok {
+		servePacked(w, r, packed)
+		return
+	}
+	serveGzipped(w, r, path, f, ".gz", `W/"%x-%x"`, func(src io.Reader, dst io.Writer, _ func() error) error {
 		_, err := io.Copy(dst, src)
 		return err
 	})
@@ -436,7 +518,7 @@ func (s *Server) exploded(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "model/3mf")
-	serveStream(w, r, f, st, "private, max-age=300, must-revalidate")
+	serveStream(w, r, f, st, jobOutputCache)
 }
 
 func (s *Server) moves(w http.ResponseWriter, r *http.Request) {
@@ -444,14 +526,17 @@ func (s *Server) moves(w http.ResponseWriter, r *http.Request) {
 	if j == nil {
 		return
 	}
-	path := j.MovesPath()
-	if r.URL.Query().Get("extended") == "1" {
-		if _, err := os.Stat(j.ExtendedMovesPath()); err == nil {
-			path = j.ExtendedMovesPath()
+	path, ready := j.MovesPath(), j.Previewable()
+	if _, err := os.Stat(j.ExtendedMovesPath()); err == nil && r.URL.Query().Get("extended") == "1" {
+		path = j.ExtendedMovesPath()
+	} else if err == nil && ready {
+		if err := j.plainMoves(); err != nil {
+			fail(w, 500, "http_internal", err.Error())
+			return
 		}
 	}
 	f, err := os.Open(path)
-	if err != nil || !j.Previewable() {
+	if err != nil || !ready {
 		if f != nil {
 			f.Close()
 		}
@@ -464,7 +549,7 @@ func (s *Server) moves(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "http_internal", err.Error())
 		return
 	}
-	serveMoves(w, r, path, st)
+	serveMoves(w, r, path, j.ExtendedMovesPath(), st)
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
@@ -472,7 +557,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if j == nil {
 		return
 	}
-	from := 0
+	from, logs := 0, r.URL.Query().Get("logs") != "0"
 	if last := r.Header.Get("Last-Event-ID"); last != "" {
 		n, err := strconv.Atoi(last)
 		if err != nil || n < 0 {
@@ -488,6 +573,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		from = n
 	}
+	s.followJob(w, r, j, from, logs, false)
+}
+
+func (s *Server) followJob(w http.ResponseWriter, r *http.Request, j *Job, from int, logs, created bool) {
+	shown := uint64(0)
 	controller := http.NewResponseController(w)
 	if _, ok := w.(http.Flusher); !ok {
 		fail(w, 500, "live_progress_streaming_isnt")
@@ -497,6 +587,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	defer controller.SetWriteDeadline(time.Time{})
+	defer s.jobs.watch(j)()
+	if created {
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, "event: accepted\ndata: {\"id\":%q}\n\n", j.ID)
+	}
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 	for {
@@ -505,11 +600,22 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		events, changed, done := j.EventsSince(from)
 		for _, e := range events {
+			if e.Type == "log" && !logs {
+				from = e.ID
+				continue
+			}
 			b, _ := json.Marshal(e)
 			if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", e.ID, e.Type, b); err != nil {
 				return
 			}
 			from = e.ID
+		}
+		if frame := j.frameAfter(shown); frame != nil && !done {
+			shown = frame.Seq
+			b, _ := json.Marshal(frame)
+			if _, err := fmt.Fprintf(w, "event: frame\ndata: %s\n\n", b); err != nil {
+				return
+			}
 		}
 		if err := controller.Flush(); err != nil {
 			return
@@ -568,7 +674,7 @@ func spaFiles(dir, resources string, page func(*http.Request, []byte) []byte) ht
 			}
 		}
 		if err != nil {
-			if strings.HasPrefix(clean, "/images/") || strings.HasPrefix(clean, "/profiles/") || filepath.Ext(clean) != "" {
+			if strings.HasPrefix(clean, "/images/") || strings.HasPrefix(clean, "/profiles/") || (filepath.Ext(clean) != "" && pageProject(r.URL.EscapedPath()) == "") {
 				http.NotFound(w, r)
 				return
 			}
@@ -631,17 +737,25 @@ func allSTL(files []string) bool {
 	return true
 }
 
+func isStep(file string) bool {
+	ext := filepath.Ext(file)
+	return strings.EqualFold(ext, ".step") || strings.EqualFold(ext, ".stp")
+}
+
 var fontID = regexp.MustCompile(`^[A-Za-z0-9_ .-]{1,80}$`)
 
 func (s *Server) embossFonts(w http.ResponseWriter, r *http.Request) {
-	s.fontsOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	s.fontsMu.Lock()
+	fonts, err := s.fonts, error(nil)
+	if fonts == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, s.cfg.Tool, "--emboss-fonts", "--profiles", filepath.Join(s.cfg.Resources, "profiles"))
 		cmd.Env = engineEnv(os.TempDir())
 		configureKill(cmd)
 		cmd.WaitDelay = 5 * time.Second
-		out, err := cmd.Output()
+		var out []byte
+		out, err = cmd.Output()
 		var catalog struct {
 			Fonts []struct {
 				ID   string `json:"id"`
@@ -651,19 +765,19 @@ func (s *Server) embossFonts(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			err = json.Unmarshal(out, &catalog)
 		}
-		if err != nil {
-			s.fontsErr = fmt.Errorf("font catalog: %w", err)
-			return
+		if err == nil {
+			s.fonts, _ = json.Marshal(map[string]any{"fonts": catalog.Fonts})
+			fonts = s.fonts
 		}
-		s.fonts, _ = json.Marshal(map[string]any{"fonts": catalog.Fonts})
-	})
-	if s.fonts == nil {
-		fail(w, 500, "http_internal", fmt.Sprint(s.fontsErr))
+	}
+	s.fontsMu.Unlock()
+	if fonts == nil {
+		fail(w, 500, "http_internal", fmt.Sprintf("font catalog: %v", err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
-	w.Write(s.fonts)
+	w.Write(fonts)
 }
 
 func (s *Server) handyModel(w http.ResponseWriter, r *http.Request) {
@@ -686,12 +800,6 @@ func (s *Server) handyModel(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeContent(w, r, name, st.ModTime(), f)
-}
-
-func (s *Server) jobTransitions(w http.ResponseWriter, r *http.Request) {
-	if j := s.job(w, r); j != nil {
-		writeJSON(w, 200, j.Transitions())
-	}
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
@@ -756,7 +864,7 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 		problem.write(w)
 		return
 	}
-	if problem := s.validateJobMethods(j, req, presets); problem != nil {
+	if problem := s.validateJobMethods(r.Context(), j, req, presets); problem != nil {
 		s.jobs.releaseUpload(j)
 		os.RemoveAll(j.Dir)
 		writeJSON(w, 409, problem)
@@ -839,6 +947,16 @@ func (h *engineHealth) setEngine(next HealthState) {
 	}
 }
 
+func (h *engineHealth) degrade(reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.state == HealthDegraded {
+		return
+	}
+	h.reason, h.manifest = reason, nil
+	h.setEngine(HealthDegraded)
+}
+
 func (h *engineHealth) setArtifact(next HealthState) {
 	moveHealth(artifactTransitions, &h.artifactState, next, "artifact qualification")
 }
@@ -850,6 +968,12 @@ func (h *engineHealth) wireState() HealthState {
 	return h.state
 }
 
+func (h *engineHealth) qualifiesOutputs() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.outputs) > 0
+}
+
 func (h *engineHealth) qualifiedOutput(hash string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -857,7 +981,7 @@ func (h *engineHealth) qualifiedOutput(hash string) bool {
 }
 
 func bundleFileHash(name string) (string, error) {
-	f, err := os.Open(name)
+	f, err := openStored(name)
 	if err != nil {
 		return "", err
 	}
@@ -869,8 +993,8 @@ func bundleFileHash(name string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func bundleResourceHash(root string) (string, error) {
-	h := sha256.New()
+func bundleResourceHash(root string, workers int) (string, error) {
+	var names []string
 	err := filepath.WalkDir(root, func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -881,19 +1005,35 @@ func bundleResourceHash(root string) (string, error) {
 		if !d.Type().IsRegular() {
 			return errors.New("nonregular resource")
 		}
-		digest, err := bundleFileHash(name)
-		if err != nil {
-			return err
-		}
-		relative, err := filepath.Rel(root, name)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(h, "%s\x00%s\n", filepath.ToSlash(relative), digest)
+		names = append(names, name)
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	digests, failures := make([]string, len(names)), make([]error, workers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := int(next.Add(1)) - 1; i < len(names) && failures[w] == nil; i = int(next.Add(1)) - 1 {
+				digests[i], failures[w] = bundleFileHash(names[i])
+			}
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(failures...); err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for i, name := range names {
+		relative, err := filepath.Rel(root, name)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x00%s\n", filepath.ToSlash(relative), digests[i])
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

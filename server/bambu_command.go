@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"strings"
 )
 
 type CommandState string
@@ -87,7 +86,7 @@ func (s *Server) runBambuCommand(ctx context.Context, p *PrinterConfig, secret s
 	}
 	standing()
 	echo := func(e bambuEcho) {
-		if e.ErrCode != 0 || e.Result != "" && !strings.EqualFold(e.Result, "success") {
+		if e.refused() {
 			refusal := newFailure(c.codes+"_rejected", p.Name, c.what, cmpOr(e.Reason, e.Result), e.ErrCode)
 			if refusedForAuth(e.Result, e.Reason, e.ErrCode) {
 				refusal = newFailure(c.codes+"_developer_mode", p.Name, c.what)
@@ -115,7 +114,11 @@ func (s *Server) runBambuCommand(ctx context.Context, p *PrinterConfig, secret s
 			}
 			if run.state == CommandPending {
 				if state, code, args := c.judge(rep, run.accepted); state != CommandPending {
-					run.to(state, newFailure(code, args...))
+					var refusal failure
+					if code != "" {
+						refusal = newFailure(code, args...)
+					}
+					run.to(state, refusal)
 				}
 			}
 		case <-ctx.Done():

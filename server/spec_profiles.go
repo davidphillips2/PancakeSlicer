@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/OrcaSlicer/OrcaSlicer/server/cli"
 	"github.com/OrcaSlicer/OrcaSlicer/server/resolve"
 )
 
@@ -95,7 +96,11 @@ func (s *Server) specProfiles(req *JobRequest, spec *SliceSpec) error {
 			}
 		}
 		if !found {
-			return fmt.Errorf("unknown method %q", spec.Method)
+			ids := []string{}
+			for _, method := range methodTable.Methods {
+				ids = append(ids, method.ID)
+			}
+			return missed(fmt.Sprintf("unknown method %q", spec.Method), spec.Method, ids)
 		}
 	}
 	in := spec.Library
@@ -126,7 +131,7 @@ func (s *Server) specProfiles(req *JobRequest, spec *SliceSpec) error {
 					return err
 				}
 				if in.Print == "" {
-					return fmt.Errorf("couldn't find process %q", spec.Process.Name)
+					return missed(fmt.Sprintf("couldn't find process %q", spec.Process.Name), spec.Process.Name, liveNames(lib.Processes))
 				}
 			}
 			if in.Print == "" {
@@ -153,7 +158,7 @@ func (s *Server) specProfiles(req *JobRequest, spec *SliceSpec) error {
 							return err
 						}
 						if filament == "" {
-							return fmt.Errorf("couldn't find filament %q", ref.Name)
+							return missed(fmt.Sprintf("couldn't find filament %q", ref.Name), ref.Name, liveNames(lib.Filaments))
 						}
 						selection[i].Filament = filament
 					}
@@ -188,10 +193,10 @@ func (s *Server) specProfiles(req *JobRequest, spec *SliceSpec) error {
 		}
 	}
 	if len(slotNames) > 0 && (in == nil || spec.Library != nil) {
-		return errors.New("slot targeting only works with a saved library printer")
+		return s.slotsNeedLibrary(lib, spec.Printer)
 	}
 	if in == nil {
-		return s.directProfiles(req, spec, settings)
+		return s.directProfiles(req, spec, settings, lib)
 	}
 	if lib == nil {
 		var err error
@@ -291,17 +296,21 @@ func inlineValues(raw map[string]json.RawMessage, ignored map[string]bool) map[s
 	return values
 }
 
-func (s *Server) directProfiles(req *JobRequest, spec *SliceSpec, settings map[string]json.RawMessage) error {
+func (s *Server) directProfiles(req *JobRequest, spec *SliceSpec, settings map[string]json.RawMessage, lib *resolve.Library) error {
 	req.Printer = s.inlineVariant(spec.Printer)
 	if req.Printer == "" {
-		return errors.New("pick a library printer or a bundled printer variant")
+		name := ""
+		if spec.Printer != nil && spec.Printer.Inline == nil {
+			name = spec.Printer.Name
+		}
+		return s.printerMissing(lib, name)
 	}
 	ignored := map[string]bool{}
 	values := inlineValues(spec.Printer.Inline, ignored)
 	req.Process = s.profileProduct("prints", spec.Process)
 	if req.Process == "" {
 		if spec.Process != nil && (spec.Process.Inline == nil || firstText(spec.Process.Inline["inherits"]) != "") {
-			return fmt.Errorf("couldn't find process %q", spec.Process.label())
+			return missed(fmt.Sprintf("couldn't find process %q", spec.Process.label()), spec.Process.label(), s.catalog.Order("prints"))
 		}
 		if process := defaultPrintOn(s.catalog, req.Printer); process != nil {
 			req.Process = process.Product
@@ -340,7 +349,7 @@ func (s *Server) directProfiles(req *JobRequest, spec *SliceSpec, settings map[s
 			}
 		}
 		if id == "" {
-			return fmt.Errorf("couldn't find filament %q", ref.label())
+			return missed(fmt.Sprintf("couldn't find filament %q", ref.label()), ref.label(), s.catalog.Order("filaments"))
 		}
 		req.Filaments = append(req.Filaments, id)
 		config := maps.Clone(s.catalog.Resolve("filaments", id, req.Printer).Config)
@@ -398,7 +407,7 @@ func selectFilamentSlots(lib *resolve.Library, printer *resolve.Printer, refs []
 			return nil, err
 		}
 		if slots[i].Filament = id; id == "" {
-			return nil, fmt.Errorf("couldn't find filament %q", ref.Name)
+			return nil, missed(fmt.Sprintf("couldn't find filament %q", ref.Name), ref.Name, liveNames(lib.Filaments))
 		}
 		for _, slot := range printer.Slots {
 			if !used[slot.ID] && lib.Filament(slot.Filament) == lib.Filament(slots[i].Filament) {
@@ -451,6 +460,84 @@ func pickName[T namedRecord](kind, query string, records map[string]T, fuzzy boo
 	return matchName(kind, query, ids, names, fuzzy)
 }
 
+type severalNames nameMiss
+
+func (e *severalNames) Error() string { return e.message }
+
+type nameMiss struct {
+	message     string
+	suggestions []string
+}
+
+func (e *nameMiss) Error() string { return e.message + cli.DidYouMean(e.suggestions) }
+
+func suggestionsIn(err error) []string {
+	var miss *nameMiss
+	var several *severalNames
+	switch {
+	case errors.As(err, &miss):
+		return miss.suggestions
+	case errors.As(err, &several):
+		return several.suggestions
+	}
+	return nil
+}
+
+func liveNames[T namedRecord](records map[string]T) []string {
+	var zero T
+	names := []string{}
+	for _, id := range sortedProfileIDs(records) {
+		if records[id] != zero && records[id].Live() {
+			names = append(names, recordName(records[id]))
+		}
+	}
+	return names
+}
+
+func missed(message, query string, names ...[]string) error {
+	return &nameMiss{message, cli.Closest(query, slices.Concat(names...), 5)}
+}
+
+func (s *Server) printerMissing(lib *resolve.Library, query string) error {
+	if query == "" {
+		return errors.New("pick a library printer or a bundled printer variant")
+	}
+	own, bundled := []string{}, []string{}
+	if lib != nil {
+		own = liveNames(lib.Printers)
+	}
+	for _, id := range s.catalog.Order("printers") {
+		for _, variant := range s.catalog.Printers[id].Variants {
+			bundled = append(bundled, variant.ID)
+		}
+	}
+	near := cli.Closest(query, own, 5)
+	near = append(near, cli.Closest(query, bundled, 5-len(near))...)
+	message := fmt.Sprintf("couldn't find printer %q", query)
+	if len(near) == 0 && len(own) > 0 {
+		message += "; your library has " + strings.Join(own[:min(5, len(own))], ", ")
+	}
+	return &nameMiss{message, near}
+}
+
+func (s *Server) slotsNeedLibrary(lib *resolve.Library, printer *ProfileRef) error {
+	message := "slots only work with a printer from your library"
+	if lib == nil {
+		return errors.New(message)
+	}
+	variant, same := s.inlineVariant(printer), []string{}
+	for _, id := range sortedProfileIDs(lib.Printers) {
+		p := lib.Printers[id]
+		if p != nil && p.Live() && slices.ContainsFunc(p.Nozzles, func(n resolve.Nozzle) bool { return n.Variant == variant && variant != "" }) {
+			same = append(same, p.Name)
+		}
+	}
+	if len(same) == 0 {
+		same = liveNames(lib.Printers)
+	}
+	return &nameMiss{message, same[:min(5, len(same))]}
+}
+
 func matchName(kind, query string, ids []string, names map[string]string, fuzzy bool) (string, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -484,7 +571,15 @@ func matchName(kind, query string, ids []string, names map[string]string, fuzzy 
 	for i, id := range partial {
 		labels[i] = cmp.Or(names[id], id)
 	}
-	return "", fmt.Errorf("%q matches more than one %s: %s", query, kind, strings.Join(labels, ", "))
+	shown := labels
+	if near := cli.Closest(query, labels, 5); len(near) > 0 {
+		shown = near
+	}
+	text := strings.Join(shown[:min(5, len(shown))], ", ")
+	if more := len(labels) - min(5, len(shown)); more > 0 {
+		text += fmt.Sprintf(" and %d more", more)
+	}
+	return "", &severalNames{fmt.Sprintf("%q matches more than one %s: %s", query, kind, text), shown[:min(5, len(shown))]}
 }
 
 func pickSlots(p *resolve.Printer, want []string) ([]resolve.Slot, error) {
@@ -539,7 +634,7 @@ func closestKeys(key string, keys []string, limit int) []string {
 	}
 	var near []scored
 	for _, k := range keys {
-		d := editDistance(key, k)
+		d := cli.Distance(key, k)
 		if strings.Contains(k, key) || strings.Contains(key, k) {
 			d = min(d, 1+max(len(k)-len(key), len(key)-len(k))/4)
 		}
@@ -553,24 +648,4 @@ func closestKeys(key string, keys []string, limit int) []string {
 		out = append(out, n.key)
 	}
 	return out
-}
-
-func editDistance(a, b string) int {
-	prev := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		cur := make([]int, len(b)+1)
-		cur[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
-		}
-		prev = cur
-	}
-	return prev[len(b)]
 }

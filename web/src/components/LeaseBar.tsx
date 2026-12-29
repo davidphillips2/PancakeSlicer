@@ -1,14 +1,13 @@
 import { useEffect } from 'react';
-import { takeControl, useProjectLease } from '../flow/project-lease';
+import { takeControl, useLeaseHeld, useProjectLease } from '../flow/project-lease';
 import { Sep } from '../separator';
 const EDIT_KEYS = /^(Delete|Backspace)$/;
 const EDIT_CHORDS = /^[xvzydai]$/i;
 
 export default function LeaseBar() {
   const { value, context } = useProjectLease();
-  const readOnly = value === 'viewing' || value === 'lost';
+  const show = useLeaseHeld();
   const busy = value === 'requesting' && context.take;
-  const show = readOnly || busy;
   useEffect(() => {
     const root = document.documentElement;
     if (!show) { delete root.dataset.readonly; return; }

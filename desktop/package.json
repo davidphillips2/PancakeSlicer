@@ -50,6 +50,10 @@
         "to": "engine"
       },
       {
+        "from": "build/cli-${os}-${arch}",
+        "to": "cli"
+      },
+      {
         "from": "../LICENSE",
         "to": "LICENSE"
       }
@@ -65,11 +69,26 @@
       ],
       "category": "public.app-category.graphics-design",
       "icon": "build/icon.icns",
+      "fileAssociations": [
+        {
+          "ext": [
+            "stl",
+            "3mf",
+            "obj",
+            "step",
+            "stp"
+          ],
+          "name": "3D model",
+          "role": "Viewer",
+          "rank": "Alternate"
+        }
+      ],
       "identity": "-",
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
       "signIgnore": [
-        "Contents/Resources/engine/.*"
+        "Contents/Resources/engine/.*",
+        "Contents/Resources/cli/.*"
       ]
     },
     "dmg": {

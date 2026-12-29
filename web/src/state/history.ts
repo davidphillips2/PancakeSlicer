@@ -45,6 +45,8 @@ const notify = () => { version++; listeners.forEach((l) => l()); };
 export const subscribeHistory = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
 export const historyVersion = () => version;
 
+export const stepOpen = () => !!open;
+
 export function captureUndo(): () => boolean {
   const step=undoStack.at(-1),document=generation,revision=version;
   return () => {
@@ -164,7 +166,6 @@ export const redoNames = (max = 10) => redoStack.slice(-max).reverse().map((st) 
 
 export const undoName = () => undoStack[undoStack.length - 1]?.name ?? null;
 export const redoName = () => redoStack[redoStack.length - 1]?.name ?? null;
-export const historyDepth = () => ({ undo: undoStack.length, redo: redoStack.length });
 
 const leaving = new Set<() => void>();
 export const onLeaveDocument = (f: () => void) => { leaving.add(f); };
@@ -174,7 +175,6 @@ export function newDocument(isSaved: boolean) {
   undoStack = [];
   redoStack = [];
   open = null;
-  if (Object.keys(getState().projectProfileContexts).length) setState({ projectProfileContexts: {} });
   saved = isSaved ? snapshot() : null;
   generation++;
   notify();

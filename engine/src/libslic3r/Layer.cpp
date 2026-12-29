@@ -1,4 +1,6 @@
 #include "Layer.hpp"
+#include "PackedLayer.hpp"
+#include "Nonplanar/ClipMemo.hpp"
 #include "ClipperUtils.hpp"
 #include "Polygon.hpp"
 #include "Point.hpp"
@@ -8,6 +10,7 @@
 #include "Flow.hpp"
 #include "Print.hpp"
 #include "PrintConfig.hpp"
+#include "SharedWalls.hpp"
 #include "ShortestPath.hpp"
 #include "SVG.hpp"
 #include "BoundingBox.hpp"
@@ -21,6 +24,7 @@
 #include <cstddef>
 #include <utility>
 #include <cassert>
+#include <cmath>
 #include <map>
 #include "Config.hpp"
 #include "MultiMaterialSegmentation.hpp"
@@ -34,6 +38,111 @@ Layer::~Layer()
     for (LayerRegion *region : m_regions)
         delete region;
     m_regions.clear();
+}
+
+template<class... Containers> static void free_all(Containers &...containers)
+{
+    (Containers().swap(containers), ...);
+}
+
+void Layer::clear_parts(int parts)
+{
+    if (parts & Slices)
+        free_all(lslices, lslices_bboxes, curled_lines, zaa_flat_tops);
+    for (LayerRegion *region : m_regions) {
+        if (parts & Slices)
+            free_all(region->slices.surfaces, region->fill_surfaces.surfaces, region->raw_slices);
+        const auto free_paths = [](ExtrusionEntityCollection &paths) {
+            paths.clear();
+            free_all(paths.entities);
+        };
+        if (parts & Walls)
+            free_paths(region->perimeters);
+        if (parts & Infill) {
+            free_paths(region->fills);
+            free_paths(region->thin_fills);
+        }
+    }
+}
+
+void Layer::release_sliced()
+{
+    free_all(lslices_extrudable, sharp_tails, sharp_tails_height, cantilevers);
+    for (LayerRegion *region : m_regions)
+        free_all(region->fill_expolygons, region->fill_no_overlap_expolygons, region->unsupported_bridge_edges, region->wall_strips);
+}
+
+void Layer::release_printed()
+{
+    this->clear_parts(Everything);
+    this->release_sliced();
+    free_all(lslices_separated_component_ids, region_slices_before_nonplanar, lslices_before_nonplanar);
+    m_packed.reset();
+}
+
+void Layer::pack()
+{
+    if (m_packed || lower_layer == nullptr)
+        return;
+    auto packed = std::make_shared<PackedLayer>();
+    if (!packed->pack(*this))
+        return;
+    for (LayerRegion *region : m_regions) {
+        region->m_packed_perimeters = !region->perimeters.empty();
+        region->m_packed_fills      = !region->fills.empty();
+    }
+    this->clear_parts(Everything);
+    m_packed = std::move(packed);
+}
+
+void Layer::unpack()
+{
+    const std::shared_ptr<PackedLayer> packed = std::atomic_load(&m_packed);
+    if (!packed)
+        return;
+    std::lock_guard<std::mutex> lock(packed->mutex);
+    if (!std::atomic_load(&m_packed))
+        return;
+    packed->unpack_slices(*this);
+    packed->unpack_walls(*this);
+    packed->unpack_infill(*this);
+    for (LayerRegion *region : m_regions)
+        region->m_packed_perimeters = region->m_packed_fills = false;
+    std::atomic_store(&m_packed, std::shared_ptr<PackedLayer>());
+}
+
+LoadedLayer::LoadedLayer(const Layer &layer, Layer::Parts parts) : m_layer(const_cast<Layer &>(layer)), m_parts(layer.m_packed ? parts : 0)
+{
+    if (m_parts == 0)
+        return;
+    PackedLayer &packed = *m_layer.m_packed;
+    std::lock_guard<std::mutex> lock(packed.mutex);
+    if ((m_parts & Layer::Slices) && packed.loads[0]++ == 0)
+        packed.unpack_slices(m_layer);
+    if ((m_parts & Layer::Walls) && packed.loads[1]++ == 0)
+        packed.unpack_walls(m_layer);
+    if ((m_parts & Layer::Infill) && packed.loads[2]++ == 0)
+        packed.unpack_infill(m_layer);
+}
+
+LoadedLayer::~LoadedLayer()
+{
+    if (m_parts == 0)
+        return;
+    PackedLayer &packed = *m_layer.m_packed;
+    std::lock_guard<std::mutex> lock(packed.mutex);
+    int unused = 0;
+    for (size_t i = 0; i < packed.loads.size(); ++i)
+        if ((m_parts >> i & 1) && --packed.loads[i] == 0)
+            unused |= 1 << i;
+    m_layer.clear_parts(unused);
+}
+
+void SupportLayer::release_printed()
+{
+    Layer::release_printed();
+    support_fills = ExtrusionEntityCollection();
+    free_all(support_islands, support_fills.entities, base_areas);
 }
 
 bool Layer::empty() const
@@ -151,6 +260,12 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 		&& config.small_support_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.small_support_perimeter_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
         && config.gap_infill_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.gap_infill_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
         && config.filter_out_gap_fill.value == other_config.filter_out_gap_fill.value
+        && config.loop_pile                      == other_config.loop_pile
+        && config.loop_pile_length               == other_config.loop_pile_length
+        && config.loop_pile_pitch                == other_config.loop_pile_pitch
+        && config.loop_pile_layer_interval       == other_config.loop_pile_layer_interval
+        && config.loop_pile_speed                == other_config.loop_pile_speed
+        && config.loop_pile_fan_speed            == other_config.loop_pile_fan_speed
 		&& config.detect_overhang_wall                   == other_config.detect_overhang_wall
 		&& config.unsupported_wall_last                  == other_config.unsupported_wall_last
 		&& config.overhang_reverse                       == other_config.overhang_reverse
@@ -159,6 +274,7 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 		&& config.opt_serialize("inner_wall_line_width") == other_config.opt_serialize("inner_wall_line_width")
 		&& config.opt_serialize("outer_wall_line_width") == other_config.opt_serialize("outer_wall_line_width")
 		&& config.detect_thin_wall                  == other_config.detect_thin_wall
+		&& config.fine_detail_walls                 == other_config.fine_detail_walls
 		&& config.infill_wall_overlap              == other_config.infill_wall_overlap
         && config.top_bottom_infill_wall_overlap              == other_config.top_bottom_infill_wall_overlap
         && config.only_one_wall_first_layer == other_config.only_one_wall_first_layer
@@ -177,6 +293,30 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
         && config.seam_slope_inner_walls  == other_config.seam_slope_inner_walls;
 }
 
+SurfaceCollection reach_neighbours(const Layer &layer, const LayerRegionPtrs &group, const SurfaceCollection &slices)
+{
+    Polygons neighbours;
+    for (const LayerRegion *other : layer.regions())
+        if (std::find(group.begin(), group.end(), other) == group.end())
+            polygons_append(neighbours, to_polygons(other->slices.surfaces));
+    if (neighbours.empty())
+        return slices;
+    const Flow        flow  = group.front()->flow(frExternalPerimeter);
+    const float       reach = 0.5f * float(flow.scaled_width() - flow.scaled_spacing());
+    SurfaceCollection out;
+    for (const Surface &surface : slices.surfaces) {
+        const Polygons nearby = ClipperUtils::clip_clipper_polygons_with_subject_bbox(neighbours, get_extents(surface.expolygon).inflated(scale_(1.)));
+        Polygons       grown  = intersection(offset(surface.expolygon, reach), nearby);
+        if (surface.is_nonplanar() || grown.empty()) {
+            out.surfaces.emplace_back(surface);
+            continue;
+        }
+        append(grown, to_polygons(surface.expolygon));
+        out.append(union_safety_offset_ex(grown), surface);
+    }
+    return out;
+}
+
 void Layer::make_perimeters()
 {
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
@@ -188,6 +328,7 @@ void Layer::make_perimeters()
     };
 
     std::vector<unsigned char> done(m_regions.size(), false);
+    share_walls(*this, done);
 
     for (LayerRegionPtrs::iterator layerm = m_regions.begin(); layerm != m_regions.end(); ++ layerm)
     	if ((*layerm)->slices.empty()) {
@@ -220,7 +361,8 @@ void Layer::make_perimeters()
 
 	        if (layerms.size() == 1) {
 	            (*layerm)->fill_surfaces.surfaces.clear();
-                (*layerm)->make_perimeters((*layerm)->slices, {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons);
+                (*layerm)->fill_no_overlap_expolygons.clear();
+                (*layerm)->make_perimeters(reach_neighbours(*this, {*layerm}, (*layerm)->slices), {*layerm}, &(*layerm)->fill_surfaces, &(*layerm)->fill_no_overlap_expolygons);
 	            (*layerm)->fill_expolygons = to_expolygons((*layerm)->fill_surfaces.surfaces);
 	        } else {
 	            clear_generated_extrusions(*layerm);
@@ -241,7 +383,7 @@ void Layer::make_perimeters()
 
 	            SurfaceCollection fill_surfaces;
                 ExPolygons fill_no_overlap;
-	            layerm_config->make_perimeters(new_slices, layerms, &fill_surfaces, &fill_no_overlap);
+	            layerm_config->make_perimeters(reach_neighbours(*this, layerms, new_slices), layerms, &fill_surfaces, &fill_no_overlap);
 
 	            if (!fill_surfaces.surfaces.empty()) {
 	                for (LayerRegionPtrs::iterator l = layerms.begin(); l != layerms.end(); ++l) {
@@ -327,6 +469,112 @@ void Layer::simplify_support_entity_collection(ExtrusionEntityCollection* entity
             throw Slic3r::InvalidArgument("Invalid extrusion entity supplied to simplify_support_entity_collection()");
     }
 }
+
+static void round_support_pass(ExtrusionPath &path, double min_turn, double max_turn, double max_shift, double min_edge,
+                               const Point *prev_pt, const Point *next_pt)
+{
+    const Points3 &points = path.polyline.points;
+    const size_t   n      = points.size();
+    if (n < 2)
+        return;
+    const bool closed = n >= 4 && points.front() == points.back();
+    if (!closed && n < 3 && (prev_pt == nullptr || next_pt == nullptr))
+        return;
+
+    std::vector<double> turns(n, 0.);
+    auto turn_angle = [](const Point &p0, const Point &p1, const Point &p2) {
+        const Vec2d in  = (p1 - p0).cast<double>();
+        const Vec2d out = (p2 - p1).cast<double>();
+        if (in.squaredNorm() < 1. || out.squaredNorm() < 1.)
+            return 0.;
+        return std::atan2(cross2(in, out), in.dot(out));
+    };
+    for (size_t i = 1; i + 1 < n; ++i)
+        turns[i] = turn_angle(points[i - 1].to_point(), points[i].to_point(), points[i + 1].to_point());
+    if (closed) {
+        turns[0] = turn_angle(points[n - 2].to_point(), points[0].to_point(), points[1].to_point());
+        turns[n - 1] = turns[0];
+    } else {
+        if (prev_pt != nullptr)
+            turns[0] = turn_angle(*prev_pt, points[0].to_point(), points[1].to_point());
+        if (next_pt != nullptr)
+            turns[n - 1] = turn_angle(points[n - 2].to_point(), points[n - 1].to_point(), *next_pt);
+    }
+
+    Points3 rounded;
+    rounded.reserve(n * 2);
+    rounded.emplace_back(points.front());
+    bool changed = false;
+    for (size_t i = 1; i < n; ++i) {
+        const double before = turns[i - 1];
+        const double after  = turns[i];
+        if (before * after > 0. && std::min(std::abs(before), std::abs(after)) > min_turn &&
+            std::max(std::abs(before), std::abs(after)) < max_turn) {
+            const Vec2d  a     = points[i - 1].to_point().cast<double>();
+            const Vec2d  edge  = points[i].to_point().cast<double>() - a;
+            const double len   = edge.norm();
+            const double bulge = 0.25 * (std::tan(0.25 * before) + std::tan(0.25 * after));
+            if (len > min_edge && std::abs(bulge) * len < max_shift) {
+                const Vec2d middle = a + 0.5 * edge + bulge * Vec2d(edge.y(), -edge.x());
+                rounded.emplace_back(coord_t(std::llround(middle.x())), coord_t(std::llround(middle.y())), (points[i - 1].z() + points[i].z()) / 2);
+                changed = true;
+            }
+        }
+        rounded.emplace_back(points[i]);
+    }
+    if (changed)
+        path.polyline.points = std::move(rounded);
+}
+
+static bool can_round_support(const ExtrusionPath &path)
+{
+    return path.role() == erSupportMaterial && !path.z_contoured && !path.nonplanar_source;
+}
+
+static void round_support_facets(ExtrusionPath &path, const Point *prev_pt = nullptr, const Point *next_pt = nullptr)
+{
+    if (!can_round_support(path))
+        return;
+    constexpr double deg = PI / 180.;
+    round_support_pass(path, 5.5 * deg, 42. * deg, scale_(0.05), scale_(0.12), prev_pt, next_pt);
+    round_support_pass(path, 9.0 * deg, 26. * deg, scale_(0.025), scale_(0.12), prev_pt, next_pt);
+}
+
+static void round_support_paths(ExtrusionPaths &paths, bool is_loop)
+{
+    const size_t m = paths.size();
+    if (m == 0)
+        return;
+    if (m == 1) {
+        round_support_facets(paths[0]);
+        return;
+    }
+    std::vector<Point> prev_pts(m), next_pts(m);
+    std::vector<bool>  has_prev(m, false), has_next(m, false);
+    for (size_t i = 0; i < m; ++i) {
+        if (!can_round_support(paths[i]) || paths[i].polyline.points.size() < 2)
+            continue;
+        if (i > 0 || is_loop) {
+            const ExtrusionPath &prev = paths[i > 0 ? i - 1 : m - 1];
+            if (can_round_support(prev) && prev.polyline.points.size() >= 2 &&
+                prev.polyline.points.back().to_point() == paths[i].polyline.points.front().to_point()) {
+                prev_pts[i] = prev.polyline.points[prev.polyline.points.size() - 2].to_point();
+                has_prev[i] = true;
+            }
+        }
+        if (i + 1 < m || is_loop) {
+            const ExtrusionPath &next = paths[i + 1 < m ? i + 1 : 0];
+            if (can_round_support(next) && next.polyline.points.size() >= 2 &&
+                next.polyline.points.front().to_point() == paths[i].polyline.points.back().to_point()) {
+                next_pts[i] = next.polyline.points[1].to_point();
+                has_next[i] = true;
+            }
+        }
+    }
+    for (size_t i = 0; i < m; ++i)
+        round_support_facets(paths[i], has_prev[i] ? &prev_pts[i] : nullptr, has_next[i] ? &next_pts[i] : nullptr);
+}
+
 void Layer::simplify_support_path(ExtrusionPath * path)
 {
     const auto &print_config = this->object()->print()->config();
@@ -339,6 +587,7 @@ void Layer::simplify_support_path(ExtrusionPath * path)
         path->simplify_by_fitting_arc(SCALED_SUPPORT_RESOLUTION);
     } else {
         path->simplify(scaled_resolution);
+        round_support_facets(*path);
     }
 }
 void Layer::simplify_support_multi_path(ExtrusionMultiPath* multipath)
@@ -356,6 +605,8 @@ void Layer::simplify_support_multi_path(ExtrusionMultiPath* multipath)
             multipath->paths[i].simplify(scaled_resolution);
         }
     }
+    if (!enable_arc_fitting || spiral_mode)
+        round_support_paths(multipath->paths, false);
 }
 void Layer::simplify_support_loop(ExtrusionLoop* loop)
 {
@@ -372,6 +623,8 @@ void Layer::simplify_support_loop(ExtrusionLoop* loop)
             loop->paths[i].simplify(scaled_resolution);
         }
     }
+    if (!enable_arc_fitting || spiral_mode)
+        round_support_paths(loop->paths, true);
 }
 
 void Layer::export_region_fill_surfaces_to_svg_debug(const char *name) const
@@ -411,16 +664,21 @@ coordf_t Layer::get_sparse_infill_max_void_area()
                 max_void_area = std::max(max_void_area, spacing * spacing);
                 break;
             case ipGrid:
+            case ipFastGrid:
             case ipLateralLattice:
             case ipHoneycomb:
             case ipLightning:
+            case ipOpenFlow:
                 max_void_area = std::max(max_void_area, 4.0 * spacing * spacing);
                 break;
             case ipCubic:
             case ipAdaptiveCubic:
             case ipTriangles:
+            case ipAdaptiveTriangles:
+            case ipStaggeredTriangles:
             case ipStars:
             case ipSupportCubic:
+            case ipOneStroke:
                 max_void_area = std::max(max_void_area, 4.5 * spacing * spacing);
                 break;
             default:
@@ -444,7 +702,12 @@ LayerRegion::remove_nonplanar_slices(SurfaceCollection topNonplanar) {
         (s.is_nonplanar() ? kept_nonplanar : planar).push_back(s);
 
     this->slices.clear();
-    this->slices.append(diff_ex(union_ex(planar), to_polygons(topNonplanar.surfaces), ApplySafetyOffset::No), stInternal);
+    ClipKey key;
+    key.add(planar);
+    key.add(topNonplanar.surfaces);
+    this->slices.append(remembered_clip(key, [&] {
+        return diff_ex(union_ex(planar), to_polygons(topNonplanar.surfaces), ApplySafetyOffset::No);
+    }), stInternal);
     this->slices.append(std::move(kept_nonplanar));
 }
 

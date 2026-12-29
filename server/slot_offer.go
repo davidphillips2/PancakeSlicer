@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -42,6 +41,9 @@ func documentStrip(doc map[string]json.RawMessage) *resolve.SlotStrip {
 }
 
 func projectDocument(d *workspaceData, project string) map[string]json.RawMessage {
+	if project == "" {
+		return nil
+	}
 	p, ok := d.Projects[project]
 	if !ok || p.Archived || p.Record == nil {
 		return nil
@@ -53,54 +55,6 @@ func projectDocument(d *workspaceData, project string) map[string]json.RawMessag
 		return nil
 	}
 	return record.Doc
-}
-
-func openedDocument(d *workspaceData, project string) (doc map[string]json.RawMessage, recovered string) {
-	doc = projectDocument(d, project)
-	if doc == nil {
-		return nil, ""
-	}
-	type draftDoc struct {
-		ProjectID string                     `json:"projectId"`
-		Base      uint64                     `json:"baseRevision"`
-		Failure   *struct {
-			Kind string `json:"kind"`
-		} `json:"failure"`
-		Kind      string                     `json:"kind"`
-		EditedAt  float64                    `json:"editedAt"`
-		UpdatedAt float64                    `json:"updatedAt"`
-		Doc       map[string]json.RawMessage `json:"doc"`
-	}
-	var newest *draftDoc
-	var newestID string
-	var newestSeq uint64
-	for _, dr := range d.Drafts {
-		var x draftDoc
-		if json.Unmarshal(dr.Document, &x) != nil || x.ProjectID != project || x.Kind != "dirty" || x.Doc == nil {
-			continue
-		}
-		edited := cmp.Or(x.EditedAt, x.UpdatedAt)
-		if newest == nil || edited > cmp.Or(newest.EditedAt, newest.UpdatedAt) {
-			newest, newestID, newestSeq = &x, dr.ID, dr.Sequence
-		}
-	}
-	if newest == nil {
-		return doc, ""
-	}
-	var checkpoint struct {
-		ID       string `json:"id"`
-		Sequence uint64 `json:"sequence"`
-	}
-	if json.Unmarshal(doc["recoveryCheckpoint"], &checkpoint) == nil && checkpoint.ID == newestID && checkpoint.Sequence >= newestSeq {
-		return doc, ""
-	}
-	if sameDocument(newest.Doc, doc) {
-		return doc, ""
-	}
-	if d.Projects[project].Revision != newest.Base || newest.Failure != nil && newest.Failure.Kind == "conflict" {
-		return newest.Doc, "conflict"
-	}
-	return newest.Doc, "interrupted"
 }
 
 func documentPrinter(doc map[string]json.RawMessage, selected string) string {

@@ -115,29 +115,26 @@ export function printInPlaceGap(P: Float32Array, index: Uint32Array): number | n
   const key = (x: number, y: number, z: number) => ((x * 73856093) ^ (y * 19349663) ^ (z * 83492791)) | 0;
   const cell = (v: number) => Math.floor(v / CELL);
   let entries = 0;
+  const zones = Array.from({ length: count }, (_, s) => regions.filter((_r, q) => pairs[q].includes(s)));
+  const box = zones.map((rs) => [0, 1, 2].map((a) => [Math.min(...rs.map((r) => r[a][0])), Math.max(...rs.map((r) => r[a][1]))]));
+  const half = (CELL * Math.sqrt(3)) / 2 + 1e-6, middle = [0, 0, 0];
   for (let t = 0; t < shell.length; t++) {
     const s = shell[t];
+    if (!zones[s].length) continue;
     const a = index[t * 3] * 3, b = index[t * 3 + 1] * 3, c = index[t * 3 + 2] * 3;
-    const t0 = [0, 1, 2].map((k) => Math.min(P[a + k], P[b + k], P[c + k]));
-    const t1 = [0, 1, 2].map((k) => Math.max(P[a + k], P[b + k], P[c + k]));
-    for (let p = 0; p < pairs.length; p++) {
-      if (pairs[p][0] !== s && pairs[p][1] !== s) continue;
-      const r = regions[p];
-      const x0 = Math.max(t0[0], r[0][0]), x1 = Math.min(t1[0], r[0][1]);
-      const y0 = Math.max(t0[1], r[1][0]), y1 = Math.min(t1[1], r[1][1]);
-      const z0 = Math.max(t0[2], r[2][0]), z1 = Math.min(t1[2], r[2][1]);
-      if (x0 > x1 || y0 > y1 || z0 > z1) continue;
-      for (let x = cell(x0); x <= cell(x1); x++)
-        for (let y = cell(y0); y <= cell(y1); y++)
-          for (let z = cell(z0); z <= cell(z1); z++) {
-            const k = key(x, y, z);
-            const list = grid.get(k);
-            if (list) {
-              if (list[list.length - 1] !== t) list.push(t);
-            } else grid.set(k, [t]);
-            if (++entries > MAX_ENTRIES) return null;
-          }
-    }
+    const from = [0, 1, 2].map((k) => cell(Math.max(box[s][k][0], Math.min(P[a + k], P[b + k], P[c + k]))));
+    const to = [0, 1, 2].map((k) => cell(Math.min(box[s][k][1], Math.max(P[a + k], P[b + k], P[c + k]))));
+    const small = to[0] - from[0] < 2 && to[1] - from[1] < 2 && to[2] - from[2] < 2;
+    for (let x = from[0]; x <= to[0]; x++)
+      for (let y = from[1]; y <= to[1]; y++)
+        for (let z = from[2]; z <= to[2]; z++) {
+          (middle[0] = (x + 0.5) * CELL), (middle[1] = (y + 0.5) * CELL), (middle[2] = (z + 0.5) * CELL);
+          if (!small && pointTriangle(middle, P, a, b, c) > half * half) continue;
+          const k = key(x, y, z), list = grid.get(k);
+          if (list) list.push(t);
+          else grid.set(k, [t]);
+          if (++entries > MAX_ENTRIES) return null;
+        }
   }
 
   const gapArea = new Map<number, number>();

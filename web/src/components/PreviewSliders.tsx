@@ -7,6 +7,7 @@ export interface SliderTick {
   layer: number;
   color: string;
   title: string;
+  sliced?: boolean;
 }
 
 export function LayerSlider({ layers, lo, hi, onChange, ticks = [], onPlus, oneLayer = false }: {
@@ -88,11 +89,11 @@ export function LayerSlider({ layers, lo, hi, onChange, ticks = [], onPlus, oneL
           <button
             type="button"
             className="ls-plus icon-btn"
-            aria-label={ticks.some((t) => t.layer === hi) ? `Edit the pause or G-code at layer ${hi + 1}` : `Add a pause, colour change or G-code at layer ${hi + 1}`}
+            aria-label={ticks.some((t) => t.layer === hi && !t.sliced) ? `Edit the pause or G-code before layer ${hi + 1}` : `Add a pause, colour change or G-code before layer ${hi + 1}`}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => onPlus((e.currentTarget as HTMLElement).getBoundingClientRect())}
           >
-            <Glyph name={ticks.some((t) => t.layer === hi) ? 'edit' : 'plus'} size={16} />
+            <Glyph name={ticks.some((t) => t.layer === hi && !t.sliced) ? 'edit' : 'plus'} size={16} />
           </button>
       )}
       <div

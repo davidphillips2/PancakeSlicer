@@ -22,6 +22,7 @@
 #include "PatchTools.hpp"
 #include "ShellSeams.hpp"
 #include "StrengthRoads.hpp"
+#include "StressField.hpp"
 #include "SurfaceClip.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ExPolygon.hpp"
@@ -170,16 +171,19 @@ DynamicPrintConfig deform_print_config(const PrintObject &object, double road_an
     set("enable_prime_tower", "0");
     set("enable_arc_fitting", "0");
     set("ironing_type", "no ironing");
-    if (object.config().nonplanar_mode.value == NonplanarMode::SmoothMorph) {
+    set("adaptive_stress_infill", "0");
+    set("adaptive_stress_walls", "0");
+    if (morph_mode(object.config().nonplanar_mode.value)) {
         set("top_shell_layers", std::to_string(curved_top_layers(object)));
         set("top_shell_thickness", "0");
     }
-    if (object.config().nonplanar_mode.value == NonplanarMode::SmoothMorph) {
+    if (morph_mode(object.config().nonplanar_mode.value)) {
+        const bool   smooth    = object.config().nonplanar_mode.value == NonplanarMode::SmoothMorph;
         const double direction = object.printing_region(0).config().nonplanar_top_direction.value;
         const auto  *hints     = object.nonplanar_repair();
         const bool   stepped   = hints != nullptr && hints->top_angle_rungs.count(-1) != 0;
         if (const std::optional<double> top = direction >= 0.               ? std::optional<double>(direction) :
-                                              direction <= -2. && !stepped ? mesh_auto_top_direction(slicing_frame_mesh(object)) : std::nullopt)
+                                              smooth && direction <= -2. && !stepped ? mesh_auto_top_direction(slicing_frame_mesh(object)) : std::nullopt)
             set("top_layer_direction", float_to_string_decimal_point(*top));
     }
     set("adaptive_layer_height_error", "0");
@@ -197,6 +201,14 @@ DynamicPrintConfig deform_print_config(const PrintObject &object, double road_an
         set("solid_infill_direction", deg);
         set("infill_direction", deg);
         set("align_infill_direction_to_model", "0");
+        if (object.config().nonplanar_mode.value == NonplanarMode::Stress) {
+            set("solid_infill_rotate_template", deg);
+            set("sparse_infill_rotate_template", deg);
+            set("sparse_infill_pattern", "alignedrectilinear");
+            if (object.printing_region(0).config().nonplanar_top_direction.value < 0.)
+                set("top_layer_direction", deg);
+            set("bottom_layer_direction", deg);
+        }
     }
     return config;
 }
@@ -826,6 +838,7 @@ indexed_triangle_set deform_mesh(const indexed_triangle_set &mesh, const LayerFi
     const double         max_2 = max_edge * max_edge;
     for (int pass = 0; pass < 16; ++pass) {
         std::unordered_map<uint64_t, int> mids;
+        mids.reserve(its.indices.size());
         auto split = [&](int a, int b) {
             const stl_vertex &va = its.vertices[size_t(a)], &vb = its.vertices[size_t(b)];
             return (va.z() > z0 || vb.z() > z0) && (va - vb).cast<double>().squaredNorm() > max_2;
@@ -877,9 +890,20 @@ indexed_triangle_set deform_mesh(const indexed_triangle_set &mesh, const LayerFi
         if (!any)
             break;
     }
+    std::vector<float> facing(its.vertices.size(), -1.f);
+    for (const stl_triangle_vertex_indices &f : its.indices) {
+        const stl_vertex &a = its.vertices[size_t(f[0])];
+        const Vec3f       n = (its.vertices[size_t(f[1])] - a).cross(its.vertices[size_t(f[2])] - a);
+        if (const float length = n.norm(); length > 0.f)
+            for (int k = 0; k < 3; ++k)
+                facing[size_t(f[k])] = std::max(facing[size_t(f[k])], n.z() / length);
+    }
     tbb::parallel_for(tbb::blocked_range<size_t>(0, its.vertices.size()), [&](const tbb::blocked_range<size_t> &range) {
-        for (size_t i = range.begin(); i < range.end(); ++i)
-            its.vertices[i].z() = float(field.phi(its.vertices[i].cast<double>()));
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+            const Vec3d                 p   = its.vertices[i].cast<double>();
+            const std::optional<double> top = field.top_level(p, facing[i]);
+            its.vertices[i].z() = float(top ? *top : field.phi(p));
+        }
     });
     return its;
 }
@@ -894,7 +918,7 @@ bool deform_field_file(const PrintObject &object)
 bool deform_slice_requested(const PrintObject &object)
 {
     const PrintObjectConfig &cfg = object.config();
-    if (cfg.nonplanar_mode.value == NonplanarMode::SmoothMorph)
+    if (morph_mode(cfg.nonplanar_mode.value))
         return true;
     if (!cfg.nonplanar_atom_toolpath.value.empty())
         return false;
@@ -1131,7 +1155,7 @@ bool compute_deform_slice(const PrintObject &object, DeformSlice &out, std::stri
     Model        model;
     ModelObject *model_object = model.add_object();
     model_object->name        = name + " deformed";
-    const bool morph = ocfg.nonplanar_mode.value == NonplanarMode::SmoothMorph;
+    const bool morph = morph_mode(ocfg.nonplanar_mode.value);
     TriangleMesh deformed(deform_mesh(mesh_of(), *field, morph ? 0.5 : 1.));
     const double deformed_top = deformed.bounding_box().max.z() - deformed.bounding_box().min.z();
     model_object->add_volume(std::move(deformed));
@@ -1153,7 +1177,11 @@ bool compute_deform_slice(const PrintObject &object, DeformSlice &out, std::stri
     }
     Print print;
     try {
-        print.apply(model, deform_print_config(object, strength_road_angle(object, mesh_of(), *field, top.empty() ? nullptr : &top), given != nullptr));
+        const auto  *stress     = dynamic_cast<const StressLayerField *>(field);
+        const double road_angle = stress != nullptr ? (ocfg.nonplanar_stress_align_infill.value ? stress->dominant_fill_angle() :
+                                                                                                std::numeric_limits<double>::quiet_NaN()) :
+                                                      strength_road_angle(object, mesh_of(), *field, top.empty() ? nullptr : &top);
+        print.apply(model, deform_print_config(object, road_angle, given != nullptr));
         print.set_status_silent();
         print.process();
     } catch (const std::exception &ex) {
@@ -1262,7 +1290,10 @@ bool compute_deform_slice(const PrintObject &object, DeformSlice &out, std::stri
     HeadEnvelope body = head;
     if (morph)
         body.boxes.erase(std::remove_if(body.boxes.begin(), body.boxes.end(), [](const HeadBox &b) { return b.nozzle; }), body.boxes.end());
-    const double reach = object.has_support() || shared_plate || planar_beside ? head_band_height(head) :
+    const bool   per_layer = morph && field->level_per_layer();
+    const double overlap   = morph && ocfg.nonplanar_grain.value != NonplanarGrain::Off ? 0.5 * StartRamp * slope : 0.;
+    const double reach = per_layer                                             ? Inf :
+                         object.has_support() || shared_plate || planar_beside ? std::max(0.5 * h, head_band_height(head) - overlap) :
                          morph && field->whole_levels()                        ? Inf :
                                                                                  deform_band_height(body, slope, inflation);
     double       cap   = multi_material_patch_height(object, head, ocfg.nonplanar_max_patch_height.value);
@@ -1279,7 +1310,8 @@ bool compute_deform_slice(const PrintObject &object, DeformSlice &out, std::stri
         ExtrusionEntitiesPtr paths(curved[k].begin(), curved[k].end());
         ExtrusionPathConformal *last_piece = nullptr;
         ConformalPatch         *last_patch = nullptr;
-        cut_into_bands(paths, pitch, tolerance, [&](int b, ExtrusionPathConformal *whole) {
+        cut_into_bands(paths, pitch, tolerance, [&](int band, ExtrusionPathConformal *whole) {
+            const int b = per_layer ? int(k) : band;
             cut_at_events(whole, cuts, [&](int slab, ExtrusionPathConformal *piece) {
                 const ExtrusionRole role = piece->role();
                 if (morph && (role == erTopSolidInfill || role == erExternalPerimeter) && last_piece != nullptr &&
@@ -1327,17 +1359,21 @@ bool compute_deform_slice(const PrintObject &object, DeformSlice &out, std::stri
                 link_pieces(shell, last);
                 continue;
             }
-            ExPolygons area = sliced.layers()[shell_layer[key][si]]->lslices;
+            const Layer *layer = sliced.layers()[shell_layer[key][si]];
+            ExPolygons   area  = layer->lslices;
             translate(area, sliced.center_offset());
             link_pieces(shell, last, false, &area);
-            link_roads(shell.entities, &area, field->whole_levels() ? 0. : fill_anchor);
+            link_roads(shell.entities, &area, field->whole_levels() ? 0. : fill_anchor, [&, &patch = patch](const Vec2d &xy) {
+                return std::clamp(field->z_at(xy, layer->print_z) + raft, patch.z_min, patch.z_max);
+            });
         }
         patch.kind         = PatchKind::Volume;
         patch.band         = b;
+        patch.host_level   = per_layer;
         patch.region_id    = 0;
         patch.shells       = int(patch.shell_paths.size());
         patch.shell_height = h;
-        const double top   = (b + 1) * pitch + tolerance;
+        const double top   = per_layer ? sliced.layers()[size_t(b)]->print_z + raft : (b + 1) * pitch + tolerance;
         const auto   it    = std::upper_bound(layer_z.begin(), layer_z.end(), top + EPSILON);
         patch.host_layer   = event_host(cuts, slab, layer_z, it == layer_z.begin() ? 0 : size_t(it - layer_z.begin()) - 1);
         const coord_t dz   = coord_t(scale_(layer_z[patch.host_layer]));
@@ -2158,9 +2194,20 @@ bool build_deform_slice(PrintObject &object, ConformalResult &result, std::strin
         return true;
     }
     std::shared_ptr<const LayerField> source;
-    const bool morph = object.config().nonplanar_mode.value == NonplanarMode::SmoothMorph;
+    const NonplanarMode mode  = object.config().nonplanar_mode.value;
+    const bool          morph = morph_mode(mode);
     std::string morph_limit;
-    if (morph) {
+    if (mode == NonplanarMode::Stress) {
+        std::string note;
+        result.stress = build_stress_field(object, &note);
+        if (!result.stress) {
+            if (why != nullptr)
+                *why = note;
+            return false;
+        }
+        source      = result.stress;
+        morph_limit = std::move(note);
+    } else if (morph) {
         source = build_smooth_morph(object, &morph_limit);
     } else if (object.config().nonplanar_deform.value != NonplanarDeform::On) {
         source = build_layer_source(object, why);
@@ -2172,7 +2219,7 @@ bool build_deform_slice(PrintObject &object, ConformalResult &result, std::strin
         return false;
     if (source)
         slice.field = source;
-    result.layer_source = morph ? "smooth_morph" : object.config().nonplanar_deform.serialize();
+    result.layer_source = morph ? object.config().nonplanar_mode.serialize() : object.config().nonplanar_deform.serialize();
     result.morph_strips = morph && !source->whole_levels();
     apply_deform_slice(object, std::move(slice), result);
     if (why != nullptr)

@@ -24,17 +24,6 @@ export function presetValue(s: State, type: PresetType, key: string, slot = 0): 
   return layers ? valueBelow(layers, 'project') : undefined;
 }
 
-export function settingValue(s: State, type: PresetType, key: string, slot = 0, target: ChangeTarget = {}): ConfigValue | undefined {
-  let value: ConfigValue | undefined = effectiveConfig(s, type, slot)[key];
-  if (type !== 'process') return value;
-  const object = s.objects.find((o) => o.id === target.object);
-  if (!object) return value;
-  value = object.settings[key] ?? value;
-  const volume = object.volumes?.find((v) => v.id === target.volume);
-  value = volume?.settings[key] ?? value;
-  const range = object.ranges?.find((r) => r.id === target.range);
-  return range ? key === 'layer_height' ? range.layer_height : range.settings[key] ?? value : value;
-}
 
 const plateOwns = (edits: Config, plate: { settings: Config } | undefined, key: string) => edits[key] === undefined && plate?.settings[key] !== undefined;
 

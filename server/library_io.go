@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"path"
 	"regexp"
@@ -1175,9 +1176,9 @@ func presetText(p orcaPreset) []byte {
 	return append(b, '\n')
 }
 
-func (s *Server) libraryIORoutes(mux *http.ServeMux) {
+func (s *Server) libraryIORoutes(mux router) {
 	mux.HandleFunc("POST /api/library/import", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadSize)
+		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.live().MaxUploadSize)
 		if err := r.ParseMultipartForm(8 << 20); err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -1189,10 +1190,11 @@ func (s *Server) libraryIORoutes(mux *http.ServeMux) {
 		}
 		defer r.MultipartForm.RemoveAll()
 		var presets []parsedPreset
-		var projects []string
-		var projectData [][]byte
+		var projects []*multipart.FileHeader
+		var projectFiles []multipart.File
 		for _, fh := range r.MultipartForm.File["file"] {
-			if fh.Size > importMaxFile {
+			isProject := strings.HasSuffix(strings.ToLower(fh.Filename), ".3mf")
+			if !isProject && fh.Size > importMaxFile {
 				presets = append(presets, parsedPreset{File: fh.Filename, Name: fh.Filename, Error: fmt.Sprintf("file is larger than %d MB", importMaxFile>>20)})
 				continue
 			}
@@ -1201,15 +1203,16 @@ func (s *Server) libraryIORoutes(mux *http.ServeMux) {
 				presets = append(presets, parsedPreset{File: fh.Filename, Name: fh.Filename, Error: err.Error()})
 				continue
 			}
+			if isProject {
+				defer f.Close()
+				projects = append(projects, fh)
+				projectFiles = append(projectFiles, f)
+				continue
+			}
 			data, err := io.ReadAll(io.LimitReader(f, importMaxFile+1))
 			f.Close()
 			if err != nil {
 				presets = append(presets, parsedPreset{File: fh.Filename, Name: fh.Filename, Error: err.Error()})
-				continue
-			}
-			if strings.HasSuffix(strings.ToLower(fh.Filename), ".3mf") {
-				projects = append(projects, fh.Filename)
-				projectData = append(projectData, data)
 				continue
 			}
 			presets = append(presets, readPresetFiles(fh.Filename, data)...)
@@ -1220,8 +1223,8 @@ func (s *Server) libraryIORoutes(mux *http.ServeMux) {
 			return
 		}
 		decoded := []projectImport{}
-		for i, name := range projects {
-			decoded = append(decoded, s.decodeProject(name, projectData[i], lib))
+		for i, fh := range projects {
+			decoded = append(decoded, s.decodeProject(fh.Filename, projectFiles[i], fh.Size, lib))
 		}
 		writeJSON(w, 200, map[string]any{"rows": s.planImport(presets, lib), "projects": decoded, "revision": lib.Revision})
 	})
@@ -1235,7 +1238,7 @@ func (s *Server) libraryIORoutes(mux *http.ServeMux) {
 			libraryFailure(w, 503, "library_unavailable", "Oops! Couldn't read profiles.", "retry_storage", 0)
 			return
 		}
-		var problems []string
+		problems := []string{}
 		if slices.Contains(remapImportedPrinters(records, lib), true) {
 			problems = append(problems, missingImportProfiles)
 		}
@@ -1510,7 +1513,7 @@ func archiveSettings(read func(string) []byte) []archiveObject {
 			for _, m := range xmlMetadata.FindAllStringSubmatch(own[0], -1) {
 				switch key, value := m[1], xmlText(m[2]); {
 				case key == "name":
-					obj.Name = value
+					obj.Name = singleLine(value)
 				case !objectMeta[key]:
 					obj.Values[key] = value
 				}
@@ -1586,10 +1589,10 @@ func archivePlate(data []byte) []byte {
 	return must(json.Marshal(doc))
 }
 
-func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) projectImport {
+func (s *Server) decodeProject(name string, data io.ReaderAt, size int64, lib *resolve.Library) projectImport {
 	out := projectImport{File: name, Machine: map[string]json.RawMessage{}, Process: map[string]json.RawMessage{}, Slots: []map[string]json.RawMessage{},
 		Objects: []projectObject{}, NotStored: []string{}, Filaments: []projectProfile{}}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	zr, err := zip.NewReader(data, size)
 	if err != nil {
 		out.Error = "couldn't open the 3MF (" + err.Error() + ")"
 		return out
@@ -1652,11 +1655,16 @@ func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) p
 		sort.Strings(out.NotStored)
 		return out
 	}
-	for id, p := range lib.Printers {
-		if p.Live() && p.Nozzles[0].Variant == variant && out.Printer.Library == "" {
-			out.Printer.Library = id
+	out.Printer.Library = firstMatch(lib.Printers, func(p *resolve.Printer) int {
+		switch {
+		case !p.Live() || p.Nozzles[0].Variant != variant:
+			return noMatch
+		case p.Name == printerName:
+			return 0
 		}
-	}
+		return 1
+	})
+	printer := lib.Printers[out.Printer.Library]
 	product := func(catalog map[string]*resolve.Product, names ...string) string {
 		for _, n := range names {
 			id := productID(n)
@@ -1671,31 +1679,49 @@ func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) p
 	}
 	printName := firstText(config["print_settings_id"])
 	out.Print = projectProfile{Name: printName, Product: product(c.Prints, printName, inheritsAt(0))}
-	for id, p := range lib.Processes {
-		if p.Live() && out.Print.Product != "" && p.Product == out.Print.Product && out.Print.Library == "" {
-			out.Print.Library = id
+	out.Print.Library = firstMatch(lib.Processes, func(p *resolve.Process) int {
+		switch {
+		case !p.Live():
+			return noMatch
+		case p.Name == printName:
+			return 0
+		case out.Print.Product == "" || p.Product != out.Print.Product:
+			return noMatch
+		case printer != nil && p.ID == printer.Process:
+			return 1
+		case p.Name == p.Product:
+			return 2
 		}
+		return 3
+	})
+	if p := lib.Processes[out.Print.Library]; p != nil && out.Print.Product == "" {
+		out.Print.Product = p.Product
 	}
-	var slotsOf *resolve.Printer
-	if out.Printer.Library != "" {
-		slotsOf = lib.Printers[out.Printer.Library]
-	}
-	filamentIDs := make([]string, 0, len(lib.Filaments))
-	for id := range lib.Filaments {
-		filamentIDs = append(filamentIDs, id)
-	}
-	sort.Strings(filamentIDs)
 	for i, n := range listText(config["filament_settings_id"]) {
 		f := projectProfile{Name: n, Product: product(c.Filaments, n, inheritsAt(1+i))}
-		if f.Product != "" && slotsOf != nil && i < len(slotsOf.Slots) {
-			if r := lib.Filament(slotsOf.Slots[i].Filament); r != nil && r.Live() && r.Product == f.Product {
-				f.Library = r.ID
-			}
+		var loaded *resolve.Filament
+		if printer != nil && i < len(printer.Slots) {
+			loaded = lib.Filament(printer.Slots[i].Filament)
 		}
-		for _, id := range filamentIDs {
-			if r := lib.Filaments[id]; f.Library == "" && f.Product != "" && r.Live() && r.Product == f.Product {
-				f.Library = id
+		f.Library = firstMatch(lib.Filaments, func(r *resolve.Filament) int {
+			rank := noMatch
+			switch {
+			case !r.Live():
+				return noMatch
+			case r.Name == n || r.ID == n:
+				rank = 0
+			case f.Product != "" && r.Product == f.Product:
+				rank = 2
+			default:
+				return noMatch
 			}
+			if r != loaded {
+				rank++
+			}
+			return rank
+		})
+		if r := lib.Filaments[f.Library]; r != nil && f.Product == "" {
+			f.Product = r.Product
 		}
 		out.Filaments = append(out.Filaments, f)
 	}
@@ -1724,8 +1750,7 @@ func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) p
 		}
 		return nil
 	})
-	text := func(_ string, v json.RawMessage) string { return valueText(v) }
-	model, _ := variantOf(c, variant)
+	model, nozzle := variantOf(c, variant)
 	machineKeys, printKeys, filamentKeys := c.PrinterSettings(model.ID), c.PrintSettings(), c.FilamentSettings()
 	slotBelow := make([]map[string]json.RawMessage, len(out.Filaments))
 	for i, f := range out.Filaments {
@@ -1739,6 +1764,7 @@ func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) p
 			return nil
 		})
 	}
+	selfIndex := listText(config["filament_self_index"])
 	hardware := map[string]bool{}
 	for _, k := range resolve.HardwareKeys {
 		hardware[k] = true
@@ -1749,25 +1775,39 @@ func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) p
 		case k == "curr_bed_type":
 			out.BedType = firstText(v)
 		case hardware[k]:
-			if text(k, v) != text(k, machineBelow[k]) {
+			if !sameProjectValue(k, v, machineBelow[k]) {
 				out.NotStored = append(out.NotStored, fmt.Sprintf("%s %s (the printer's nozzles are set on the printer)", k, firstText(v)))
 			}
 		case slices.Contains(resolve.ColourKeys, k):
 		case filamentKeys[k] && !machineKeys[k]:
-			for i, value := range listText(v) {
-				if i >= len(out.Slots) {
-					break
+			values := listText(v)
+			for i := range out.Slots {
+				at := i
+				if len(values) == len(selfIndex) {
+					at = slices.Index(selfIndex, strconv.Itoa(i+1))
 				}
-				if belowValues := listText(slotBelow[i][k]); len(belowValues) == 0 || belowValues[0] != value {
+				if at < 0 || at >= len(values) {
+					continue
+				}
+				value := values[at]
+				if belowValues := listText(slotBelow[i][k]); len(belowValues) == 0 || unixLines(belowValues[0]) != unixLines(value) {
 					out.Slots[i][k] = must(json.Marshal([]string{value}))
 				}
 			}
+		case machineKeys[k] && resolve.HiddenSetting(k):
+			preset, ok := nozzle.Values[k]
+			if !ok {
+				preset = model.Base[k]
+			}
+			if valueText(v) != preset {
+				out.NotStored = append(out.NotStored, k+" (the printer's connection is set on the printer)")
+			}
 		case machineKeys[k]:
-			if text(k, v) != text(k, machineBelow[k]) {
+			if !sameProjectValue(k, v, machineBelow[k]) {
 				out.Machine[k] = v
 			}
 		case printKeys[k]:
-			if text(k, v) != text(k, printBelow[k]) {
+			if !sameProjectValue(k, v, printBelow[k]) {
 				out.Process[k] = v
 			}
 		default:
@@ -1777,6 +1817,26 @@ func (s *Server) decodeProject(name string, data []byte, lib *resolve.Library) p
 	decodeObjects()
 	sort.Strings(out.NotStored)
 	return out
+}
+
+const noMatch = -1
+
+func firstMatch[T any](records map[string]T, rank func(T) int) string {
+	best, bestRank := "", noMatch
+	for id, record := range records {
+		r := rank(record)
+		if r != noMatch && (bestRank == noMatch || r < bestRank || r == bestRank && id < best) {
+			best, bestRank = id, r
+		}
+	}
+	return best
+}
+
+func unixLines(text string) string { return strings.ReplaceAll(text, "\r\n", "\n") }
+
+func sameProjectValue(key string, value, below json.RawMessage) bool {
+	a, b := unixLines(valueText(value)), unixLines(valueText(below))
+	return a == b || resolve.OptionKind(key) == "string" && a == unixLines(resolve.NativeText(b))
 }
 
 func sameRecordJSON(a, b json.RawMessage) bool {

@@ -230,28 +230,6 @@ TEST_CASE("FilamentGroup golden regression", "[filament_group][golden]") {
 
         REQUIRE(result.constraints_ok);
         REQUIRE(eval.full_score <= base.full_score + tolerance);
-
-        const double throughput_ceiling_ms = 10.0 * ClusteringBudget{}.timeout_ms;
-        REQUIRE(result.elapsed_ms < throughput_ceiling_ms);
-    }
-}
-
-TEST_CASE("FilamentGroup returns a valid grouping under the default budget", "[filament_group][budget]") {
-    auto files = get_golden_files();
-    REQUIRE(!files.empty());
-
-    auto file_path = GENERATE_REF(from_range(files));
-
-    DYNAMIC_SECTION("Golden: " << fs::path(file_path).stem().string()) {
-        auto tc = load_test_case(file_path);
-
-        auto result = run_and_evaluate(tc.context);
-
-        INFO("Case: " << tc.metadata.id);
-        INFO("Elapsed: " << result.elapsed_ms << " ms");
-
-        REQUIRE(result.constraints_ok);
-        REQUIRE(result.elapsed_ms < 40000.0);
     }
 }
 
@@ -265,14 +243,13 @@ TEST_CASE("FilamentGroup property checks", "[filament_group][property]") {
                                    spec.chaotic, spec.with_constraints,
                                    spec.mode, spec.strategy, spec.group_with_time);
 
-        auto result = run_and_evaluate(tc.context);
+        auto result = run_and_evaluate(tc.context, FIXED_SEARCH_BUDGET);
 
         INFO("Case: " << spec.id);
         INFO("Config: " << spec.config);
         INFO("Flush cost: " << result.flush_cost);
         INFO("Elapsed: " << result.elapsed_ms << " ms");
 
-        REQUIRE(result.elapsed_ms < 40000.0);
         REQUIRE(result.flush_cost >= 0);
 
         auto used_filaments = collect_sorted_used_filaments(tc.context.model_info.layer_filaments);

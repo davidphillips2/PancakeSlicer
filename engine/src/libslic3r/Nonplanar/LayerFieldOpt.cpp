@@ -59,8 +59,10 @@ double StackLayerField::level_z(int k, double u, double v) const
 {
     const int    ix = std::clamp(int(std::floor(u)), 0, m_nx - 2), iy = std::clamp(int(std::floor(v)), 0, m_ny - 2);
     const double tx = std::clamp(u - ix, 0., 1.), ty = std::clamp(v - iy, 0., 1.);
-    return (1. - ty) * ((1. - tx) * node(ix, iy, k) + tx * node(ix + 1, iy, k)) +
-           ty * ((1. - tx) * node(ix, iy + 1, k) + tx * node(ix + 1, iy + 1, k));
+    const float *p  = m_z.data() + (size_t(k) * m_ny + size_t(iy)) * size_t(m_nx) + size_t(ix);
+    const double one_tx = 1. - tx;
+    return (1. - ty) * (one_tx * p[0] + tx * p[1]) +
+           ty * (one_tx * p[m_nx] + tx * p[m_nx + 1]);
 }
 
 double StackLayerField::z_at(const Vec2d &xy, double s) const
@@ -70,12 +72,21 @@ double StackLayerField::z_at(const Vec2d &xy, double s) const
     if (s <= 0.)
         return s;
     const double u = (xy.x() - m_origin.x()) / m_pitch, v = (xy.y() - m_origin.y()) / m_pitch;
+    const int    ix = std::clamp(int(std::floor(u)), 0, m_nx - 2), iy = std::clamp(int(std::floor(v)), 0, m_ny - 2);
+    const double tx = std::clamp(u - ix, 0., 1.), ty = std::clamp(v - iy, 0., 1.);
+    const double one_tx = 1. - tx, one_ty = 1. - ty;
+    const size_t plane = size_t(m_nx) * size_t(m_ny);
+    const float *base = m_z.data() + size_t(iy) * size_t(m_nx) + size_t(ix);
+    auto at_k = [&](int k) {
+        const float *p = base + size_t(k) * plane;
+        return one_ty * (one_tx * p[0] + tx * p[1]) + ty * (one_tx * p[m_nx] + tx * p[m_nx + 1]);
+    };
     const double ks = s / m_ds;
     if (ks >= m_nk - 1)
-        return level_z(m_nk - 1, u, v) + (s - this->top_level());
+        return at_k(m_nk - 1) + (s - this->top_level());
     const int    k = int(std::floor(ks));
     const double f = ks - k;
-    return (1. - f) * level_z(k, u, v) + f * level_z(k + 1, u, v);
+    return (1. - f) * at_k(k) + f * at_k(k + 1);
 }
 
 double StackLayerField::phi(const Vec3d &p) const
@@ -83,16 +94,26 @@ double StackLayerField::phi(const Vec3d &p) const
     if (this->empty() || p.z() <= 0.)
         return p.z();
     const double u = (p.x() - m_origin.x()) / m_pitch, v = (p.y() - m_origin.y()) / m_pitch;
-    const double ztop = level_z(m_nk - 1, u, v);
+    const int    ix = std::clamp(int(std::floor(u)), 0, m_nx - 2), iy = std::clamp(int(std::floor(v)), 0, m_ny - 2);
+    const double tx = std::clamp(u - ix, 0., 1.), ty = std::clamp(v - iy, 0., 1.);
+    const double one_tx = 1. - tx, one_ty = 1. - ty;
+    const size_t plane = size_t(m_nx) * size_t(m_ny);
+    const float *base = m_z.data() + size_t(iy) * size_t(m_nx) + size_t(ix);
+    auto at_k = [&](int k) {
+        const float *q = base + size_t(k) * plane;
+        return one_ty * (one_tx * q[0] + tx * q[1]) + ty * (one_tx * q[m_nx] + tx * q[m_nx + 1]);
+    };
+    const double ztop = at_k(m_nk - 1);
     if (p.z() >= ztop)
         return this->top_level() + (p.z() - ztop);
     int lo = 0, hi = m_nk - 1;
+    double zlo = at_k(0), zhi = ztop;
     while (hi - lo > 1) {
         const int mid = (lo + hi) / 2;
-        (level_z(mid, u, v) <= p.z() ? lo : hi) = mid;
+        const double zm = at_k(mid);
+        if (zm <= p.z()) { lo = mid; zlo = zm; } else { hi = mid; zhi = zm; }
     }
-    const double z0 = level_z(lo, u, v), z1 = level_z(hi, u, v);
-    const double f  = z1 > z0 ? std::clamp((p.z() - z0) / (z1 - z0), 0., 1.) : 0.;
+    const double f = zhi > zlo ? std::clamp((p.z() - zlo) / (zhi - zlo), 0., 1.) : 0.;
     return (lo + f) * m_ds;
 }
 

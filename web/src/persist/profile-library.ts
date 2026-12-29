@@ -2,7 +2,6 @@ import { appUrl } from '../app-url';
 import { mutation, responseError } from '../api/access';
 import { LIBRARY_SCHEMA, type LibraryRecords } from '../profiles/records';
 import { setState, type State } from '../state/store';
-
 export interface LibraryProblem { code: string; message: string }
 export interface LibraryHealth { problems: Record<string, LibraryProblem>; notices: LibraryProblem[] }
 interface LibraryAnswer { document: LibraryRecords; problems: Record<string, LibraryProblem>; notices: LibraryProblem[] }
@@ -25,9 +24,10 @@ export function recordProblems(s: Pick<State, 'libraryHealth' | 'records'>, kind
   return out.filter((t): t is string => !!t);
 }
 
+const healthOf = (answer: LibraryAnswer): LibraryHealth => ({ problems: answer.problems ?? {}, notices: answer.notices ?? [] });
 function adopted(answer: LibraryAnswer): LibraryRecords {
   const doc = checked(answer.document);
-  setState({ libraryHealth: { problems: answer.problems ?? {}, notices: answer.notices ?? [] } });
+  setState({ libraryHealth: healthOf(answer) });
   return doc;
 }
 

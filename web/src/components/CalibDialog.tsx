@@ -1,7 +1,8 @@
 import { Check } from './Check';
 import { useState } from 'react';
 import { newProject, slice } from '../actions';
-import { effectiveConfig, getState, setState, toast, type CalibMenu } from '../state/store';
+import { effectiveConfig, getState, setState, toast, useStore, type CalibMenu } from '../state/store';
+import { calibrationRuns } from '../calibration-result';
 import { Dropdown } from './Dropdown';
 import { Modal, ModalBody, ModalFooter, ModalTitle } from './Modal';
 
@@ -188,6 +189,7 @@ export default function CalibDialog({ which }: { which: Exclude<CalibMenu, 'nonp
   const p = printer();
   const c = withShapers(CALIBS[which], p.flavor);
   const [v, setV] = useState<Values>(() => c.defaults(p));
+  const saved = useStore((s) => calibrationRuns(s).find((run) => run.test === which)?.test);
   const close = () => setState({ calibDialog: null });
   const ok = async () => {
     const result = c.run(v, p);
@@ -217,6 +219,7 @@ export default function CalibDialog({ which }: { which: Exclude<CalibMenu, 'nonp
           {c.note && <p className="flush-note">{c.note}</p>}
         </ModalBody>
         <ModalFooter lead={<a className="link" href={`https://www.orcaslicer.com/wiki/${c.wiki}`} target="_blank" rel="noreferrer">Guide</a>}>
+          {saved && <button type="button" className="btn" onClick={() => setState({ calibDialog: `save:${saved}` })}>Save result</button>}
           <button type="button" className="btn" onClick={close}>Cancel</button>
           <button type="submit" className="btn-primary">Create test</button>
         </ModalFooter>

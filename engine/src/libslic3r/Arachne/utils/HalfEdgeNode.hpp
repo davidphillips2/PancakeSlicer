@@ -23,9 +23,8 @@ public:
     node_data_t data;
     Point p;
     edge_t* incident_edge = nullptr;
-    HalfEdgeNode(node_data_t data, Point p)
-    : data(data)
-    , p(p)
+    explicit HalfEdgeNode(const Point& p)
+    : p(p)
     {}
 
     bool operator==(const node_t& other)

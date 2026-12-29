@@ -30,7 +30,7 @@ class STHalfEdge : public HalfEdge<SkeletalTrapezoidationJoint, SkeletalTrapezoi
     using edge_t = STHalfEdge;
     using node_t = STHalfEdgeNode;
 public:
-    STHalfEdge(SkeletalTrapezoidationEdge data);
+    explicit STHalfEdge(SkeletalTrapezoidationEdge::EdgeType type = SkeletalTrapezoidationEdge::EdgeType::NORMAL) : HalfEdge(type) {}
 
     bool canGoUp(bool strict = false) const;
 
@@ -38,9 +38,7 @@ public:
 
     std::optional<coord_t> distToGoUp() const;
 
-    STHalfEdge* getNextUnconnected();
-
-    bool collapsed = false;
+    bool removed() const { return data.collapsed; }
 };
 
 class STHalfEdgeNode : public HalfEdgeNode<SkeletalTrapezoidationJoint, SkeletalTrapezoidationEdge, STHalfEdgeNode, STHalfEdge>
@@ -48,7 +46,7 @@ class STHalfEdgeNode : public HalfEdgeNode<SkeletalTrapezoidationJoint, Skeletal
     using edge_t = STHalfEdge;
     using node_t = STHalfEdgeNode;
 public:
-    STHalfEdgeNode(SkeletalTrapezoidationJoint data, Point p);
+    explicit STHalfEdgeNode(const Point &p) : HalfEdgeNode(p) {}
 
     bool quad_start_seen = false;
     bool collapsed = false;
@@ -58,6 +56,8 @@ public:
     bool isCentral() const;
 
     bool isLocalMaximum(bool strict = false) const;
+
+    bool removed() const { return collapsed; }
 };
 
 class SkeletalTrapezoidationGraph: public HalfEdgeGraph<SkeletalTrapezoidationJoint, SkeletalTrapezoidationEdge, STHalfEdgeNode, STHalfEdge>

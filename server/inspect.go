@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -222,6 +223,8 @@ type grid struct {
 	nx, ny          int
 	cur, prev       []uint8
 	curIdx, prevIdx []int32
+	reached         []float32
+	reach           float64
 }
 
 func newGrid(b box) *grid {
@@ -232,6 +235,7 @@ func newGrid(b box) *grid {
 	}
 	g.nx, g.ny = int(w/g.cell)+2, int(h/g.cell)+2
 	g.cur, g.prev = make([]uint8, g.nx*g.ny), make([]uint8, g.nx*g.ny)
+	g.reached = make([]float32, g.nx*g.ny)
 	return g
 }
 
@@ -247,10 +251,11 @@ func (g *grid) stamp(cx, cy int, bit uint8) {
 	g.cur[i] |= bit
 }
 
-func (g *grid) supported(cx, cy int) bool {
+func (g *grid) supported(cx, cy int, z float64) bool {
 	for dy := -1; dy <= 1; dy++ {
 		for dx := -1; dx <= 1; dx++ {
-			if g.prev[(cy+dy)*g.nx+cx+dx]&3 != 0 {
+			i := (cy+dy)*g.nx + cx + dx
+			if g.prev[i]&3 != 0 || g.reached[i] > 0 && z-float64(g.reached[i]) <= g.reach {
 				return true
 			}
 		}
@@ -258,7 +263,12 @@ func (g *grid) supported(cx, cy int) bool {
 	return false
 }
 
-func (g *grid) advance() {
+func (g *grid) advance(z float64) {
+	for _, i := range g.curIdx {
+		if g.cur[i]&3 != 0 {
+			g.reached[i] = float32(z)
+		}
+	}
 	for _, i := range g.prevIdx {
 		g.prev[i] = 0
 	}
@@ -316,7 +326,7 @@ func (a *analysis) floatingIslands(g *grid, layer int, z float64) []hotspot {
 			x, y := i%g.nx, i/g.nx
 			cells++
 			b.add(g.x0+float64(x)*g.cell, g.y0+float64(y)*g.cell, z)
-			if !held && x > 0 && y > 0 && x < g.nx-1 && y < g.ny-1 && g.supported(x, y) {
+			if !held && x > 0 && y > 0 && x < g.nx-1 && y < g.ny-1 && g.supported(x, y, z) {
 				held = true
 			}
 			for dy := -1; dy <= 1; dy++ {
@@ -383,6 +393,10 @@ type analysis struct {
 	p50, p90                                     float64
 	minClearance                                 float64
 	firstTemp, lastTemp                          float32
+	features                                     map[uint8]*featureTotals
+	travel                                       featureTotals
+	wallWidths                                   map[int]float64
+	thinnest                                     float64
 }
 
 func analyze(st *moveStream) *analysis {
@@ -420,10 +434,15 @@ func analyze(st *moveStream) *analysis {
 	}
 	sort.Ints(a.nozzles)
 	steps := make([]float64, 0, len(st.layers))
-	for k := 1; k < len(st.layers); k++ {
-		if d := float64(st.layers[k].z - st.layers[k-1].z); d > 0.001 {
+	below := float32(0)
+	for _, l := range st.layers {
+		if !slices.ContainsFunc(st.moves[l.first:l.end], func(m move) bool { return m.typ == mvExtrude && isPart(m.role) }) {
+			continue
+		}
+		if d := float64(l.z - below); below > 0 && d > 0.001 {
 			steps = append(steps, d)
 		}
+		below = l.z
 	}
 	if len(steps) > 0 {
 		sort.Float64s(steps)
@@ -441,8 +460,11 @@ func analyze(st *moveStream) *analysis {
 	if !all.valid() {
 		return a
 	}
-	a.scanLayers(st, newGrid(all))
+	g := newGrid(all)
+	g.reach = a.layerHeight + 0.35
+	a.scanLayers(st, g)
 	a.scanTops(st)
+	a.scanFeatures(st)
 	return a
 }
 
@@ -499,7 +521,7 @@ func (a *analysis) scanLayers(st *moveStream, g *grid) {
 				t := float64(k) / float64(n)
 				cx, cy := g.at(float64(p.x)+dx*t, float64(p.y)+dy*t)
 				g.stamp(cx, cy, bit)
-				if m.role == roleOver && li > 0 && !g.supported(cx, cy) {
+				if m.role == roleOver && li > 0 && !g.supported(cx, cy, z) {
 					unsupported++
 				}
 			}
@@ -522,7 +544,7 @@ func (a *analysis) scanLayers(st *moveStream, g *grid) {
 		if bridgeMax >= 10 && bridge.valid() {
 			bridges = append(bridges, newHotspot("long_bridge", li+1, z, bridge, bridgeArea, bridgeMax, grade(bridgeMax, 20, 40)))
 		}
-		g.advance()
+		g.advance(z)
 	}
 	for _, band := range bands {
 		if band.area >= 4 {
@@ -544,6 +566,7 @@ type inspectSummary struct {
 	TimeS       float64  `json:"time_s"`
 	FilamentG   float64  `json:"filament_g"`
 	FilamentMM  float64  `json:"filament_mm"`
+	Cost        *float64 `json:"filament_cost,omitempty" doc:"From the filament price in the profile"`
 	Layers      int      `json:"layer_count"`
 	LayerHeight float64  `json:"layer_height_mm"`
 	BBoxPart    *bounds  `json:"bbox_part_mm"`
@@ -591,6 +614,16 @@ type SliceInspect struct {
 	Hotspots     []hotspot        `json:"hotspots"`
 	Nonplanar    inspectNonplanar `json:"nonplanar"`
 	Warnings     []string         `json:"warnings"`
+
+	Checks    []inspectCheck    `json:"checks"`
+	Filaments []inspectFilament `json:"filaments"`
+	Features  []inspectFeature  `json:"features"`
+	Travel    inspectTravel     `json:"travel"`
+	Support   inspectSupport    `json:"support"`
+	Walls     inspectWalls      `json:"walls"`
+	Bed       *inspectBed       `json:"bed_fit,omitempty"`
+	Settings  map[string]string `json:"settings"`
+	Gcode     *gcodeExcerpt     `json:"gcode,omitempty" doc:"Only with search, layer or line"`
 }
 
 type inspectRecord struct {
@@ -634,18 +667,14 @@ func recordNumber(v any) (float64, bool) {
 }
 
 func gcodeConfig(path string) map[string]string {
-	f, err := os.Open(path)
+	f, err := openStored(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil
-	}
-	tail := min(st.Size(), 1<<20)
+	tail := min(f.Size(), 1<<20)
 	buf := make([]byte, tail)
-	if _, err := f.ReadAt(buf, st.Size()-tail); err != nil && err != io.EOF {
+	if _, err := f.ReadAt(buf, f.Size()-tail); err != nil && err != io.EOF {
 		return nil
 	}
 	config := map[string]string{}
@@ -822,34 +851,14 @@ func buildInspect(j *Job, st *moveStream, a *analysis) *SliceInspect {
 			out.Warnings = append(out.Warnings, w[:min(len(w), 240)])
 		}
 	}
+	out.deepen(j, a, config)
 	return out
 }
 
-func (s *Server) inspectRoutes(mux *http.ServeMux) {
+func (s *Server) inspectRoutes(mux router) {
 	mux.HandleFunc("GET /api/jobs/{id}/inspect", s.inspectSlice)
 	mux.HandleFunc("GET /api/jobs/{id}/compare", s.compareSlices)
 	mux.HandleFunc("GET /api/jobs/{id}/render", s.renderSlice)
-}
-
-func failInspect(w http.ResponseWriter, err error) {
-	if errors.Is(err, errNoMoves) {
-		fail(w, 404, "toolpath_preview_data_isnt")
-		return
-	}
-	fail(w, 500, "http_internal", err.Error())
-}
-
-func (s *Server) inspectSlice(w http.ResponseWriter, r *http.Request) {
-	j := s.job(w, r)
-	if j == nil {
-		return
-	}
-	report, err := s.inspectJob(j)
-	if err != nil {
-		failInspect(w, err)
-		return
-	}
-	writeJSON(w, 200, report)
 }
 
 func (s *Server) otherJob(w http.ResponseWriter, r *http.Request, id string) *Job {
@@ -876,44 +885,3 @@ func pair(a, b *float64) delta {
 }
 
 func val(v float64) *float64 { return rnd(v) }
-
-type SliceCompare struct {
-	A      string           `json:"a"`
-	B      string           `json:"b"`
-	Deltas map[string]delta `json:"deltas"`
-}
-
-func (s *Server) compareSlices(w http.ResponseWriter, r *http.Request) {
-	j := s.job(w, r)
-	if j == nil {
-		return
-	}
-	to := r.URL.Query().Get("to")
-	if to == "" {
-		fail(w, 400, "http_invalid", "Pass to=<slice id> to compare against.")
-		return
-	}
-	other := s.otherJob(w, r, to)
-	if other == nil {
-		return
-	}
-	a, err := s.inspectJob(j)
-	if err != nil {
-		failInspect(w, err)
-		return
-	}
-	b, err := s.inspectJob(other)
-	if err != nil {
-		failInspect(w, err)
-		return
-	}
-	writeJSON(w, 200, SliceCompare{A: j.ID, B: other.ID, Deltas: map[string]delta{
-		"time_s":              pair(val(a.Summary.TimeS), val(b.Summary.TimeS)),
-		"filament_g":          pair(val(a.Summary.FilamentG), val(b.Summary.FilamentG)),
-		"layer_count":         pair(val(float64(a.Summary.Layers)), val(float64(b.Summary.Layers))),
-		"max_flow":            pair(val(a.Envelope.MaxFlow), val(b.Envelope.MaxFlow)),
-		"hotspot_count":       pair(val(float64(a.HotspotCount)), val(float64(b.HotspotCount))),
-		"curved_top_area_mm2": pair(a.Nonplanar.Curved, b.Nonplanar.Curved),
-		"min_clearance_mm":    pair(a.Nonplanar.Clearance, b.Nonplanar.Clearance),
-	}})
-}

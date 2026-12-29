@@ -333,7 +333,7 @@ func sliceJob(j *Job) bool {
 	return j.State() == StateDone && !r.SupportFins && !r.Orient && !r.Explode && r.Cut == "" && r.MeshOp == "" && !r.Arrange && !r.WipeTower && !overlayOutput(r.Output)
 }
 
-func (s *Server) versionRoutes(mux *http.ServeMux) {
+func (s *Server) versionRoutes(mux router) {
 	st := s.workspace
 	project := func(w http.ResponseWriter, r *http.Request, fn func(d *workspaceData, id string)) {
 		st.locked(w, func(d *workspaceData) {
@@ -393,7 +393,7 @@ func (s *Server) versionRoutes(mux *http.ServeMux) {
 			etag := fmt.Sprintf(`"%s.%d"`, v.Record, len(d.Migrations))
 			w.Header().Set("Cache-Control", "private, no-cache")
 			w.Header().Set("ETag", etag)
-			if r.Header.Get("If-None-Match") == etag {
+			if etagMatches(r, etag) {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
@@ -419,6 +419,34 @@ func (s *Server) versionRoutes(mux *http.ServeMux) {
 			}
 			writeJSON(w, 200, map[string]any{"meta": map[string]json.RawMessage{"thumbnail": rec.Meta.Thumbnail}, "doc": doc})
 		})
+	})
+	mux.HandleFunc("GET /api/versions/{id}/{v}/layers", func(w http.ResponseWriter, r *http.Request) {
+		dir := ""
+		version(w, r, func(_ *workspaceData, id string, _ *versionIndex, v *projectVersion) {
+			if v.Slice == nil {
+				workspaceFailure(w, 404, "slice_missing", "This version hasn't been sliced yet!", "slice_again", 0)
+				return
+			}
+			dir = filepath.Join(st.versionDir(id), "slices", v.Slice.Key)
+		})
+		if dir == "" {
+			return
+		}
+		moves, err := readMoveStream(movesFile(&Job{Dir: dir}))
+		if err != nil {
+			workspaceFailure(w, 503, "slice_unavailable", "Oops! Couldn't open the saved slice.", "slice_again", 0)
+			return
+		}
+		tops := []float64{}
+		for _, l := range moves.layers {
+			z := r2(float64(l.z))
+			if len(tops) > 0 && z < tops[len(tops)-1] {
+				tops = []float64{}
+				break
+			}
+			tops = append(tops, z)
+		}
+		writeJSON(w, 200, versionLayers{Tops: tops})
 	})
 	mux.HandleFunc("POST /api/versions/{id}/seal", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -480,7 +508,7 @@ func (s *Server) versionRoutes(mux *http.ServeMux) {
 			err = errors.Join(copyKeptSlice(j.Dir, pending), atomicJobFile(filepath.Join(pending, "record.json"), view.Slice), atomicJobFile(filepath.Join(pending, "request.json"), request))
 			if err == nil {
 				staged := &Job{Dir: pending, Request: view.Request}
-				_, err = os.Stat(staged.OutputPath(view.Request.Output))
+				_, err = storedSize(staged.OutputPath(view.Request.Output))
 			}
 		}
 		stageErr := err

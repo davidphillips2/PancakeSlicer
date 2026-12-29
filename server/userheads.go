@@ -73,6 +73,7 @@ func (s *Server) saveUserHead(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "userheads_internal", err.Error())
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
 	w.Write(b)
 }
 

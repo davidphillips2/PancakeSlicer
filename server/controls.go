@@ -49,10 +49,15 @@ type tokenBucket struct {
 	at     time.Time
 }
 
-func (m *JobManager) admitLocked(client string) error {
+func (m *JobManager) admitLocked(client string, background bool) error {
+	reserve := 0
+	if background {
+		reserve = 1
+	}
 	if m.closing {
 		return &admissionError{503, "service is shutting down", 1}
 	}
+	cfg := m.cfg.live()
 	if m.cfg.SubmitRate > 0 {
 		now := time.Now()
 		b, ok := m.buckets[client]
@@ -61,14 +66,14 @@ func (m *JobManager) admitLocked(client string) error {
 		}
 		b.tokens = math.Min(float64(m.cfg.SubmitBurst), b.tokens+now.Sub(b.at).Seconds()*m.cfg.SubmitRate)
 		b.at = now
-		if b.tokens < 1 {
+		if b.tokens < float64(1+reserve) {
 			m.buckets[client] = b
-			return &admissionError{429, "submission rate exceeded", int(math.Min(86400, math.Max(1, math.Ceil((1-b.tokens)/m.cfg.SubmitRate))))}
+			return &admissionError{429, "submission rate exceeded", int(math.Min(86400, math.Max(1, math.Ceil((float64(1+reserve)-b.tokens)/m.cfg.SubmitRate))))}
 		}
 		b.tokens--
 		m.buckets[client] = b
 	}
-	if m.cfg.MaxClientJobs > 0 || m.cfg.MaxQueue >= 0 {
+	if m.cfg.MaxClientJobs > 0 || cfg.MaxQueue >= 0 {
 		active, own := len(m.uploads), 0
 		for _, j := range m.uploads {
 			if j.Client == client {
@@ -76,17 +81,17 @@ func (m *JobManager) admitLocked(client string) error {
 			}
 		}
 		for _, j := range m.jobs {
-			if !j.State().Finished() {
+			if !j.State().Finished() && (background || !j.speculative()) {
 				active++
 				if j.Client == client {
 					own++
 				}
 			}
 		}
-		if m.cfg.MaxClientJobs > 0 && own >= m.cfg.MaxClientJobs {
+		if m.cfg.MaxClientJobs > 0 && own+reserve >= m.cfg.MaxClientJobs {
 			return &admissionError{429, "client active-job limit reached", 1}
 		}
-		if m.cfg.MaxQueue >= 0 && active >= m.cfg.MaxJobs && active-m.cfg.MaxJobs >= m.cfg.MaxQueue {
+		if cfg.MaxQueue >= 0 && active >= cfg.MaxJobs && active-cfg.MaxJobs+reserve >= cfg.MaxQueue {
 			return &admissionError{503, "job queue is full", 1}
 		}
 	}
@@ -123,8 +128,35 @@ func directoryBytes(dir string) (int64, error) {
 	return size, err
 }
 
+func (m *JobManager) finishedLocked() []*Job {
+	ended := map[*Job]time.Time{}
+	var finished []*Job
+	for _, j := range m.jobs {
+		j.mu.Lock()
+		if j.state.Finished() {
+			finished, ended[j] = append(finished, j), j.finished
+		}
+		j.mu.Unlock()
+	}
+	sort.Slice(finished, func(i, k int) bool { return ended[finished[i]].Before(ended[finished[k]]) })
+	return finished
+}
+
 func (m *JobManager) quotaLocked() error {
-	if m.closing || m.cfg.DiskQuota == 0 {
+	cfg := m.cfg.live()
+	if m.closing || cfg.DiskQuota == 0 && cfg.MaxSavedJobs == 0 {
+		return nil
+	}
+	finished := m.finishedLocked()
+	if cfg.MaxSavedJobs > 0 {
+		for len(finished) > cfg.MaxSavedJobs {
+			if err := m.removeLocked(finished[0]); err != nil {
+				return err
+			}
+			finished = finished[1:]
+		}
+	}
+	if cfg.DiskQuota == 0 {
 		return nil
 	}
 	entries, err := os.ReadDir(m.cfg.JobRoot)
@@ -134,7 +166,7 @@ func (m *JobManager) quotaLocked() error {
 	var total int64
 	sizes := map[string]int64{}
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || !jobIDPattern.MatchString(entry.Name()) {
 			continue
 		}
 		size, err := directoryBytes(filepath.Join(m.cfg.JobRoot, entry.Name()))
@@ -144,23 +176,8 @@ func (m *JobManager) quotaLocked() error {
 		sizes[entry.Name()] = size
 		total += size
 	}
-	var finished []*Job
-	for _, j := range m.jobs {
-		if j.State().Finished() {
-			finished = append(finished, j)
-		}
-	}
-	sort.Slice(finished, func(i, k int) bool {
-		finished[i].mu.Lock()
-		a := finished[i].finished
-		finished[i].mu.Unlock()
-		finished[k].mu.Lock()
-		b := finished[k].finished
-		finished[k].mu.Unlock()
-		return a.Before(b)
-	})
 	for _, j := range finished {
-		if total <= m.cfg.DiskQuota {
+		if total <= cfg.DiskQuota {
 			break
 		}
 		if err := m.removeLocked(j); err != nil {
@@ -168,7 +185,7 @@ func (m *JobManager) quotaLocked() error {
 		}
 		total -= sizes[j.ID]
 	}
-	if total > m.cfg.DiskQuota {
+	if total > cfg.DiskQuota {
 		return &admissionError{507, "job disk quota exceeded", 0}
 	}
 	return nil
@@ -197,6 +214,11 @@ func (m *JobManager) completed(j *Job) {
 			}
 		}
 		j.mu.Unlock()
+	}
+	if j.State() == StateCancelled && j.speculative() && m.jobs[j.ID] == j {
+		if err := m.removeLocked(j); err != nil {
+			log.Printf("remove speculative job %s: %v", j.ID, err)
+		}
 	}
 	if err := m.quotaLocked(); err != nil {
 		logError("job quota: %v", err)
@@ -240,8 +262,8 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "orca_slice_duration_seconds_bucket{le=\"+Inf\"} %d\norca_slice_duration_seconds_sum %g\norca_slice_duration_seconds_count %d\n", m.durationCount, m.durationSum, m.durationCount)
 }
 
-func (s *Server) trusted(ip netip.Addr) bool {
-	for _, prefix := range s.cfg.TrustedProxies {
+func (c *Config) trusts(ip netip.Addr) bool {
+	for _, prefix := range c.TrustedProxies {
 		if prefix.Contains(ip) {
 			return true
 		}
@@ -258,8 +280,8 @@ func (s *Server) clientIP(r *http.Request) string {
 		return host
 	}
 	peer = peer.Unmap()
-	socketPeer := peer
-	if !s.trusted(peer) {
+	socketPeer, cfg := peer, s.cfg.live()
+	if !cfg.trusts(peer) {
 		return peer.String()
 	}
 	chain := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
@@ -269,7 +291,7 @@ func (s *Server) clientIP(r *http.Request) string {
 			return socketPeer.String()
 		}
 		peer = ip.Unmap()
-		if !s.trusted(peer) {
+		if !cfg.trusts(peer) {
 			break
 		}
 	}
@@ -344,12 +366,13 @@ func logFailure(r *http.Request, recorder *requestWriter) {
 func (s *Server) middleware(next http.Handler) http.Handler {
 	loopbackListen := loopbackHost(s.cfg.Listen)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		canonical, versioned := apiPath(r.URL.Path)
+		_, versioned := apiPath(r.URL.Path)
 		if versioned {
 			r = r.Clone(r.Context())
-			r.URL.Path, r.URL.RawPath = canonical, ""
+			canonicalAPIPath(r.URL)
 		}
 		recorder := &requestWriter{ResponseWriter: w, problem: versioned}
+		logged := s.cfg.live().RequestLog
 		w = recorder
 		defer func() {
 			if v := recover(); v != nil {
@@ -361,11 +384,11 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					fail(recorder, 500, "Oops! Something went wrong on the server.")
 				}
 			}
-			if recorder.status >= 400 && !s.cfg.RequestLog {
+			if recorder.status >= 400 && !logged {
 				logFailure(r, recorder)
 			}
 		}()
-		if s.cfg.RequestLog || s.cfg.Metrics {
+		if logged || s.cfg.Metrics {
 			started := time.Now()
 			defer func() {
 				status := recorder.status
@@ -387,7 +410,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					}
 					m.mu.Unlock()
 				}
-				if !s.cfg.RequestLog {
+				if !logged {
 					return
 				}
 				id := r.PathValue("id")
@@ -414,8 +437,16 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		if scope := routeScope(r); scope != "" && s.tokens.required() {
 			recorder.private = true
+			bearer := strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
 			token := s.tokens.identify(r)
 			if token == nil {
+				if bearer {
+					if s.tokens.throttled(s.clientIP(r)) {
+						fail(w, 429, "access_token_throttled")
+						return
+					}
+					s.tokens.authFailed(s.clientIP(r))
+				}
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				fail(w, 401, "access_token_required")
 				return
@@ -424,7 +455,9 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				fail(w, 403, "scope_required", scope)
 				return
 			}
-			r = withToken(r, token)
+			bound, release := s.tokens.bind(r, token)
+			defer release()
+			r = bound
 		}
 		headerBytes := len(r.Method) + len(r.RequestURI) + len(r.Host) + 32
 		for name, values := range r.Header {
@@ -436,12 +469,11 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			fail(w, http.StatusRequestHeaderFieldsTooLarge, "request_headers_exceed_mib")
 			return
 		}
-		if (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH") && r.URL.Path != "/api/jobs" && r.URL.Path != "/api/patch-preview" && r.URL.Path != "/api/top-surfaces/plan" {
+		if (r.Method == "PUT" || r.Method == "POST" || r.Method == "PATCH") && r.URL.Path != "/api/jobs" && r.URL.Path != "/api/patch-preview" && r.URL.Path != "/api/top-surfaces/plan" && r.URL.Path != "/api/stress/preview" && r.URL.Path != "/api/stress/orient" {
 			controller := http.NewResponseController(w)
-			deadline := time.Now().Add(uploadIdleTimeout)
-			if controller.SetReadDeadline(deadline) == nil {
+			if body, err := newUploadBody(r.Body, controller, s.cfg.UploadMinRate); err == nil {
 				defer controller.SetReadDeadline(time.Time{})
-				r.Body = &uploadBody{ReadCloser: r.Body, controller: controller, rate: s.cfg.UploadMinRate, rateDeadline: deadline}
+				r.Body = body
 			}
 		}
 		next.ServeHTTP(w, r)

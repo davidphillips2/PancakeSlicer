@@ -307,7 +307,7 @@ int main(int argc, char **argv)
             const NpField f = load_npfield(start);
             field_h = f.h, field_first = f.first_layer;
             shells = std::any_of(f.terms.begin(), f.terms.end(), [](const auto &kv) { return kv.first == "stat_top_shells" && kv.second > 0.5; }) &&
-                     in_plane_spread(f) >= OneShotState::ZOnlySpread;
+                     in_plane_spread(f) >= PlanarFieldSpread;
             if (f.dims != g.dims || (f.origin - g.origin).cwiseAbs().maxCoeff() > 1e-6 || (f.spacing - g.spacing).cwiseAbs().maxCoeff() > 1e-9)
                 throw RuntimeError(start + ": the field's grid is not the geometry's");
             check_npfield_frame(f, BoundingBoxf3(part.mesh_min, part.mesh_min), start);
@@ -364,7 +364,7 @@ int main(int argc, char **argv)
                     for (size_t id = 0; id < f.phi.size(); ++id)
                         f.phi[id] = float(double(planar[id]) + blend * (double(solved[id]) - double(planar[id])));
                     ObjectiveMachine mf = m;
-                    if (shells && in_plane_spread(f) >= OneShotState::ZOnlySpread)
+                    if (shells && in_plane_spread(f) >= PlanarFieldSpread)
                         mf.cover = m.cover_shells;
                     f.terms = evaluate_objective(g, mf, w, f.phi, true).named();
                     f.terms.emplace_back("stat_j_version", ObjectiveVersionNumber);
@@ -416,7 +416,7 @@ int main(int argc, char **argv)
                 Verified shelled;
                 if (planar_run.real_j >= 0. && pick.first > 0.) {
                     write(pick.first);
-                    if (in_plane_spread(f) >= OneShotState::ZOnlySpread) {
+                    if (in_plane_spread(f) >= PlanarFieldSpread) {
                         write(pick.first, true);
                         shelled = verify(verify_cmd, out);
                         std::cerr << "verify blend " << pick.first << " with top shells: " << shelled.hits << " hit moves, " << shelled.time

@@ -18,7 +18,7 @@
 #include "libslic3r/PrintBase.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/libslic3r.h"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include <boost/log/trivial.hpp>
 #include <algorithm>
 #include <array>

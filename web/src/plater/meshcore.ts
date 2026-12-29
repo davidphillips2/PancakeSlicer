@@ -100,7 +100,8 @@ export function vertexNormals(p: Float32Array, index: Uint32Array): Float32Array
 export function creaseSplit(p: Float32Array, index: Uint32Array, creaseDeg = 30, lineDeg = 40): { positions: Float32Array; normals: Float32Array; index: Uint32Array; edges: Float32Array } {
   const nt = index.length / 3, nv = p.length / 3;
   const limit = Math.cos(creaseDeg * Math.PI / 180), lineLimit = Math.cos(lineDeg * Math.PI / 180);
-  const fn = new Float32Array(nt * 3), angle = new Float32Array(nt * 3);
+  const fn = new Float32Array(nt * 3), angle = new Float32Array(nt * 3), needle = new Uint8Array(nt);
+  const thinnest = 2e-4 * diagonal(p);
   for (let t = 0; t < nt; t++) {
     const a = 3 * index[3 * t], b = 3 * index[3 * t + 1], c = 3 * index[3 * t + 2];
     const cbx = p[c] - p[b], cby = p[c + 1] - p[b + 1], cbz = p[c + 2] - p[b + 2];
@@ -108,6 +109,7 @@ export function creaseSplit(p: Float32Array, index: Uint32Array, creaseDeg = 30,
     const nx = cby * abz - cbz * aby, ny = cbz * abx - cbx * abz, nz = cbx * aby - cby * abx;
     const l = Math.hypot(nx, ny, nz);
     if (l > 0) fn[3 * t] = nx / l, fn[3 * t + 1] = ny / l, fn[3 * t + 2] = nz / l;
+    if (l <= thinnest * Math.max(Math.hypot(cbx, cby, cbz), Math.hypot(abx, aby, abz), Math.hypot(cbx - abx, cby - aby, cbz - abz))) needle[t] = 1;
     for (let k = 0; k < 3; k++) {
       const o = 3 * index[3 * t + k], u = 3 * index[3 * t + (k + 1) % 3], w = 3 * index[3 * t + (k + 2) % 3];
       const ux = p[u] - p[o], uy = p[u + 1] - p[o + 1], uz = p[u + 2] - p[o + 2];
@@ -159,17 +161,21 @@ export function creaseSplit(p: Float32Array, index: Uint32Array, creaseDeg = 30,
       if (shared === 1 && v > w) continue;
       const open = shared !== 1;
       const f = 3 * t, h = 3 * other;
-      const sliver = !(fn[f] || fn[f + 1] || fn[f + 2]) || !open && !(fn[h] || fn[h + 1] || fn[h + 2]);
+      const sliver = needle[t] || !open && needle[other];
       if (sliver || !open && fn[f] * fn[h] + fn[f + 1] * fn[h + 1] + fn[f + 2] * fn[h + 2] >= lineLimit) continue;
       ends.push(v, w);
     }
   return { positions: positions.slice(0, count * 3), normals: normals.slice(0, count * 3), index: out, edges: featureLines(p, ends) };
 }
 
-function featureLines(p: Float32Array, ends: number[]): Float32Array {
+function diagonal(p: Float32Array): number {
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < p.length; i += 3) for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[i + k]); max[k] = Math.max(max[k], p[i + k]); }
-  const shortest = 0.03 * Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+  return Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+}
+
+function featureLines(p: Float32Array, ends: number[]): Float32Array {
+  const shortest = 0.05 * diagonal(p);
   const parent = new Map<number, number>();
   const root = (v: number): number => {
     let r = v;
@@ -207,31 +213,48 @@ export function centre(p: Float32Array): { centre: [number, number, number]; min
   return { centre: c, min: [min[0] - c[0], min[1] - c[1], 0], max: [max[0] - c[0], max[1] - c[1], max[2] - c[2]] };
 }
 
+function spread(count: number): Float64Array {
+  const dirs = new Float64Array(3 * count);
+  for (let k = 0; k < count; k++) {
+    const z = 1 - 2 * (k + 0.5) / count, r = Math.sqrt(1 - z * z), turn = k * Math.PI * (3 - Math.sqrt(5));
+    dirs[3 * k] = Math.cos(turn) * r; dirs[3 * k + 1] = Math.sin(turn) * r; dirs[3 * k + 2] = z;
+  }
+  return dirs;
+}
+
+const corners = new Float64Array([-1, 0, 1].flatMap((x) => [-1, 0, 1].flatMap((y) => [-1, 0, 1].flatMap((z) => (x || y || z ? [x, y, z] : [])))));
+
+function extremes(p: Float32Array, among: Uint32Array, dirs: Float64Array): number[] {
+  const n = dirs.length / 3, best = new Float64Array(n).fill(-Infinity), arg = new Uint32Array(n);
+  for (let k = 0; k < among.length; k++) {
+    const i = among[k], x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];
+    for (let d = 0, o = 0; d < n; d++, o += 3) {
+      const s = dirs[o] * x + dirs[o + 1] * y + dirs[o + 2] * z;
+      if (s > best[d]) { best[d] = s; arg[d] = i; }
+    }
+  }
+  return [...new Set(arg)];
+}
+
+function outside(p: Float32Array, among: Uint32Array, inner: number[]): Uint32Array {
+  const { faces } = new ConvexHull().setFromPoints(inner.map((i) => new Vector3(p[3 * i], p[3 * i + 1], p[3 * i + 2])));
+  if (faces.length < 4) return among;
+  const planes = Float64Array.from(faces.flatMap((f) => [f.normal.x, f.normal.y, f.normal.z, f.constant]));
+  return among.filter((i) => {
+    const x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];
+    for (let f = 0; f < planes.length; f += 4) if (planes[f] * x + planes[f + 1] * y + planes[f + 2] * z - planes[f + 3] > -1e-6) return true;
+    return false;
+  });
+}
+
 export function hullPoints(p: Float32Array): Float32Array {
   const n = p.length / 3;
   if (n <= 2048) return p.slice();
-  const dirs: number[][] = [];
-  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) if (x || y || z) dirs.push([x, y, z]);
-  const best = dirs.map(() => -Infinity), arg = dirs.map(() => 0);
-  for (let i = 0; i < n; i++) {
-    const x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];
-    for (let d = 0; d < dirs.length; d++) {
-      const s = dirs[d][0] * x + dirs[d][1] * y + dirs[d][2] * z;
-      if (s > best[d]) best[d] = s, arg[d] = i;
-    }
-  }
-  const vec = (i: number) => new Vector3(p[3 * i], p[3 * i + 1], p[3 * i + 2]);
-  const inner = new ConvexHull().setFromPoints([...new Set(arg)].map(vec));
-  const planes = inner.faces.map((f) => [f.normal.x, f.normal.y, f.normal.z, f.constant]);
-  const keep: Vector3[] = [];
-  const eps = 1e-6;
-  for (let i = 0; i < n; i++) {
-    const x = p[3 * i], y = p[3 * i + 1], z = p[3 * i + 2];
-    let outside = planes.length < 4;
-    for (let f = 0; f < planes.length && !outside; f++) outside = planes[f][0] * x + planes[f][1] * y + planes[f][2] * z - planes[f][3] > -eps;
-    if (outside) keep.push(new Vector3(x, y, z));
-  }
-  const hull = new ConvexHull().setFromPoints(keep);
+  let keep: Uint32Array = Uint32Array.from({ length: n }, (_, i) => i);
+  keep = outside(p, keep, extremes(p, keep, corners));
+  if (keep.length > 2048 && keep.length < 200_000) keep = outside(p, keep, extremes(p, keep, spread(100)));
+  if (keep.length > 20_000) keep = Uint32Array.from(extremes(p, keep, spread(Math.round(Math.min(6000, Math.max(1000, 4e8 / keep.length))))));
+  const hull = new ConvexHull().setFromPoints(Array.from(keep, (i) => new Vector3(p[3 * i], p[3 * i + 1], p[3 * i + 2])));
   const verts = new Set<Vector3>();
   for (const f of hull.faces) {
     let e = f.edge;
@@ -243,7 +266,7 @@ export function hullPoints(p: Float32Array): Float32Array {
   if (verts.size < 4) return p.slice();
   const out = new Float32Array(verts.size * 3);
   let o = 0;
-  for (const v of verts) out[o++] = v.x, out[o++] = v.y, out[o++] = v.z;
+  for (const v of verts) { out[o++] = v.x; out[o++] = v.y; out[o++] = v.z; }
   return out;
 }
 

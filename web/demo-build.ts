@@ -51,6 +51,9 @@ export function demoBuild(): Plugin {
   const id = '\0virtual:demo-resolver', routes = { wasm: '/@demo/resolve.wasm.gz', exec: '/@demo/wasm_exec.js' };
   return {
     name: 'pancake-static-demo',
+    generateBundle() {
+      if (this.environment.name === 'client') this.emitFile({ type: 'asset', fileName: '_headers', source: '/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n' });
+    },
     async buildStart() { catalogSlice(); await benchyFixture(); await sampleSlice(benchyPath()); },
     transformIndexHtml: {
       order: 'pre',

@@ -408,7 +408,7 @@ func (s *Server) measureSurfaces(ctx context.Context, sum, head string) (*surfac
 	if err != nil {
 		return nil, err
 	}
-	run := func(args ...string) error { return runToolIn(ctx, s.cfg.Tool, dir, args...) }
+	run := func(args ...string) error { return s.cfg.runToolIn(ctx, dir, args...) }
 	repaired, regions := filepath.Join(dir, "mesh.stl"), filepath.Join(dir, "regions.json")
 	if err := run("--repair-mesh", mesh, repaired); err != nil {
 		return nil, err

@@ -9,6 +9,7 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Arachne/utils/PolygonsSegmentIndex.hpp"
+#include "libslic3r/Geometry/VoronoiSweep.hpp"
 #include "libslic3r/Geometry/VoronoiUtils.hpp"
 #include "libslic3r/Geometry/VoronoiUtilsCgal.hpp"
 #include "libslic3r/MultiMaterialSegmentation.hpp"
@@ -31,7 +32,7 @@ typename boost::polygon::enable_if<
         typename boost::polygon::geometry_concept<typename std::iterator_traits<SegmentIterator>::value_type>::type>::type>::type,
     void>::type
 VoronoiDiagram::construct_voronoi(const SegmentIterator segment_begin, const SegmentIterator segment_end, const bool try_to_repair_if_needed) {
-    boost::polygon::construct_voronoi(segment_begin, segment_end, &m_voronoi_diagram);
+    build_voronoi(segment_begin, segment_end, &m_voronoi_diagram);
     if (try_to_repair_if_needed) {
         if (m_issue_type = detect_known_issues(*this, segment_begin, segment_end); m_issue_type != IssueType::NO_ISSUE_DETECTED) {
             if (m_issue_type == IssueType::MISSING_VORONOI_VERTEX) {
@@ -295,7 +296,7 @@ VoronoiDiagram::try_to_repair_degenerated_voronoi_diagram_by_rotation(const Segm
     }
 
     VoronoiDiagram::voronoi_diagram_type voronoi_diagram_rotated;
-    boost::polygon::construct_voronoi(segments_rotated.begin(), segments_rotated.end(), &voronoi_diagram_rotated);
+    build_voronoi(segments_rotated.begin(), segments_rotated.end(), &voronoi_diagram_rotated);
 
     this->copy_to_local(voronoi_diagram_rotated);
     const IssueType issue_type = detect_known_issues(*this, segments_rotated.begin(), segments_rotated.end());

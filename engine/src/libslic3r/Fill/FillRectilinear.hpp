@@ -82,6 +82,17 @@ protected:
     float _layer_angle(size_t idx) const override { return 0.f; }
 };
 
+class FillFastGrid : public FillRectilinear
+{
+public:
+    Fill* clone() const override { return new FillFastGrid(*this); }
+    ~FillFastGrid() override = default;
+    Polylines fill_surface(const Surface *surface, const FillParams &params) override;
+
+protected:
+    float _layer_angle(size_t idx) const override { return 0.f; }
+};
+
 class FillLateralLattice : public FillRectilinear
 {
 public:

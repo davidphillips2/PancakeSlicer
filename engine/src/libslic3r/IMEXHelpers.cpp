@@ -26,7 +26,7 @@
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/I18N.hpp"
 #include "libslic3r/PresetBundle.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #define L(s) Slic3r::I18N::translate(s)
 

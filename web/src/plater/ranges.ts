@@ -1,12 +1,11 @@
 import { objectValues } from '../profiles/view';
 import type { Config, ConfigValue } from '../api/types';
-import { getState, markStale, newId, setState, type LayerRange, type PlateObject } from '../state/store';
+import { getState, newId, setState, type LayerRange, type PlateObject } from '../state/store';
 import { undoable } from '../state/history';
 
 const mapRanges = (objectId: number, fn: (rs: LayerRange[]) => LayerRange[], name: string, merge?: string) =>
   undoable(name, () => setState((s) => ({
     objects: s.objects.map((o): PlateObject => (o.id === objectId ? { ...o, ranges: fn(o.ranges ?? []) } : o)),
-    job: markStale(s.job),
   })), merge);
 
 const defaultHeight = (o: PlateObject) => Number(objectValues(getState(), o.id).values.layer_height) || 0.2;

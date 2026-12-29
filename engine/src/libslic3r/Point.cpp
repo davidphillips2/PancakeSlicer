@@ -304,6 +304,8 @@ Point3 Point3::projection_onto(const Line3 &line) const {
     Point line_b(line.b.x(), line.b.y());
     Line line2d(line_a, line_b);
     Point proj2d = pt2d.projection_onto(line2d);
+    if (line.a.z() == line.b.z())
+        return Point3(proj2d, line.a.z());
 
     double line_len = line.length();
     if (line_len < EPSILON) {

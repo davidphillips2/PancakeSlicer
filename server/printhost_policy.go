@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,8 +10,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+var printerDialTimeout atomic.Int64
+
+func setPrinterDialTimeout(d time.Duration) { printerDialTimeout.Store(int64(d)) }
+
+func printerDialer() *net.Dialer {
+	return &net.Dialer{Timeout: cmp.Or(time.Duration(printerDialTimeout.Load()), 5*time.Second)}
+}
 
 type hostPolicy struct {
 	prefixes []netip.Prefix

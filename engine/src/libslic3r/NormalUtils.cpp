@@ -1,5 +1,8 @@
 #include "NormalUtils.hpp"
 #include "Point.hpp"
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <utility>
 #include <vector>
 #include <cstddef>
 #include <cmath>
@@ -102,22 +105,27 @@ NormalUtils::Normals NormalUtils::create_normals_nelson_weighted(
     std::vector<Vec3f> normals(count_vertices, Vec3f(.0f, .0f, .0f));
     std::vector<float> count(count_vertices, 0.f);
     const std::vector<stl_vertex> &vertices = its.vertices;
-    for (const auto &indice : its.indices) {
-        Vec3f normal = create_triangle_normal(indice, vertices);
+    std::vector<std::pair<Vec3f, Vec3f>> weighted(its.indices.size());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, weighted.size(), 8192), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t f = range.begin(); f < range.end(); ++ f) {
+            const auto &indice = its.indices[f];
+            const stl_vertex &v0 = vertices[indice[0]];
+            const stl_vertex &v1 = vertices[indice[1]];
+            const stl_vertex &v2 = vertices[indice[2]];
 
-        const stl_vertex &v0 = vertices[indice[0]];
-        const stl_vertex &v1 = vertices[indice[1]];
-        const stl_vertex &v2 = vertices[indice[2]];
+            float e0 = (v0 - v1).norm();
+            float e1 = (v1 - v2).norm();
+            float e2 = (v2 - v0).norm();
 
-        float e0 = (v0 - v1).norm();
-        float e1 = (v1 - v2).norm();
-        float e2 = (v2 - v0).norm();
-
-        Vec3f coefs(e0 * e2, e0 * e1, e1 * e2);
+            weighted[f] = { create_triangle_normal(indice, vertices), Vec3f(e0 * e2, e0 * e1, e1 * e2) };
+        }
+    });
+    for (size_t f = 0; f < weighted.size(); ++ f) {
+        const auto &[normal, coefs] = weighted[f];
         for (int i = 0; i < 3; ++i) {
-            const float &weight = coefs[i];
-            normals[indice[i]] += normal * weight;
-            count[indice[i]] += weight;
+            const int vertex = its.indices[f][i];
+            normals[vertex] += normal * coefs[i];
+            count[vertex] += coefs[i];
         }
     }
     for (auto &normal : normals) {

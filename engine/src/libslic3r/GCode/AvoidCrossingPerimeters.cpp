@@ -1,3 +1,4 @@
+#include "../AABBTreeLines.hpp"
 #include "../Layer.hpp"
 #include "../GCode.hpp"
 #include "../EdgeGrid.hpp"
@@ -32,7 +33,7 @@
 #include <utility>
 #include "libslic3r/Extruder.hpp"
 #include "libslic3r/GCodeWriter.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
 
 namespace Slic3r {
@@ -1102,9 +1103,10 @@ void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&bound
     init_boundary_distances(boundary);
 }
 
-static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&boundary_polygons, const std::vector<Point>& merge_poins)
+static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons &&boundary_polygons, const std::vector<Point>& merge_poins, const Layer &layer)
 {
     boundary->clear();
+    boundary->layer = &layer;
     boundary->boundaries = std::move(boundary_polygons);
 
     BoundingBox bbox(get_extents(boundary->boundaries));
@@ -1118,6 +1120,247 @@ static void init_boundary(AvoidCrossingPerimeters::Boundary *boundary, Polygons 
     init_boundary_distances(boundary);
 }
 
+void AvoidCrossingPerimeters::init_islands(const Layer &layer, const Point &origin)
+{
+    const Print &print     = *layer.object()->print();
+    const bool   by_object = print.config().print_sequence.value == PrintSequence::ByObject;
+    const Point  shift     = by_object ? origin : Point(0, 0);
+    if (m_islands_z == layer.print_z && m_islands_origin == shift)
+        return;
+    m_islands_z      = layer.print_z;
+    m_islands_origin = shift;
+    m_islands.clear();
+
+    ExPolygons plastic, tops;
+    for (const PrintObject *object : print.objects()) {
+        ExPolygons level, level_tops;
+        if (const Layer *at = object->get_layer_at_printz(layer.print_z, EPSILON); at) {
+            level = at->lslices;
+            for (const LayerRegion *region : at->regions())
+                for (const Surface &surface : region->fill_surfaces.surfaces)
+                    if (surface.is_top())
+                        level_tops.emplace_back(surface.expolygon);
+        }
+        for (const SupportLayer *support : object->support_layers())
+            if (std::abs(support->print_z - layer.print_z) < EPSILON)
+                append(level, support->support_islands);
+        for (const PrintInstance &instance : object->instances()) {
+            if (by_object && (instance.shift - origin).cast<double>().norm() > scale_(0.01))
+                continue;
+            for (auto [from, to] : { std::pair(&level, &plastic), std::pair(&level_tops, &tops) })
+                for (ExPolygon expolygon : *from) {
+                    expolygon.translate(instance.shift);
+                    to->emplace_back(std::move(expolygon));
+                }
+        }
+    }
+
+    const float  spacing  = get_perimeter_spacing(layer);
+    const double rim_step = scale_(2.);
+    tops   = offset_ex(union_ex(tops), -0.6f * spacing);
+    m_tops = to_polygons(tops);
+    for (ExPolygon &shape : union_ex(plastic)) {
+        Island island;
+        for (Polygon ring : to_polygons(shape)) {
+            ring.douglas_peucker(scale_(0.05));
+            append(island.rim, ring.equally_spaced_points(rim_step));
+            append(island.rim, ring.points);
+            island.rings.emplace_back(std::move(ring));
+        }
+        island.rooms = inner_offset(ExPolygons{ shape }, 1.5 * spacing);
+        if (!tops.empty())
+            island.rooms = diff_ex(island.rooms, tops);
+        island.box = get_extents(shape);
+        island.shape = std::move(shape);
+        m_islands.emplace_back(std::move(island));
+    }
+    for (Island &island : m_islands)
+        if (!island.rooms.empty())
+            init_boundary(&island.walk, to_polygons(island.rooms), {}, layer);
+}
+
+static double box_gap(const BoundingBox &a, const BoundingBox &b)
+{
+    const Vec2d apart = (a.min.cwiseMax(b.min) - a.max.cwiseMin(b.max)).cast<double>();
+    return apart.cwiseMax(0.).norm();
+}
+
+static Point nearest_on(const Polygons &rings, const Point &to)
+{
+    Point  nearest;
+    double best = std::numeric_limits<double>::max();
+    for (const Polygon &ring : rings) {
+        const Point  at = ring.point_projection(to);
+        const double d  = (at - to).cast<double>().squaredNorm();
+        if (d < best) {
+            best    = d;
+            nearest = at;
+        }
+    }
+    return nearest;
+}
+
+const Lines &AvoidCrossingPerimeters::gaps_between(size_t from, size_t to)
+{
+    for (const auto &[island, gaps] : m_islands[from].gaps)
+        if (island == to)
+            return gaps;
+    Lines  gaps;
+    double narrowest = std::numeric_limits<double>::max();
+    const AABBTreeLines::LinesDistancer<Line> from_edges(to_lines(m_islands[from].rings)), to_edges(to_lines(m_islands[to].rings));
+    const auto on = [](const AABBTreeLines::LinesDistancer<Line> &edges, const Point &at) {
+        return Point(std::get<2>(edges.distance_from_lines_extra<false>(at)).cast<coord_t>());
+    };
+    for (const Point &at : m_islands[from].rim)
+        gaps.emplace_back(at, on(to_edges, at));
+    for (const Point &at : m_islands[to].rim)
+        gaps.emplace_back(on(from_edges, at), at);
+    for (const Line &gap : gaps)
+        narrowest = std::min(narrowest, gap.length());
+    gaps.erase(std::remove_if(gaps.begin(), gaps.end(), [limit = narrowest + scale_(5.)](const Line &gap) { return gap.length() > limit; }), gaps.end());
+    m_islands[from].gaps.emplace_back(to, std::move(gaps));
+    return m_islands[from].gaps.back().second;
+}
+
+Polyline AvoidCrossingPerimeters::short_string_travel(const Layer &layer, const Point &start, const Point &end)
+{
+    constexpr double over_plastic = 0.1;
+    struct Stop { double cost; Point in; int from; Point out; bool done; };
+
+    const Polyline direct{ start, end };
+    const auto     dist = [](const Point &a, const Point &b) { return (b - a).cast<double>().norm(); };
+    const auto     air_over = [this](const Polyline &path) {
+        BoundingBox box = get_extents(path);
+        box.offset(SCALED_EPSILON);
+        Polygons plastic;
+        for (const Island &island : m_islands)
+            if (island.box.overlap(box))
+                append(plastic, ClipperUtils::clip_clipper_polygons_with_subject_bbox(island.shape, box));
+        return total_length(diff_pl(Polylines{ path }, plastic));
+    };
+    const auto cost_of = [&air_over](const Polyline &path) {
+        const double air = air_over(path);
+        return air + over_plastic * (path.length() - air);
+    };
+    if (m_islands.empty() || dist(start, end) < scale_(1.))
+        return direct;
+    const double direct_air = air_over(direct);
+    if (direct_air < scale_(1.))
+        return direct;
+    const double worth_it = direct_air + over_plastic * (direct.length() - direct_air) - scale_(1.);
+    double       best     = worth_it;
+
+    std::vector<Stop> stops(m_islands.size(), Stop{ std::numeric_limits<double>::max(), Point(), -1, Point(), false });
+    int               goal = -1, last = -1;
+    Point             last_out = end;
+    bool              started = false;
+    for (size_t i = 0; i < m_islands.size(); ++i) {
+        const Island &island = m_islands[i];
+        if (!started && island.box.contains(start) && island.shape.contains(start)) {
+            stops[i] = { 0., start, -1, start, false };
+            started  = true;
+        }
+        if (goal < 0 && island.box.contains(end) && island.shape.contains(end))
+            goal = int(i);
+    }
+    if (!started)
+        for (size_t i = 0; i < m_islands.size(); ++i) {
+            const Point at = nearest_on(m_islands[i].rings, start);
+            stops[i] = { dist(start, at), at, -1, start, false };
+        }
+
+    for (;;) {
+        int now = -1;
+        for (size_t i = 0; i < stops.size(); ++i)
+            if (!stops[i].done && stops[i].cost < best && (now < 0 || stops[i].cost < stops[now].cost))
+                now = int(i);
+        if (now < 0)
+            break;
+        stops[now].done = true;
+        const Stop at   = stops[now];
+        if (goal < 0) {
+            const Point  out  = nearest_on(m_islands[now].rings, end);
+            const double cost = at.cost + over_plastic * dist(at.in, out) + dist(out, end);
+            if (cost < best) {
+                best     = cost;
+                last     = now;
+                last_out = out;
+            }
+        } else if (now == goal) {
+            if (at.cost + over_plastic * dist(at.in, end) < best)
+                last = now;
+            break;
+        }
+        for (size_t next = 0; next < stops.size(); ++next) {
+            if (stops[next].done || at.cost + box_gap(m_islands[now].box, m_islands[next].box) >= best)
+                continue;
+            const Line *cross = nullptr;
+            double      least = std::numeric_limits<double>::max(), cost = 0.;
+            for (const Line &gap : this->gaps_between(now, next)) {
+                const double reach = at.cost + gap.length() + over_plastic * dist(at.in, gap.a);
+                const double total = reach + over_plastic * dist(gap.b, end);
+                if (total < least) {
+                    least = total;
+                    cost  = reach;
+                    cross = &gap;
+                }
+            }
+            if (cross != nullptr && least < best && cost < stops[next].cost)
+                stops[next] = { cost, cross->b, now, cross->a, false };
+        }
+    }
+    if (last < 0)
+        return direct;
+
+    const auto step_inside = [&dist](const ExPolygon &room, const Point &from) {
+        if (room.contains(from))
+            return from;
+        const Point at    = nearest_on(to_polygons(room), from);
+        const double away = dist(from, at);
+        return away < 1. ? at : Point(at + ((at - from).cast<double>() * (scale_(0.02) / away)).cast<coord_t>());
+    };
+    const auto walk_inside = [&](const Island &island, const Line &leg) {
+        const ExPolygon *room = nullptr;
+        double           away = std::numeric_limits<double>::max();
+        for (const ExPolygon &candidate : island.rooms)
+            if (const double d = dist(leg.a, step_inside(candidate, leg.a)) + dist(leg.b, step_inside(candidate, leg.b)); d < away) {
+                away = d;
+                room = &candidate;
+            }
+        Polyline inside;
+        avoid_perimeters(island.walk, step_inside(*room, leg.a), step_inside(*room, leg.b), layer, inside);
+        return inside.points;
+    };
+
+    std::vector<std::pair<int, Line>> legs;
+    for (Point out = last_out; last >= 0; last = stops[last].from) {
+        legs.emplace_back(last, Line(stops[last].in, out));
+        out = stops[last].out;
+    }
+    Polyline path{ start };
+    for (const auto &[island, leg] : boost::adaptors::reverse(legs)) {
+        path.points.emplace_back(leg.a);
+        if (leg.length() > scale_(0.5) && !m_islands[island].rooms.empty() && air_over({ leg.a, leg.b }) > scale_(0.1))
+            append(path.points, walk_inside(m_islands[island], leg));
+        path.points.emplace_back(leg.b);
+    }
+    path.points.emplace_back(end);
+    path.remove_duplicate_points();
+    path.simplify(scale_(0.4));
+
+    const auto harm = [&air_over, this](const Polyline &part) {
+        return air_over(part) + (m_tops.empty() ? 0. : total_length(intersection_pl(Polylines{ part }, m_tops)));
+    };
+    Polyline straight{ start };
+    for (size_t i = 0, j; i + 1 < path.points.size(); i = j) {
+        for (j = path.points.size() - 1; j > i + 1; --j)
+            if (harm({ path.points[i], path.points[j] }) <= harm(Polyline(Points(path.points.begin() + i, path.points.begin() + j + 1))) + scale_(0.2))
+                break;
+        straight.points.emplace_back(path.points[j]);
+    }
+    return cost_of(straight) < worth_it ? straight : direct;
+}
+
 Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &point, bool *could_be_wipe_disabled)
 {
     bool        use_external  = m_use_external_mp || m_use_external_mp_once;
@@ -1127,6 +1370,15 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     const Line  travel(start, end);
     Polyline result_pl;
     size_t   travel_intersection_count = 0;
+    if (m_short_strings) {
+        const Point origin = Point::new_scale(gcodegen.origin()(0), gcodegen.origin()(1));
+        const Point shift  = use_external ? Point(0, 0) : origin;
+        init_islands(*gcodegen.layer(), origin);
+        result_pl = short_string_travel(*gcodegen.layer(), start + shift, end + shift);
+        result_pl.translate(-origin);
+        *could_be_wipe_disabled = false;
+        return result_pl;
+    }
     Vec2d startf = start.cast<double>();
     Vec2d endf   = end  .cast<double>();
 
@@ -1135,10 +1387,10 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
     bool                            is_support_layer = (dynamic_cast<const SupportLayer *>(gcodegen.layer()) != nullptr);
     if (!use_external && (is_support_layer || (!m_lslices_offset.empty() && !any_expolygon_contains(m_lslices_offset, m_lslices_offset_bboxes, m_grid_lslice, travel)))) {
         if (m_internal.boundaries.empty()) {
-            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), get_perimeter_spacing(*gcodegen.layer()))), {start, end});
+            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), get_perimeter_spacing(*gcodegen.layer()))), {start, end}, *gcodegen.layer());
         } else if (!(m_internal.bbox.contains(startf) && m_internal.bbox.contains(endf))) {
             m_internal.clear();
-            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), get_perimeter_spacing(*gcodegen.layer()))), {start, end});
+            init_boundary(&m_internal, to_polygons(get_boundary(*gcodegen.layer(), get_perimeter_spacing(*gcodegen.layer()))), {start, end}, *gcodegen.layer());
         }
 
         if (!m_internal.boundaries.empty()) {
@@ -1148,10 +1400,10 @@ Polyline AvoidCrossingPerimeters::travel_to(const GCode &gcodegen, const Point &
         }
     } else if (use_external) {
         if (m_external.boundaries.empty()) {
-            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), {start, end});
+            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), {start, end}, *gcodegen.layer());
         } else if (!(m_external.bbox.contains(startf) && m_external.bbox.contains(endf))) {
             m_external.clear();
-            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), {start, end});
+            init_boundary(&m_external, get_boundary_external(*gcodegen.layer()), {start, end}, *gcodegen.layer());
         }
         
         if (!m_external.boundaries.empty()) 

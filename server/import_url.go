@@ -579,6 +579,8 @@ func (s *Server) urlStoreAsset(ctx context.Context, b []byte, name string) (urlI
 	key := "sha256-" + digest
 	file := urlImportFile{Name: name, Key: key, SHA256: digest, Size: int64(len(b))}
 	if _, err := os.Stat(s.workspace.assetPath(key)); err == nil {
+		now := time.Now()
+		os.Chtimes(s.workspace.assetPath(key), now, now)
 		return file, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return file, importError(503, "Oops, asset storage is unavailable right now.")

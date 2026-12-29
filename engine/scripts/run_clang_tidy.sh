@@ -192,7 +192,7 @@ if [ ! -d "$DEPS_DIR/OrcaSlicer_dep/usr/local" ]; then
 fi
 
 cmake_args=(-S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release
-    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DSLIC3R_PCH=OFF -DORCA_TOOLS=ON -DBUILD_TESTS=ON
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DSLIC3R_PCH=OFF -DBUILD_TESTS=ON
     -DDEP_BUILD_DIR="$DEPS_DIR")
 if [ "$OS" = Darwin ]; then
     cmake_args+=(-DCMAKE_OSX_ARCHITECTURES="$ARCH" "-DCMAKE_IGNORE_PREFIX_PATH=/opt/local;/usr/local;/opt/homebrew")

@@ -10,7 +10,6 @@ export function tier(): Tier {
   return queries.phone.matches ? 'phone' : queries.narrow.matches ? 'narrow' : queries.medium.matches ? 'medium' : 'wide';
 }
 export const narrowQuery = queries.narrow;
-export const phoneQuery = queries.phone;
 
 const subscribe = (l: () => void) => {
   const all = Object.values(queries);

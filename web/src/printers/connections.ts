@@ -1,28 +1,37 @@
 import { appUrl } from '../app-url';
+import { bootConnections } from '../boot-shape';
 import { onLiveEvent } from '../live-events';
 import { mutation, responseError } from '../api/access';
 import { getState, setState } from '../state/store';
 import { printerCapabilities, printerModel } from './capabilities';
 import type { Transfer } from '../flow/transfer';
-import { joinParts, SEP } from '../separator';
+import type { DeviceControl, PrintOption } from './device-controls';
+import { SEP } from '../separator';
 
 export type ConnectionKind = 'bambu-lan' | 'bambu-connect' | 'moonraker' | 'octoprint' | 'prusalink' | 'duet' | 'flashforge' | 'creality' | 'elegoolink' | 'repetier';
 export interface PrinterConnection {
   printer: string; id: string; name: string; kind: ConnectionKind;
   host?: string; serial?: string; model?: string; url?: string; auth?: string; username?: string; slug?: string; limited_controls?: boolean; no_telemetry?: boolean;
-  has_secret: boolean; trust?: string; web_ui?: string;
+  has_secret: boolean; trust?: string; web_ui?: string; cameras?: Camera[];
 }
+export interface Camera { id: string; name: string; format: 'mjpeg' | 'mp4'; url: string }
 export interface Temp { actual: number; target: number }
 export interface NozzleStatus { id: number; extruder: number; diameter: number; type?: string; flow?: string; rack?: boolean; abnormal?: boolean; legacy?: boolean }
-export interface Tray { kind?: string; extruder?: number; id: number; ams: number; slot: number; type: string; color: string; name?: string; filament_id?: string; remaining?: number; active?: boolean }
+export interface Tray { kind?: string; extruder?: number; id: number; ams: number; slot: number; type: string; color: string; name?: string; filament_id?: string; remaining?: number; grams_left?: number; active?: boolean }
+export interface AmsUnit { id: number; kind?: string; humidity?: number; temp?: number; drying?: boolean; dry_left_min?: number; dryer?: { min: number; max: number; temp: number; hours: number } }
+export interface AmsSettings { auto_refill?: boolean; read_insert?: boolean; read_startup?: boolean; remaining?: boolean }
+export interface TuningRange { min: number; max: number; choices?: number[] }
+export interface PrintObject { id: string; name?: string }
 export type LinkState = 'connecting' | 'online' | 'retrying' | 'stopped';
 export interface PrinterStatus {
   printer: string; link: LinkState; online: boolean;
   state: 'connecting' | 'idle' | 'printing' | 'paused' | 'finished' | 'failed' | 'busy' | 'error' | 'offline' | 'unknown';
-  job?: { id: string; plate: number; sent_at: string; thumbnail?: string }; started_at?: string; speed_mode?: number; light?: boolean; messages?: { code: string; message?: string }[];
+  job?: { id: string; plate: number; sent_at: string; thumbnail?: string }; started_at?: string; speed_mode?: number; speed_percent?: number; flow_percent?: number; z_offset?: number; macros?: string[]; light?: boolean; messages?: { code: string; message?: string }[]; error_code?: number; options?: Partial<Record<PrintOption, boolean>>;
   detail?: string; file?: string; progress?: number; elapsed_s?: number; file_estimate_s?: number; slicer_estimate_s?: number; remaining_s?: number; layer?: number; layers?: number;
-  nozzle_temps?: (Temp & { id: number })[]; nozzle?: Temp; bed?: Temp; chamber?: Temp; nozzles?: NozzleStatus[]; fans?: Record<string, number>; trays?: Tray[]; at: string;
-  controls?: { fans?: Record<string, { index: number; min: number; max: number; modern?: boolean }>; chamber?: { min: number; max: number } };
+  nozzle_temps?: (Temp & { id: number })[]; nozzle?: Temp; bed?: Temp; chamber?: Temp; nozzles?: NozzleStatus[]; fans?: Record<string, number>; trays?: Tray[]; ams_units?: AmsUnit[]; ams_settings?: AmsSettings; at: string;
+  controls?: { fans?: Record<string, { index: number; min: number; max: number; modern?: boolean }>; chamber?: { min: number; max: number }; speed_percent?: TuningRange; flow_percent?: TuningRange; z_offset?: TuningRange };
+  cfs_slots?: number;
+  objects?: PrintObject[]; skipped_objects?: string[]; current_object?: string;
 }
 export interface PrinterConnections {
   enabled: boolean | null;
@@ -30,7 +39,9 @@ export interface PrinterConnections {
   connections: PrinterConnection[];
   status: Record<string, PrinterStatus>;
   transfers: Transfer[];
+  queue?: number;
 }
+export type ConnectionSnapshot = Omit<PrinterConnections, 'live' | 'status'> & { status: PrinterStatus[] };
 
 export const KIND_LABEL: Record<ConnectionKind, string> = {
   'bambu-lan': 'Bambu Lab (LAN)', 'bambu-connect': 'Bambu Connect', moonraker: 'Klipper (Moonraker)',
@@ -41,6 +52,14 @@ export const connectionOutput = (kind: ConnectionKind) => (kind === 'bambu-lan' 
 export const connectionOf = (c: PrinterConnections, printer: string) => c.connections.find((x) => x.printer === printer);
 export const unassigned = (c: PrinterConnections) => c.connections.filter((x) => !x.printer);
 
+const liveConnections = (snap: ConnectionSnapshot): PrinterConnections => ({ enabled: snap.enabled, live: true, connections: snap.connections, transfers: snap.transfers, queue: snap.queue,
+  status: Object.fromEntries(snap.status.map((s) => [s.printer, s])) });
+
+export function hydrateConnections() {
+  const snap = bootConnections();
+  if (snap && getState().printerConnections.enabled === null) setState({ printerConnections: liveConnections(snap) });
+}
+
 let following = false;
 export function followConnections() {
   if (import.meta.env.MODE === 'demo') {
@@ -50,9 +69,11 @@ export function followConnections() {
   if (following || getState().api?.mock) return;
   following = true;
   onLiveEvent('connections', (data) => {
-    const snap = JSON.parse(data) as Omit<PrinterConnections, 'live' | 'status'> & { status: PrinterStatus[] };
-    setState({ printerConnections: { enabled: snap.enabled, live: true, connections: snap.connections, transfers: snap.transfers,
-      status: Object.fromEntries(snap.status.map((s) => [s.printer, s])) } });
+    setState({ printerConnections: liveConnections(JSON.parse(data) as ConnectionSnapshot) });
+  });
+  onLiveEvent('up', () => {
+    const c = getState().printerConnections;
+    if (!c.live && c.enabled !== null) setState({ printerConnections: { ...c, live: true } });
   });
   onLiveEvent('down', () => {
     const c = getState().printerConnections;
@@ -83,29 +104,24 @@ export const removeConnection = (printer: string) => call<void>(path(printer), j
 export const adoptConnection = (printer: string, id: string, name: string) => call<PrinterConnection>(path(printer, '/adopt'), json('POST', { id, name }));
 export const testConnection = (printer: string, edit: ConnectionEdit) => call<ConnectionTest>(appUrl('/api/printer-connections/test'), json('POST', { ...edit, printer }));
 export const discoverPrinters = () => call<{ printers: Discovered[]; notes: string[] }>(appUrl('/api/printer-connections/discover'), json('POST'));
-export const controlPrinter = (printer: string, action: 'stop' | 'pause' | 'resume') => call<void>(path(printer, '/control'), json('POST', { action }));
-export const controlDevice = (printer: string, command: { control: 'fan' | 'chamber' | 'nozzle' | 'bed' | 'speed' | 'light'; fan?: string; extruder?: number; value: number }) => call<void>(path(printer, '/device'), json('POST', command), true);
+export const controlPrinter = (printer: string, action: 'stop' | 'pause' | 'resume' | 'clear_error' | 'restart_firmware') => call<void>(path(printer, '/control'), json('POST', { action }));
+export const runMacro = (printer: string, name: string) => call<{ running: boolean }>(path(printer, '/macro'), json('POST', { name }));
+export const skipObjects = (printer: string, objects: string[]) => call<void>(path(printer, '/skip'), json('POST', { objects }), true);
+export const controlDevice = (printer: string, command: { control: DeviceControl; fan?: string; extruder?: number; option?: PrintOption; value: number }) => call<void>(path(printer, '/device'), json('POST', command), true);
 export const readTrays = (printer: string) => call<{ trays: Tray[] }>(path(printer, '/ams'), json('POST'), true).then((r) => r.trays ?? []);
 export const setTrayFilament = (printer: string, tray: { slot: string; type: string; colour: string }) => call<{ trays?: Tray[] }>(path(printer, '/tray'), json('POST', tray));
 export const unloadFilament = (printer: string) => call<{ trays?: Tray[] }>(path(printer, '/unload'), json('POST'));
-
-export interface SendPlanSlot {
-  filament: number; slot: string; tray?: string; used: boolean; state?: 'unassigned' | 'assigned' | 'confirmed' | 'mismatch';
-  expected: { type?: string; color?: string }; reported?: { type?: string; color?: string };
-}
-export async function readSendPlan(job: string, printer: string): Promise<SendPlanSlot[]> {
-  const r = await fetch(appUrl(`/api/jobs/${encodeURIComponent(job)}/send/plan?printer=${encodeURIComponent(printer)}`), { cache: 'no-store' });
-  if (!r.ok) throw await responseError(r);
-  return ((await r.json()) as { slots: SendPlanSlot[] }).slots;
-}
+export const loadFilament = (printer: string, slot: string) => call<void>(path(printer, '/load'), json('POST', { slot }));
+export const readSpoolTag = (printer: string, slot: string) => call<void>(path(printer, '/tag'), json('POST', { slot }));
+export const dryFilament = (printer: string, unit: number, temp: number, hours: number) => call<void>(path(printer, '/dry'), json('POST', { unit, temp, hours }));
 
 export const LEGACY_HOST_KEYS = ['host_type', 'print_host', 'printhost_apikey', 'printhost_port', 'printhost_user', 'printhost_password', 'printhost_authorization_type', 'flashforge_serial_number', 'print_host_webui'];
 export async function migrateLegacyHost(printer: string, name: string, config: Record<string, unknown>): Promise<string | null> {
   const legacy = Object.fromEntries(LEGACY_HOST_KEYS.flatMap((k) => (config[k] == null || config[k] === '' ? [] : [[k, String([config[k]].flat()[0])]])));
   if (!legacy.print_host) return null;
-  const r = await mutation(path(printer, '/legacy'), json('POST', { name, config: { ...legacy, printer_model: printerModel(getState(), printer) } }));
-  if (r.ok) return null;
-  return `${name}: ${(await responseError(r)).message}`;
+  try { await mutation(path(printer, '/legacy'), json('POST', { name, config: { ...legacy, printer_model: printerModel(getState(), printer) } }), false, undefined, undefined, true); }
+  catch (e) { return `${name}: ${e instanceof Error ? e.message : String(e)}`; }
+  return null;
 }
 
 export function deviceWebUi(connection: PrinterConnection): string | undefined {
@@ -123,14 +139,14 @@ export function deviceWebUi(connection: PrinterConnection): string | undefined {
 export function statusLine(st: PrinterStatus | undefined): string {
   if (!st) return '';
   if (!st.online) return st.link === 'connecting' ? 'Connecting…' : 'Offline';
-  const word = { idle: 'Connected', printing: 'Printing', paused: 'Paused', finished: 'Finished', failed: 'Last print failed', busy: 'Busy', error: 'Error', offline: 'Printer offline', connecting: 'Connecting…', unknown: 'Connected (send only)' }[st.state];
+  const word = { idle: 'Online', printing: 'Printing', paused: 'Paused', finished: 'Finished', failed: 'Last print failed', busy: 'Busy', error: 'Error', offline: 'Printer offline', connecting: 'Connecting…', unknown: 'Online (send only)' }[st.state];
   const parts = [word + (st.progress != null && (st.state === 'printing' || st.state === 'paused') ? ` ${Math.round(st.progress * 100)}%` : '')];
   if (st.remaining_s && st.state === 'printing') {
     const m = Math.round(st.remaining_s / 60);
-    parts.push(m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min left` : `${m} min left`);
+    parts.push(m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m left` : `${m}m left`);
   }
   if ((st.state === 'error' || st.state === 'failed') && st.detail && st.detail.toLowerCase() !== st.state) parts.push(st.detail);
-  return joinParts(parts);
+  return parts.join(', ');
 }
 export type StatusTone = 'online' | 'printing' | 'paused' | 'error' | 'offline';
 export function statusTone(st: PrinterStatus | undefined): StatusTone {

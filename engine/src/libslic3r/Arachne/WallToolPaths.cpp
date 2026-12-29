@@ -1,6 +1,7 @@
 // Copyright (c) 2022 Ultimaker B.V.
 // CuraEngine is released under the terms of the AGPLv3 or higher.
 
+#include <optional>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,9 @@
 #include <math.h>
 #include <limits>
 #include <unordered_set>
+#include <boost/container_hash/hash.hpp>
+#include <mutex>
+#include <list>
 
 #include "WallToolPaths.hpp"
 
@@ -34,6 +38,9 @@
 #include "utils/PolylineStitcher.hpp"
 #include "SVG.hpp"
 #include "Utils.hpp"
+#ifdef PANCAKE_X86_ASM
+#include "libslic3r/asm/Dispatch.hpp"
+#endif
 
 #include <boost/log/trivial.hpp>
 #include <utility>
@@ -212,12 +219,105 @@ std::unique_ptr<LocToLineGrid>                                               cre
     return ret;
 }
 
+namespace {
+
+struct OutlineBlocks
+{
+    const double  *x, *y, *next_x, *next_y;
+    const int32_t *next;
+    const double  *boxes;
+    size_t         count;
+};
+
+bool outline_clear_plain(const OutlineBlocks &outline, double reach)
+{
+    constexpr size_t lanes = 8;
+    const double *low_x = outline.boxes, *low_y = low_x + outline.count, *high_x = low_y + outline.count, *high_y = high_x + outline.count;
+    for (size_t a = 0; a < outline.count; ++a)
+        for (size_t b = 0; b < outline.count; ++b) {
+            if (low_x[b] > high_x[a] + reach || low_y[b] > high_y[a] + reach || high_x[b] < low_x[a] - reach || high_y[b] < low_y[a] - reach)
+                continue;
+            for (size_t s = b * lanes; s < (b + 1) * lanes; ++s) {
+                const double dx = outline.next_x[s] - outline.x[s], dy = outline.next_y[s] - outline.y[s], length2 = dx * dx + dy * dy;
+                for (size_t p = a * lanes; p < (a + 1) * lanes; ++p) {
+                    if (p == s || int32_t(p) == outline.next[s])
+                        continue;
+                    const double px = outline.x[p] - outline.x[s], py = outline.y[p] - outline.y[s];
+                    const double t = length2 > 0. ? std::clamp((px * dx + py * dy) / length2, 0., 1.) : 0., rx = px - t * dx, ry = py - t * dy;
+                    if (rx * rx + ry * ry <= reach * reach)
+                        return false;
+                }
+            }
+        }
+    return true;
+}
+
+#ifdef PANCAKE_X86_ASM
+extern "C" int pancake_outline_clear(const OutlineBlocks *outline, double reach);
+const bool use_outline_clear = avx512_enabled("PANCAKE_DISABLE_OUTLINE_ASM");
+#endif
+
+bool keeps_clear_of_itself(const Polygons &polygons, const double reach)
+{
+    constexpr size_t lanes = 8;
+    const size_t     points = count_points(polygons), blocks = (points + lanes - 1) / lanes, padded = blocks * lanes;
+    if (points == 0)
+        return true;
+    const std::unique_ptr<double[]>  numbers(new double[4 * padded + 4 * blocks]);
+    const std::unique_ptr<int32_t[]> next(new int32_t[padded]);
+    double *const x = numbers.get(), *const y = x + padded, *const next_x = y + padded, *const next_y = next_x + padded, *const boxes = next_y + padded;
+    size_t        at = 0;
+    for (const Polygon &polygon : polygons) {
+        const size_t first = at;
+        for (const Point &point : polygon.points) {
+            x[at]    = double(point.x());
+            y[at]    = double(point.y());
+            next[at] = int32_t(at + 1);
+            ++at;
+        }
+        if (at == first)
+            continue;
+        std::copy(x + first + 1, x + at, next_x + first);
+        std::copy(y + first + 1, y + at, next_y + first);
+        next_x[at - 1] = x[first];
+        next_y[at - 1] = y[first];
+        next[at - 1]   = int32_t(first);
+    }
+    for (; at < padded; ++at) {
+        x[at] = y[at] = next_x[at] = next_y[at] = std::numeric_limits<double>::quiet_NaN();
+        next[at] = -1;
+    }
+    for (size_t block = 0; block < blocks; ++block) {
+        double low_x = std::numeric_limits<double>::max(), low_y = low_x, high_x = -low_x, high_y = -low_x;
+        for (size_t i = block * lanes; i < std::min(points, (block + 1) * lanes); ++i) {
+            low_x  = std::min(low_x, std::min(x[i], next_x[i]));
+            low_y  = std::min(low_y, std::min(y[i], next_y[i]));
+            high_x = std::max(high_x, std::max(x[i], next_x[i]));
+            high_y = std::max(high_y, std::max(y[i], next_y[i]));
+        }
+        boxes[block]              = low_x;
+        boxes[block + blocks]     = low_y;
+        boxes[block + 2 * blocks] = high_x;
+        boxes[block + 3 * blocks] = high_y;
+    }
+    const OutlineBlocks outline{ x, y, next_x, next_y, next.get(), boxes, blocks };
+#ifdef PANCAKE_X86_ASM
+    if (use_outline_clear)
+        return pancake_outline_clear(&outline, reach) != 0;
+#endif
+    return outline_clear_plain(outline, reach);
+}
+
+}
+
 void fixSelfIntersections(const coord_t epsilon, Polygons &thiss)
 {
     if (epsilon < 1)
         return;
 
     const int64_t half_epsilon = (epsilon + 1) / 2;
+    if (keeps_clear_of_itself(thiss, double(half_epsilon + 2)))
+        return;
 
     const coord_t grid_size  = scaled<coord_t>(2.);
     auto              query_grid = createLocToLineGrid(thiss, grid_size);
@@ -230,10 +330,10 @@ void fixSelfIntersections(const coord_t epsilon, Polygons &thiss)
         const size_t pathlen = thiss[poly_idx].size();
         for (size_t point_idx = 0; point_idx < pathlen; ++point_idx) {
             Point &pt = thiss[poly_idx][point_idx];
-            for (const auto &line : query_grid->getNearby(pt, epsilon)) {
+            query_grid->processNearby(Point(pt), epsilon, [&](const PolygonsPointIndex &line) {
                 const size_t line_next_idx = (line.point_idx + 1) % thiss[line.poly_idx].size();
                 if (poly_idx == line.poly_idx && (point_idx == line.point_idx || point_idx == line_next_idx))
-                    continue;
+                    return true;
 
                 const Line segment(thiss[line.poly_idx][line.point_idx], thiss[line.poly_idx][line_next_idx]);
                 Point      segment_closest_point;
@@ -248,7 +348,8 @@ void fixSelfIntersections(const coord_t epsilon, Polygons &thiss)
                     pt.x() += (-vec.y() * move_dist) / len;
                     pt.y() += (vec.x() * move_dist) / len;
                 }
-            }
+                return true;
+            });
         }
     }
 }
@@ -401,16 +502,120 @@ void removeColinearEdges(Polygons &thiss, const double max_deviation_angle = 0.0
     }
 }
 
+WallToolPaths::WallToolPaths(WallToolPaths &same_outline, const size_t inset_count)
+    : WallToolPaths(same_outline.outline, same_outline.bead_width_0, same_outline.bead_width_x, inset_count, same_outline.wall_0_inset, same_outline.layer_height, same_outline.m_params)
+{
+    if (!same_outline.m_diagram)
+        same_outline.m_diagram = same_outline.make_diagram();
+    m_diagram = same_outline.m_diagram;
+}
+
+struct WallToolPaths::Repeated
+{
+    static constexpr size_t max_points = 8192;
+    static constexpr size_t entry_points = 32;
+
+    struct Entry
+    {
+        size_t              hash;
+        Polygons            outline;
+        coord_t             bead_width_0, bead_width_x, wall_0_inset;
+        size_t              inset_count;
+        coordf_t            layer_height;
+        WallToolPathsParams params;
+        size_t              points;
+
+        std::vector<VariableWidthLines> toolpaths;
+        Polygons                        inner_contour;
+
+        bool answers(const WallToolPaths &walls) const
+        {
+            return bead_width_0 == walls.bead_width_0 && bead_width_x == walls.bead_width_x && wall_0_inset == walls.wall_0_inset &&
+                   inset_count == walls.inset_count && layer_height == walls.layer_height && params == walls.m_params && outline == walls.outline;
+        }
+    };
+
+    static size_t hash_of(const Polygons &outline)
+    {
+        size_t hash = outline.size();
+        for (const Polygon &polygon : outline) {
+            boost::hash_combine(hash, polygon.size());
+            for (const Point &point : polygon.points) {
+                boost::hash_combine(hash, point.x());
+                boost::hash_combine(hash, point.y());
+            }
+        }
+        return hash;
+    }
+
+    std::shared_ptr<const Entry> find(size_t hash, const WallToolPaths &walls)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if ((*it)->hash == hash && (*it)->answers(walls)) {
+                entries.splice(entries.begin(), entries, it);
+                return entries.front();
+            }
+        return nullptr;
+    }
+
+    void keep(size_t hash, const WallToolPaths &walls)
+    {
+        const size_t count = count_points(walls.outline) + entry_points;
+        if (count > max_points)
+            return;
+        auto entry = std::make_shared<const Entry>(Entry{ hash, walls.outline, walls.bead_width_0, walls.bead_width_x, walls.wall_0_inset, walls.inset_count,
+                                                          walls.layer_height, walls.m_params, count, walls.toolpaths, walls.inner_contour });
+        std::list<std::shared_ptr<const Entry>> dropped;
+        std::lock_guard<std::mutex>             lock(mutex);
+        entries.push_front(std::move(entry));
+        for (points += count; points > max_points; dropped.splice(dropped.begin(), entries, std::prev(entries.end())))
+            points -= entries.back()->points;
+    }
+
+    void forget()
+    {
+        std::list<std::shared_ptr<const Entry>> dropped;
+        std::lock_guard<std::mutex>             lock(mutex);
+        dropped.swap(entries);
+        points = 0;
+    }
+
+    std::mutex                              mutex;
+    std::list<std::shared_ptr<const Entry>> entries;
+    size_t                                  points = 0;
+
+    static Repeated& instance()
+    {
+        static Repeated repeated;
+        return repeated;
+    }
+};
+
+void WallToolPaths::forget_repeated() { Repeated::instance().forget(); }
+
 const std::vector<VariableWidthLines> &WallToolPaths::generate()
 {
     if (this->inset_count < 1)
         return toolpaths;
 
+    const size_t hash = Repeated::hash_of(outline);
+    if (const auto known = Repeated::instance().find(hash, *this)) {
+        toolpaths     = known->toolpaths;
+        inner_contour = known->inner_contour;
+    } else {
+        this->trace_walls();
+        Repeated::instance().keep(hash, *this);
+    }
+    toolpaths_generated = true;
+    return toolpaths;
+}
+
+std::shared_ptr<const OutlineDiagram> WallToolPaths::make_diagram() const
+{
     const coord_t smallest_segment = m_params.wall_maximum_resolution;
     const coord_t allowed_distance = m_params.wall_maximum_deviation;
     const coord_t epsilon_offset = (allowed_distance / 2) - 1;
-    const double  transitioning_angle = Geometry::deg2rad(m_params.wall_transition_angle);
-    const coord_t discretization_step_size = scaled<coord_t>(0.8);
 
     Polygons prepared_outline = offset(offset(offset(outline, -epsilon_offset), epsilon_offset * 2), -epsilon_offset);
     simplify(prepared_outline, smallest_segment, allowed_distance);
@@ -422,11 +627,21 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
     removeSmallAreas(prepared_outline, small_area_length * small_area_length, false);
 
     prepared_outline = union_(prepared_outline);
+    if (area(prepared_outline) <= 0)
+        prepared_outline.clear();
+    return std::make_shared<const OutlineDiagram>(std::move(prepared_outline));
+}
 
-    if (area(prepared_outline) <= 0) {
-        assert(toolpaths.empty());
-        return toolpaths;
-    }
+void WallToolPaths::trace_walls()
+{
+    const double  transitioning_angle = Geometry::deg2rad(m_params.wall_transition_angle);
+    const coord_t discretization_step_size = scaled<coord_t>(0.8);
+
+    std::shared_ptr<const OutlineDiagram> diagram = m_diagram ? m_diagram : this->make_diagram();
+    if (m_shares_diagram)
+        m_diagram = diagram;
+    if (diagram->outline.empty())
+        return;
 
     const float external_perimeter_extrusion_width = Flow::rounded_rectangle_extrusion_width_from_spacing(unscale<float>(bead_width_0), float(this->layer_height));
     const float perimeter_extrusion_width          = Flow::rounded_rectangle_extrusion_width_from_spacing(unscale<float>(bead_width_x), float(this->layer_height));
@@ -457,7 +672,7 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
     const coord_t allowed_filter_deviation = wall_transition_filter_deviation;
     SkeletalTrapezoidation wall_maker
     (
-        prepared_outline,
+        *diagram,
         *beading_strat,
         beading_strat->getTransitioningAngle(),
         discretization_step_size,
@@ -465,6 +680,7 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
         allowed_filter_deviation,
         wall_transition_length
     );
+    diagram.reset();
     wall_maker.generateToolpaths(toolpaths);
 
     stitchToolPaths(toolpaths, this->bead_width_x);
@@ -481,8 +697,6 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
                           {
                               return l.front().inset_idx < r.front().inset_idx;
                           }) && "WallToolPaths should be sorted from the outer 0th to inner_walls");
-    toolpaths_generated = true;
-    return toolpaths;
 }
 
 void WallToolPaths::stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, const coord_t bead_width_x)
@@ -550,7 +764,7 @@ void WallToolPaths::stitchToolPaths(std::vector<VariableWidthLines> &toolpaths, 
             }
         }
 #endif
-        wall_lines = stitched_polylines;
+        wall_lines = std::move(stitched_polylines);
 
         for (ExtrusionLine& wall_polygon : closed_polygons)
         {
@@ -638,7 +852,7 @@ void WallToolPaths::separateOutInnerContour()
     std::vector<VariableWidthLines> contour_paths;
     contour_paths.reserve(toolpaths.size() / inset_count);
     inner_contour.clear();
-    for (const VariableWidthLines &inset : toolpaths) {
+    for (VariableWidthLines &inset : toolpaths) {
         if (inset.empty())
             continue;
         bool is_contour = false;
@@ -665,7 +879,7 @@ void WallToolPaths::separateOutInnerContour()
                     inner_contour.emplace_back(line.toPolygon());
             }
         } else {
-            actual_toolpaths.emplace_back(inset);
+            actual_toolpaths.emplace_back(std::move(inset));
         }
     }
     if (!actual_toolpaths.empty())
@@ -698,57 +912,147 @@ bool WallToolPaths::removeEmptyToolPaths(std::vector<VariableWidthLines> &toolpa
     return toolpaths.empty();
 }
 
+namespace {
+
+struct PackedWalls
+{
+    const double  *x, *y;
+    const int32_t *w;
+    const double  *boxes;
+    size_t         box_stride;
+};
+
+struct BlockRange { size_t first, count; };
+
+constexpr size_t block_size         = 8;
+constexpr float  diagonal_extension = 1.9f;
+
+coord_t reach(coord_t a, coord_t b) { return coord_t((a + b) / 2 * diagonal_extension); }
+
+coord_t pack_line_plain(const ExtrusionJunction *junctions, size_t count, double *x, double *y, int32_t *w, double *boxes, size_t box_stride)
+{
+    coord_t max_w = 0;
+    for (size_t first = 0; first < count; first += block_size, ++boxes) {
+        double *low_x = boxes, *low_y = boxes + box_stride, *high_x = low_y + box_stride, *high_y = high_x + box_stride;
+        *low_x = *low_y   = std::numeric_limits<double>::max();
+        *high_x = *high_y = std::numeric_limits<double>::lowest();
+        for (size_t i = first; i < first + block_size; ++i) {
+            const ExtrusionJunction &junction = junctions[std::min(i, count - 1)];
+            x[i]    = double(junction.p.x());
+            y[i]    = double(junction.p.y());
+            w[i]    = int32_t(junction.w);
+            max_w   = std::max(max_w, junction.w);
+            *low_x  = std::min(*low_x, x[i]);
+            *low_y  = std::min(*low_y, y[i]);
+            *high_x = std::max(*high_x, x[i]);
+            *high_y = std::max(*high_y, y[i]);
+        }
+    }
+    return max_w;
+}
+
+int lines_near_plain(const BlockRange &a, const BlockRange &b, const PackedWalls &walls, double max_reach)
+{
+    const double *low_x = walls.boxes, *low_y = low_x + walls.box_stride, *high_x = low_y + walls.box_stride, *high_y = high_x + walls.box_stride;
+    for (size_t i = a.first; i < a.first + a.count; ++i)
+        for (size_t j = b.first; j < b.first + b.count; ++j) {
+            if (low_x[j] > high_x[i] + max_reach || low_y[j] > high_y[i] + max_reach || high_x[j] < low_x[i] - max_reach || high_y[j] < low_y[i] - max_reach)
+                continue;
+            for (size_t p = i * block_size; p < (i + 1) * block_size; ++p)
+                for (size_t q = j * block_size; q < (j + 1) * block_size; ++q) {
+                    const double dx = walls.x[p] - walls.x[q], dy = walls.y[p] - walls.y[q], limit = double(reach(walls.w[p], walls.w[q]));
+                    if (limit >= 0. && dx * dx + dy * dy <= limit * limit)
+                        return 1;
+                }
+        }
+    return 0;
+}
+
+#ifdef PANCAKE_X86_ASM
+static_assert(sizeof(ExtrusionJunction) == 32 && offsetof(ExtrusionJunction, p) == 0 && offsetof(ExtrusionJunction, w) == 16);
+extern "C" coord_t pancake_pack_line(const ExtrusionJunction *junctions, size_t count, double *x, double *y, int32_t *w, double *boxes, size_t box_stride_bytes);
+extern "C" int     pancake_lines_near(const BlockRange *a, const BlockRange *b, const PackedWalls *walls, double max_reach);
+const bool use_wall_order = avx512_enabled("PANCAKE_DISABLE_ORDER_ASM");
+#endif
+
+}
+
 WallToolPaths::ExtrusionLineSet WallToolPaths::getRegionOrder(const std::vector<ExtrusionLine *> &input, const bool outer_to_inner)
 {
     ExtrusionLineSet order_requirements;
 
-    coord_t max_line_w = 0u;
-    for (const ExtrusionLine *line : input)
-        for (const ExtrusionJunction &junction : *line)
-            max_line_w = std::max(max_line_w, junction.w);
-    if (max_line_w == 0u)
+    size_t blocks_count = 0;
+    size_t min_inset = std::numeric_limits<size_t>::max(), max_inset = 0;
+    for (const ExtrusionLine *line : input) {
+        if (line->empty())
+            continue;
+        blocks_count += (line->size() + block_size - 1) / block_size;
+        min_inset = std::min(min_inset, line->inset_idx);
+        max_inset = std::max(max_inset, line->inset_idx);
+    }
+    if (blocks_count == 0 || min_inset == max_inset)
         return order_requirements;
 
-    struct LineLoc
+    const std::unique_ptr<double[]>  coordinates(new double[blocks_count * (2 * block_size + 4)]);
+    const std::unique_ptr<int32_t[]> widths(new int32_t[blocks_count * block_size]);
+    double *const                    xs = coordinates.get(), *const ys = xs + blocks_count * block_size, *const boxes = ys + blocks_count * block_size;
+
+    struct Wall
     {
-        ExtrusionJunction    j;
         const ExtrusionLine *line;
+        size_t               inset;
+        double               low_x, low_y, high_x, high_y;
+        coord_t              max_w;
+        BlockRange           blocks;
     };
-    struct Locator
-    {
-        Point operator()(const LineLoc &elem) { return elem.j.p; }
-    };
+    std::vector<Wall> walls;
+    walls.reserve(input.size());
+    size_t block = 0;
+    for (const ExtrusionLine *line : input) {
+        if (line->empty())
+            continue;
+        const BlockRange range{ block, (line->size() + block_size - 1) / block_size };
+        double *const    x = xs + block * block_size, *const y = ys + block * block_size;
+        int32_t *const   w = widths.get() + block * block_size;
+#ifdef PANCAKE_X86_ASM
+        const coord_t max_w = use_wall_order ? pancake_pack_line(line->junctions.data(), line->size(), x, y, w, boxes + block, blocks_count * sizeof(double)) :
+                                               pack_line_plain(line->junctions.data(), line->size(), x, y, w, boxes + block, blocks_count);
+#else
+        const coord_t max_w = pack_line_plain(line->junctions.data(), line->size(), x, y, w, boxes + block, blocks_count);
+#endif
+        const auto low  = [&](size_t side) { return *std::min_element(boxes + side * blocks_count + block, boxes + side * blocks_count + block + range.count); };
+        const auto high = [&](size_t side) { return *std::max_element(boxes + side * blocks_count + block, boxes + side * blocks_count + block + range.count); };
+        walls.push_back({ line, line->inset_idx, low(0), low(1), high(2), high(3), max_w, range });
+        block += range.count;
+    }
+    std::sort(walls.begin(), walls.end(), [](const Wall &l, const Wall &r) { return l.inset != r.inset ? l.inset < r.inset : l.low_x < r.low_x; });
 
-    constexpr float diagonal_extension = 1.9f;
-    const auto      searching_radius   = coord_t(max_line_w * diagonal_extension);
-    using GridT                        = SparsePointGrid<LineLoc, Locator>;
-    GridT grid(searching_radius);
-
-    for (const ExtrusionLine *line : input)
-        for (const ExtrusionJunction &junction : *line) grid.insert(LineLoc{junction, line});
-    for (const std::pair<const SquareGrid::GridPoint, LineLoc> &pair : grid) {
-        const LineLoc       &lineloc_here = pair.second;
-        const ExtrusionLine *here         = lineloc_here.line;
-        Point                loc_here     = pair.second.j.p;
-        std::vector<LineLoc> nearby_verts = grid.getNearby(loc_here, searching_radius);
-        for (const LineLoc &lineloc_nearby : nearby_verts) {
-            const ExtrusionLine *nearby = lineloc_nearby.line;
-            if (nearby == here)
+    const PackedWalls packed{ xs, ys, widths.get(), boxes, blocks_count };
+    coord_t           max_w = 0;
+    for (const Wall &wall : walls)
+        max_w = std::max(max_w, wall.max_w);
+    if (max_w == 0)
+        return order_requirements;
+    const double max_reach = double(reach(max_w, max_w));
+    for (size_t outer = 0, inner_begin = 0; outer < walls.size(); ++outer) {
+        const Wall &a = walls[outer];
+        while (inner_begin < walls.size() && walls[inner_begin].inset <= a.inset)
+            ++inner_begin;
+        for (size_t inner = inner_begin; inner < walls.size(); ++inner) {
+            const Wall &b = walls[inner];
+            if (b.inset != a.inset + 1 || b.low_x > a.high_x + max_reach)
+                break;
+            const double pair_reach = double(reach(a.max_w, b.max_w));
+            if (b.low_x > a.high_x + pair_reach || b.high_x < a.low_x - pair_reach || b.low_y > a.high_y + pair_reach || b.high_y < a.low_y - pair_reach)
                 continue;
-            if (nearby->inset_idx == here->inset_idx)
-                continue;
-            if (nearby->inset_idx > here->inset_idx + 1)
-                continue;
-            if (here->inset_idx > nearby->inset_idx + 1)
-                continue;
-            if (!shorter_then(loc_here - lineloc_nearby.j.p, (lineloc_here.j.w + lineloc_nearby.j.w) / 2 * diagonal_extension))
-                continue;
-            if ((nearby->inset_idx < here->inset_idx) == outer_to_inner) {
-                order_requirements.emplace(std::make_pair(nearby, here));
-            } else {
-                assert((nearby->inset_idx > here->inset_idx) == outer_to_inner);
-                order_requirements.emplace(std::make_pair(here, nearby));
-            }
+#ifdef PANCAKE_X86_ASM
+            const int near = use_wall_order ? pancake_lines_near(&a.blocks, &b.blocks, &packed, pair_reach) :
+                                              lines_near_plain(a.blocks, b.blocks, packed, pair_reach);
+#else
+            const int near = lines_near_plain(a.blocks, b.blocks, packed, pair_reach);
+#endif
+            if (near)
+                order_requirements.emplace(outer_to_inner ? std::make_pair(a.line, b.line) : std::make_pair(b.line, a.line));
         }
     }
     return order_requirements;

@@ -14,6 +14,29 @@ const repetierSoftware = "Repetier-Server"
 
 var repetierSlug = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,200}$`)
 
+type repetierDriver struct{ baseDriver }
+
+func (repetierDriver) capabilities() printerCapabilities {
+	return printerCapabilities{label: "Repetier Server", hostType: "repetier", output: "gcode", needsSecret: true, noTelemetry: true}
+}
+
+func (repetierDriver) importProfile(edit *connectionEdit, config map[string]string) {
+	edit.Slug = config["printhost_port"]
+}
+
+func (d repetierDriver) address(edit *connectionEdit, sp *storedPrinter) (*url.URL, error) {
+	u, err := d.baseDriver.address(edit, sp)
+	sp.Slug = edit.Slug
+	return u, err
+}
+
+func (repetierDriver) validate(p *PrinterConfig, _, _ string) error {
+	if err := validateURL(p); err != nil {
+		return err
+	}
+	return validateRepetierSlug(p.Slug)
+}
+
 func validateRepetierSlug(slug string) error {
 	if slug == "" {
 		return errors.New("Enter the Repetier Server printer slug from printer/list data[].slug.")
@@ -37,7 +60,7 @@ func repetierProbe(ctx context.Context, h *hostSession, base *url.URL) error {
 	return nil
 }
 
-func testRepetier(ctx context.Context, p *PrinterConfig, secret string) PrinterTest {
+func (repetierDriver) test(ctx context.Context, p *PrinterConfig, secret string) PrinterTest {
 	h, base, err := httpSession(ctx, p, secret)
 	if err == nil {
 		err = repetierProbe(ctx, h, base)
@@ -66,6 +89,26 @@ func testRepetier(ctx context.Context, p *PrinterConfig, secret string) PrinterT
 		return PrinterTest{OK: true, Stage: "ok", Message: "Connected to Repetier Server. " + name + " uses slug " + p.Slug + "."}
 	}
 	return hostFailure(fmt.Errorf("Repetier Server printer/list has no data[].slug matching %q.", p.Slug))
+}
+
+func (repetierDriver) send(ctx context.Context, u *upload) (string, error) {
+	h, base, err := httpSession(ctx, u.printer, u.secret)
+	if err != nil {
+		return "", err
+	}
+	if err := repetierProbe(ctx, h, base); err != nil {
+		return "", err
+	}
+	resp, err := h.upload(u, func(body io.Reader) (*http.Request, error) { return repetierUpload(ctx, base, u, body) })
+	if err != nil {
+		return "", err
+	}
+	resp.Body.Close()
+	return u.done(), nil
+}
+
+func (repetierDriver) status(ctx context.Context, mon *monitor, secret string) error {
+	return pollHTTP(ctx, mon, secret, statusRepetier)
 }
 
 func statusRepetier(ctx context.Context, h *hostSession, base *url.URL) (PrinterStatus, error) {

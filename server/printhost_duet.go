@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,13 +14,28 @@ import (
 
 func duetTime() string { return time.Now().Format("2006-01-02T15:04:05") }
 
-func duetConnect(ctx context.Context, h *hostSession, base *url.URL) (string, error) {
-	var reply struct {
-		Err        int    `json:"err"`
-		SessionKey *int64 `json:"sessionKey"`
-		Board      string `json:"boardType"`
+type duetDriver struct{ baseDriver }
+
+func (duetDriver) capabilities() printerCapabilities {
+	return printerCapabilities{label: "Duet (RepRapFirmware)", hostType: "duet", output: "gcode"}
+}
+
+func duetSession(ctx context.Context, p *PrinterConfig, secret string) (*hostSession, *url.URL, string, error) {
+	h, base, err := httpSession(ctx, p, "")
+	if err != nil {
+		return nil, nil, "", err
 	}
-	q := url.Values{"password": {cmpOr(h.secret, "reprap")}, "time": {duetTime()}}
+	board, err := duetConnect(ctx, h, base, secret)
+	return h, base, board, err
+}
+
+func duetConnect(ctx context.Context, h *hostSession, base *url.URL, password string) (string, error) {
+	var reply struct {
+		Err        replyCode `json:"err"`
+		SessionKey *int64    `json:"sessionKey"`
+		Board      string    `json:"boardType"`
+	}
+	q := url.Values{"password": {cmpOr(password, "reprap")}, "time": {duetTime()}}
 	code, err := h.call(ctx, "GET", base.JoinPath("/rr_connect").String()+"?"+q.Encode(), nil, &reply)
 	if code == 404 {
 		return "", errors.New("The Duet board didn't respond to rr_connect (SBC mode isn't supported yet—use standalone RepRapFirmware mode).")
@@ -50,7 +66,7 @@ func duetDisconnect(h *hostSession, base *url.URL) {
 
 func duetGcode(ctx context.Context, h *hostSession, base *url.URL, gcode string) error {
 	var reply struct {
-		Err *int `json:"err"`
+		Err *replyCode `json:"err"`
 	}
 	if _, err := h.call(ctx, "GET", base.JoinPath("/rr_gcode").String()+"?"+url.Values{"gcode": {gcode}}.Encode(), nil, &reply); err != nil {
 		return err
@@ -61,15 +77,21 @@ func duetGcode(ctx context.Context, h *hostSession, base *url.URL, gcode string)
 	return nil
 }
 
-func sendDuet(ctx context.Context, u *upload) (string, error) {
-	h, base, err := httpSession(ctx, u.printer, u.secret)
+func (duetDriver) test(ctx context.Context, p *PrinterConfig, secret string) PrinterTest {
+	h, base, board, err := duetSession(ctx, p, secret)
 	if err != nil {
-		return "", err
+		return hostFailure(err)
 	}
+	duetDisconnect(h, base)
+	return PrinterTest{OK: true, Stage: "ok", Message: "Connected to " + cmpOr(board, "the Duet board"), Model: board}
+}
+
+func (duetDriver) send(ctx context.Context, u *upload) (string, error) {
 	if strings.ContainsAny(u.filename, "\"\r\n") {
 		return "", errors.New("That file name contains characters not supported by Duet.")
 	}
-	if _, err := duetConnect(ctx, h, base); err != nil {
+	h, base, _, err := duetSession(ctx, u.printer, u.secret)
+	if err != nil {
 		return "", err
 	}
 	defer duetDisconnect(h, base)
@@ -86,49 +108,76 @@ func sendDuet(ctx context.Context, u *upload) (string, error) {
 	}
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 || !strings.Contains(strings.ReplaceAll(string(answer), " ", ""), `"err":0`) {
+	var saved struct {
+		Err *replyCode `json:"err"`
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 || decodeLoose(answer, &saved) != nil || saved.Err == nil || *saved.Err != 0 {
 		return "", fmt.Errorf("The Duet board couldn't save the uploaded file (HTTP %d).", resp.StatusCode)
 	}
 	if !u.start {
-		return "Uploaded " + u.filename + " to " + u.printer.Name + ".", nil
+		return u.done(), nil
 	}
 	u.starting()
 	if err := duetGcode(ctx, h, base, `M32 "0:/gcodes/`+u.filename+`"`); err != nil {
 		return "", fmt.Errorf("Uploaded %s, but couldn't start the print automatically: %w", u.filename, err)
 	}
-	return "Uploaded " + u.filename + " to " + u.printer.Name + " and started printing.", nil
+	return u.done(), nil
 }
 
-func controlDuet(ctx context.Context, p *PrinterConfig, secret, action string) error {
-	h, base, err := httpSession(ctx, p, secret)
+func (duetDriver) control(ctx context.Context, _ *Server, p *PrinterConfig, secret, action string) (*commandResult, error) {
+	h, base, _, err := duetSession(ctx, p, secret)
 	if err != nil {
-		return err
-	}
-	if _, err := duetConnect(ctx, h, base); err != nil {
-		return err
+		return nil, err
 	}
 	defer duetDisconnect(h, base)
 	switch action {
 	case "pause":
-		return duetGcode(ctx, h, base, "M25")
+		return nil, duetGcode(ctx, h, base, "M25")
 	case "resume":
-		return duetGcode(ctx, h, base, "M24")
+		return nil, duetGcode(ctx, h, base, "M24")
 	}
 	if err := duetGcode(ctx, h, base, "M25"); err != nil {
+		return nil, err
+	}
+	return nil, duetGcode(ctx, h, base, "M0")
+}
+
+func (duetDriver) controlDevice(ctx context.Context, _ *Server, p *PrinterConfig, secret string, in bambuControlRequest, _ PrinterStatus) (*commandResult, error) {
+	gcode, err := heaterGcode(in)
+	if err != nil {
+		return nil, err
+	}
+	h, base, _, err := duetSession(ctx, p, secret)
+	if err != nil {
+		return nil, err
+	}
+	defer duetDisconnect(h, base)
+	return nil, duetGcode(ctx, h, base, gcode)
+}
+
+const duetIdlePoll = 5 * time.Second
+
+func (duetDriver) status(ctx context.Context, mon *monitor, secret string) error {
+	h, base, _, err := duetSession(ctx, mon.cfg, secret)
+	if err != nil {
 		return err
 	}
-	return duetGcode(ctx, h, base, "M0")
+	defer duetDisconnect(h, base)
+	mon.idlePoll = duetIdlePoll
+	return mon.poll(ctx, 10*time.Second, func(ctx context.Context) (PrinterStatus, error) { return statusDuet(ctx, h, base) })
 }
 
 func statusDuet(ctx context.Context, h *hostSession, base *url.URL) (PrinterStatus, error) {
 	st := PrinterStatus{Online: true}
 	model := func(key string, out any) error {
 		var reply struct {
-			Result any `json:"result"`
+			Result json.RawMessage `json:"result"`
 		}
-		reply.Result = out
 		_, err := h.call(ctx, "GET", base.JoinPath("/rr_model").String()+"?"+url.Values{"key": {key}, "flags": {"d99vn"}}.Encode(), nil, &reply)
-		return err
+		if err != nil || len(reply.Result) == 0 {
+			return err
+		}
+		return decodeLoose(reply.Result, out)
 	}
 	var state struct {
 		Status string `json:"status"`

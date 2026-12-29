@@ -16,4 +16,3 @@ export function projectId() {
   }
   return id;
 }
-export const isProjectId = (id: string) => /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(id);

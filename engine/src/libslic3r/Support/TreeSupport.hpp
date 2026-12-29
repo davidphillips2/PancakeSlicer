@@ -23,7 +23,7 @@
 #include "libslic3r/Support/SupportParameters.hpp"
 #include "tbb/concurrent_unordered_map.h"
 #include "Flow.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "Fill/Lightning/Generator.hpp"
 #include "TreeModelVolumes.hpp"
 #include "TreeSupport3D.hpp"
@@ -259,6 +259,7 @@ public:
     float nodes_angle = 0;
     bool  has_sharp_tails = false;
     bool  has_cantilever = false;
+    bool  has_strips = false;
     double max_cantilever_dist = 0;
     SupportType support_type;
 

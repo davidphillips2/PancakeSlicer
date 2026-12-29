@@ -67,7 +67,7 @@ function build(d: PreviewData, m: THREE.Matrix4, w: number, h: number, range: [n
   const end = Math.min(range[1], d.loaded);
   for (let i = Math.max(1, range[0]); i < end; ++i) {
     if ((d.type[i] & 0x7f) !== MoveType.Extrude || st.shell[d.state[i]] === 0xff || hidden.has(d.role[i])) continue;
-    const x = d.pos[i * 4], y = d.pos[i * 4 + 1], z = d.pos[i * 4 + 2];
+    const x = d.pos[i * 3], y = d.pos[i * 3 + 1], z = d.pos[i * 3 + 2];
     const cw = e[3] * x + e[7] * y + e[11] * z + e[15];
     if (cw <= 0) continue;
     const cz = (e[2] * x + e[6] * y + e[10] * z + e[14]) / cw;
@@ -139,7 +139,7 @@ function labelCentres(d: PreviewData): Map<number, [number, number]> {
   for (let i = 1; i < d.loaded; ++i) {
     if ((d.type[i] & 0x7f) !== MoveType.Extrude) continue;
     const label = d.states!.label[d.state[i]];
-    const x = d.pos[i * 4], y = d.pos[i * 4 + 1];
+    const x = d.pos[i * 3], y = d.pos[i * 3 + 1];
     const b = boxes.get(label);
     if (!b) boxes.set(label, [x, y, x, y]);
     else (b[0] = Math.min(b[0], x)), (b[1] = Math.min(b[1], y)), (b[2] = Math.max(b[2], x)), (b[3] = Math.max(b[3], y));

@@ -32,22 +32,38 @@ export async function bootstrapAccessToken() {
   await bootstrapping;
 }
 
-function sendWithProgress(path: string, init: RequestInit, headers: Headers, onUpload: (fraction: number) => void): Promise<Response> {
+const STALL_MS = 60_000;
+const stalled = () => new TypeError('Oops! The connection stalled. Check your connection and try again.');
+
+function sendWithProgress(path: string, init: RequestInit, headers: Headers, onUpload: (fraction: number) => void, signal?: AbortSignal | null): Promise<Response> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('Upload canceled'));
     const xhr = new XMLHttpRequest();
+    const size = init.body instanceof Blob ? init.body.size : 0;
+    let timer: ReturnType<typeof setTimeout>, sent = 0;
+    const finish = (settle: () => void) => { clearTimeout(timer); signal?.removeEventListener('abort', cancel); settle(); };
+    const cancel = () => { finish(() => reject(new Error('Upload canceled'))); xhr.abort(); };
+    const watch = (ms = STALL_MS) => { clearTimeout(timer); timer = setTimeout(() => { finish(() => reject(stalled())); xhr.abort(); }, ms); };
+    signal?.addEventListener('abort', cancel, { once: true });
     xhr.open(init.method ?? 'GET', path);
     xhr.responseType = 'blob';
     headers.forEach((value, key) => xhr.setRequestHeader(key, value));
-    xhr.upload.onprogress = (e) => e.lengthComputable && onUpload(e.loaded / e.total);
-    xhr.onload = () => {
+    xhr.upload.onprogress = (e) => {
+      if (e.loaded > sent) { sent = e.loaded; watch(); }
+      if (e.lengthComputable) onUpload(e.loaded / e.total);
+    };
+    xhr.upload.onload = () => watch(STALL_MS + Math.min(size, 8 << 20) / 64);
+    xhr.onprogress = () => watch();
+    xhr.onload = () => finish(() => {
       const headers = new Headers();
       for (const line of xhr.getAllResponseHeaders().trim().split(/\r?\n/)) {
         const at = line.indexOf(':');
         if (at > 0) headers.set(line.slice(0, at).trim(), line.slice(at + 1).trim());
       }
       resolve(new Response(xhr.response, { status: xhr.status, statusText: xhr.statusText, headers }));
-    };
-    xhr.onerror = xhr.onabort = () => reject(new TypeError('Oops! Couldn\'t reach the server. Check your connection and try again.'));
+    });
+    xhr.onerror = xhr.onabort = () => finish(() => reject(new TypeError('Oops! Couldn\'t reach the server. Check your connection and try again.')));
+    watch();
     xhr.send(init.body as XMLHttpRequestBodyInit);
   });
 }
@@ -81,7 +97,7 @@ export async function mutation(path: string, init: RequestInit, retry = false, s
   const send = () => {
     const headers = new Headers(init.headers);
     headers.set('X-Orca-Session', sessionId);
-    return onUpload && import.meta.env.MODE !== 'demo' ? sendWithProgress(path, init, headers, onUpload) : fetch(path, { ...init, headers });
+    return onUpload && import.meta.env.MODE !== 'demo' ? sendWithProgress(path, init, headers, onUpload, signal ?? init.signal) : fetch(path, { ...init, headers, signal: signal ?? init.signal });
   };
   let response = await send();
   if (![502, 503, 504].includes(response.status)) serviceAnswered();

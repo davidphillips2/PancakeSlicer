@@ -119,13 +119,13 @@ static Polylines addTops(coordf_t Zpos, coordf_t gridSize, coordf_t lengthX, coo
           }
         }
       }
-      lines.push_back(newPoints);
+      lines.emplace_back(std::move(newPoints));
     }
   }
   return lines;
 }
 
-static Polylines makeEndPoints(const coordf_t Zpos, coordf_t gridSize, std::vector<coordf_t> critPoints,
+static Polylines makeEndPoints(const coordf_t Zpos, coordf_t gridSize, const std::vector<coordf_t> &critPoints,
                                coordf_t lengthX, coordf_t lengthY, coordf_t spacing, size_t multiline_count)
 {
   Polylines lines;
@@ -134,10 +134,14 @@ static Polylines makeEndPoints(const coordf_t Zpos, coordf_t gridSize, std::vect
   bool printHoriz = zCycle >= 0.5;
   int zFlipOffset = ((sgn(fmod(zCycle, 0.5) - 0.25) > 0) == printVert) ? 0 : 1;
   Polylines startLines, endLines;
+  startLines.reserve(multiline_count);
+  endLines.reserve(multiline_count);
   for(size_t li = 0; li < multiline_count; li++){
     coordf_t oAdj = (li - ((multiline_count - 1) / 2.)) * spacing;
     coordf_t dAdj = oAdj * sqrt(2);
     Polyline startLine, endLine;
+    startLine.points.reserve(4);
+    endLine.points.reserve(4);
     startLine.points.push_back(printHoriz ? Point(oAdj, -dAdj) : Point(-dAdj, oAdj));
     endLine.points.push_back(printHoriz ? Point(-oAdj, -dAdj) : Point(-dAdj, -oAdj));
     for(size_t pi = 0; pi < 2; pi++){
@@ -153,42 +157,43 @@ static Polylines makeEndPoints(const coordf_t Zpos, coordf_t gridSize, std::vect
     }
     startLine.points.push_back(printHoriz ? Point(oAdj, gridSize + dAdj) : Point(gridSize + dAdj, oAdj));
     endLine.points.push_back(printHoriz ? Point(-oAdj, gridSize + dAdj) : Point(gridSize + dAdj, -oAdj));
-    startLines.push_back(startLine);
-    endLines.push_back(endLine);
+    startLines.emplace_back(std::move(startLine));
+    endLines.emplace_back(std::move(endLine));
   }
   coordf_t gridMaxX = ceil((lengthX - EPSILON) / gridSize) * gridSize;
   coordf_t gridMaxY = ceil((lengthY - EPSILON) / gridSize) * gridSize;
+  const coordf_t span = printHoriz ? gridMaxY : gridMaxX;
+  const size_t est = span > 0 ? size_t(ceil(span / (gridSize * 2.)) + 1) * multiline_count * 2 : 0;
+  lines.reserve(est);
   for(size_t li = 0; li < multiline_count; li++){
     coordf_t mlFactor = (li - ((multiline_count - 1) / 2.)) * spacing;
-    for (coordf_t cLoc = zFlipOffset * gridSize; cLoc < ((printHoriz ? gridMaxY : gridMaxX) - EPSILON); cLoc += gridSize * 2) {
+    for (coordf_t cLoc = zFlipOffset * gridSize; cLoc < (span - EPSILON); cLoc += gridSize * 2) {
       Polyline tsLine(startLines[li]);
       Polyline teLine(endLines[li]);
       tsLine.translate(printVert ? Point(cLoc, -mlFactor) : Point(-mlFactor, cLoc));
       teLine.translate(printVert ? Point(cLoc, gridMaxY + mlFactor) : Point(gridMaxX + mlFactor, cLoc));
-      lines.push_back(tsLine);
-      lines.push_back(teLine);
+      lines.emplace_back(std::move(tsLine));
+      lines.emplace_back(std::move(teLine));
     }
   }
   return lines;
 }
 
-static Polyline patternPoints(const coordf_t Zpos, coordf_t gridSize, std::vector<coordf_t> critPoints,
+static Polyline patternPoints(const coordf_t Zpos, coordf_t gridSize, const std::vector<coordf_t> &critPoints,
                               coordf_t gridLength, coordf_t perpDir, int print_dir, coordf_t oAdj)
 {
   Polyline line;
   coordf_t dAdj = oAdj * (sqrt(2) - 1);
   coordf_t zCycle = fmod(Zpos + gridSize/2, gridSize * 2.) / (gridSize * 2.);
   int zFlipDirection = sgn(fmod(zCycle, 0.5) - 0.25);
-  bool hitEnd = false;
-  int endPi = -1;
   size_t pi = 0;
   size_t piOfs = 0;
-  line.points.push_back((print_dir == 1) ? Point(dAdj, 0.) : Point(0., dAdj));
   coordf_t gridMax = ceil((gridLength - EPSILON) / gridSize) * gridSize;
+  line.points.reserve(size_t(std::max<coordf_t>(0., gridMax / gridSize)) * 2 + 4);
+  line.points.push_back((print_dir == 1) ? Point(dAdj, 0.) : Point(0., dAdj));
   for (coordf_t cLoc = 0; cLoc < gridMax; cLoc += gridSize, piOfs = (piOfs + 2) % 4) {
     for(pi = piOfs; pi < (piOfs + 2); pi++){
       coordf_t offset = troctWave(critPoints[pi], gridSize, Zpos);
-      coordf_t offsetFlip = sgn(offset);
       coordf_t posFlip = floor(((pi + 1) % 4) / 2) * 2 - 1;
       coordf_t posLin = cLoc - (piOfs * gridSize / 2.) + critPoints[pi];
       coordf_t posPerp = offset * perpDir;
@@ -201,29 +206,28 @@ static Polyline patternPoints(const coordf_t Zpos, coordf_t gridSize, std::vecto
   return line;
 }
 
-  static Polylines makeZigZag(coordf_t Zpos, coordf_t gridSize, coordf_t lengthX, coordf_t lengthY,
+  static Polylines makeZigZag(coordf_t Zpos, coordf_t gridSize, const std::vector<coordf_t> &critPoints,
+                              coordf_t lengthX, coordf_t lengthY,
                               coordf_t spacing, size_t multiline_count)
 {
   Polylines lines;
-  std::vector<coordf_t> critPoints = getCriticalPoints(Zpos, gridSize);
   coordf_t zCycle = fmod(Zpos + gridSize/2, gridSize * 2.) / (gridSize * 2.);
   bool printVert = zCycle < 0.5;
-  BoundingBox extents;
   int perpDir = -1;
   int perpDirPattern = -1;
   coordf_t gridMax = ceil(((printVert ? lengthX : lengthY) - EPSILON) / gridSize) * gridSize;
+  if (gridMax > 0)
+    lines.reserve(size_t(ceil(gridMax / gridSize)) * multiline_count + multiline_count);
   for (coordf_t pPos = 0; pPos < gridMax; pPos += gridSize, perpDirPattern *= -1) {
     for (size_t li = 0; li < multiline_count; li++){
       coordf_t oAdj = (li - ((multiline_count - 1) / 2.)) * spacing;
-      Polyline newPoints;
-      newPoints = patternPoints(Zpos, gridSize, critPoints,
+      Polyline newPoints = patternPoints(Zpos, gridSize, critPoints,
                                 printVert ? lengthY : lengthX,
                                 perpDirPattern, printVert ? 1 : -1, oAdj);
       if (perpDir == 1)
         std::reverse(newPoints.points.begin(), newPoints.points.end());
       newPoints.translate(printVert ? Point(pPos + oAdj, 0.) : Point(0., pPos + oAdj));
-      extents.merge(newPoints.points);
-      lines.push_back(newPoints);
+      lines.emplace_back(std::move(newPoints));
       perpDir *= -1;
     }
   }
@@ -238,12 +242,12 @@ static Polylines makeGrid(coordf_t z, coordf_t zLast, coordf_t gridSize,
   bool printVert = zCycle < 0.5;
   coordf_t zCycleLast = fmod(zLast + gridSize/2, gridSize * 2.) / (gridSize * 2.);
   bool printVertLast = zCycleLast < 0.5;
-  Polylines result;
-  Polylines polyZag = makeZigZag(z, gridSize, lengthX, lengthY, spacing, multiline_count);
-  result.insert(result.end(), polyZag.begin(), polyZag.end());
   std::vector<coordf_t> critPoints = getCriticalPoints(z, gridSize);
+  Polylines result = makeZigZag(z, gridSize, critPoints, lengthX, lengthY, spacing, multiline_count);
   Polylines endPoints = makeEndPoints(z, gridSize, critPoints, lengthX, lengthY, spacing, multiline_count);
-  result.insert(result.end(), endPoints.begin(), endPoints.end());
+  result.reserve(result.size() + endPoints.size());
+  for (Polyline &pl : endPoints)
+    result.emplace_back(std::move(pl));
   if(completeTops && (printVert != printVertLast)){
     coordf_t layerHeight = (z - zLast) / (multiline_count * layer_count);
     size_t top_distance = 0;
@@ -254,7 +258,9 @@ static Polylines makeGrid(coordf_t z, coordf_t zLast, coordf_t gridSize,
       }
     }
     Polylines polytops = addTops(z, gridSize, lengthX, lengthY, spacing, multiline_count, top_distance);
-    result.insert(result.end(), polytops.begin(), polytops.end());
+    result.reserve(result.size() + polytops.size());
+    for (Polyline &pl : polytops)
+      result.emplace_back(std::move(pl));
   }
   return result;
 }
@@ -308,7 +314,7 @@ void Fill3DHoneycomb::_fill_surface_single(
       smooth_polyline_corners(pl, params.smooth_factor, scaled<double>(params.resolution));
     }
 
-    polylines = intersection_pl(std::move(polylines), to_polygons(expolygon));
+    polylines = intersection_pl(std::move(polylines), expolygon);
 
     if (! polylines.empty()) {
     const double minlength = scale_(0.8 * this->spacing);

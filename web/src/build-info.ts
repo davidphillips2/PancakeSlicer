@@ -2,7 +2,6 @@ import { appUrl } from './app-url';
 import { useSyncExternalStore } from 'react';
 import { version } from '../package.json';
 import { readHealth } from './api/health';
-import { SEP } from './separator';
 
 export const APP_VERSION = version;
 export const GITHUB_URL = 'https://github.com/ZimengXiong/PancakeSlicer';
@@ -29,10 +28,6 @@ export function useBuildInfo(): BuildInfo {
 }
 
 export const shortSha = (sha?: string) => sha?.slice(0, 7);
-export function buildLine(i: BuildInfo): string {
-  return [`PancakeSlicer v${APP_VERSION}`, i.about?.revision && `build ${shortSha(i.about.revision)}`,
-    i.engine && `engine ${i.engine}${i.engineSha ? ` ${shortSha(i.engineSha)}` : ''}`].filter(Boolean).join(SEP);
-}
 
 export function reportProblem() {
   const query = new URLSearchParams({ template: 'bug.yml', version: `v${APP_VERSION}`, os: navigator.userAgent });

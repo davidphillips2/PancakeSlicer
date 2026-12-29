@@ -61,6 +61,6 @@ export function preprintMaterialChecks(printer: PrinterRecord, status: PrinterSt
       if (f.requiredHRC && actual.length && actual.every((n) => n.type && nozzleHardness(n.type) !== undefined && nozzleHardness(n.type) < f.requiredHRC!))
         rows.push({ message: `${f.name ?? f.type} needs a nozzle hardness of at least ${f.requiredHRC} HRC, and your ${label.toLowerCase()} is softer.`, blocked: false });
     }
-    return rows.map((row) => ({ ...row, message: `Filament ${i + 1}: ${row.message}` }));
+    return rows.map((row) => ({ ...row, filament: i, message: `Filament ${i + 1}: ${row.message}` }));
   });
 }

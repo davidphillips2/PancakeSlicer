@@ -63,7 +63,7 @@ func foldersView(d *workspaceData) map[string]any {
 	return map[string]any{"revision": d.FolderRevision, "folders": list}
 }
 
-func (st *workspaceStore) folderRoutes(mux *http.ServeMux) {
+func (st *workspaceStore) folderRoutes(mux router) {
 	mux.HandleFunc("GET /api/folders", func(w http.ResponseWriter, r *http.Request) {
 		st.view(w, func(d *workspaceData) { writeJSON(w, 200, foldersView(d)) })
 	})

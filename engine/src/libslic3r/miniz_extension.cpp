@@ -1,5 +1,9 @@
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
 #include <cstddef>
 #include <cstdio>
+#include <limits>
+#include <vector>
+#include <zlib.h>
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/file_status.hpp>
@@ -110,6 +114,35 @@ bool open_zip_writer(mz_zip_archive *zip, const std::string &fname)
 
 bool close_zip_reader(mz_zip_archive *zip) { return close_zip(zip, true); }
 bool close_zip_writer(mz_zip_archive *zip) { return close_zip(zip, false); }
+
+bool extract_zip_entry_to_mem(mz_zip_archive *zip, const mz_zip_archive_file_stat &stat, void *dst, size_t dst_size)
+{
+    if (!zip || !dst || dst_size < size_t(stat.m_uncomp_size))
+        return false;
+    if (stat.m_method == MZ_DEFLATED && stat.m_comp_size > 0 && stat.m_uncomp_size > 0 &&
+        stat.m_comp_size <= std::numeric_limits<uInt>::max() &&
+        stat.m_uncomp_size <= std::numeric_limits<uInt>::max()) {
+        std::vector<unsigned char> comp(size_t(stat.m_comp_size));
+        if (mz_zip_reader_extract_to_mem(zip, stat.m_file_index, comp.data(), comp.size(), MZ_ZIP_FLAG_COMPRESSED_DATA)) {
+            z_stream zs{};
+            if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
+                zs.next_in   = comp.data();
+                zs.avail_in  = static_cast<uInt>(comp.size());
+                zs.next_out  = static_cast<Bytef *>(dst);
+                zs.avail_out = static_cast<uInt>(stat.m_uncomp_size);
+                const int rc = inflate(&zs, Z_FINISH);
+                const uLong out_len = zs.total_out;
+                inflateEnd(&zs);
+                if (rc == Z_STREAM_END && out_len == static_cast<uLong>(stat.m_uncomp_size)) {
+                    const uLong crc = crc32(0L, static_cast<const Bytef *>(dst), static_cast<uInt>(out_len));
+                    if (static_cast<mz_uint32>(crc) == stat.m_crc32)
+                        return true;
+                }
+            }
+        }
+    }
+    return mz_zip_reader_extract_to_mem(zip, stat.m_file_index, dst, dst_size, 0) != 0;
+}
 
 std::string decode_archive_entry_path(mz_zip_archive *zip, const mz_zip_archive_file_stat &stat)
 {

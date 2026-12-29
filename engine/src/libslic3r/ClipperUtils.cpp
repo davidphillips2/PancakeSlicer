@@ -5,12 +5,14 @@
 #include <cstdlib>
 #include <cassert>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
 
 #include "ClipperUtils.hpp"
+#include "ClipperPrepared.hpp"
 #include "AABBTreeIndirect.hpp"
 #include "BoundingBox.hpp"
 #include "Exception.hpp"
@@ -56,7 +58,7 @@ template<typename PointsType> inline void clip_clipper_polygon_with_subject_bbox
 
     enum class Side { Left = 1, Right = 2, Top = 4, Bottom = 8 };
 
-    auto sides = [bbox](const PointType &p) {
+    auto sides = [&bbox](const PointType &p) {
         return int(p.x() < bbox.min.x()) * int(Side::Left) + int(p.x() > bbox.max.x()) * int(Side::Right) + int(p.y() < bbox.min.y()) * int(Side::Bottom) +
                int(p.y() > bbox.max.y()) * int(Side::Top);
     };
@@ -64,27 +66,66 @@ template<typename PointsType> inline void clip_clipper_polygon_with_subject_bbox
     int          sides_prev = sides(src.back());
     int          sides_this = sides(src.front());
     const size_t last       = cnt - 1;
+    if (get_entire_polygons) {
+        for (size_t i = 0; i < last; ++i) {
+            if (const int common = sides_prev & sides_this; common != 0) {
+                size_t next = i + 1;
+                if (common & int(Side::Left))
+                    while (next <= last && src[next].x() < bbox.min.x()) ++next;
+                else if (common & int(Side::Right))
+                    while (next <= last && src[next].x() > bbox.max.x()) ++next;
+                else if (common & int(Side::Bottom))
+                    while (next <= last && src[next].y() < bbox.min.y()) ++next;
+                else
+                    while (next <= last && src[next].y() > bbox.max.y()) ++next;
+                if (next > i + 1) {
+                    i          = next - 1;
+                    sides_this = sides(src[i]);
+                    if (i == last)
+                        break;
+                }
+            }
+            int sides_next = sides(src[i + 1]);
+            if (sides_this == 0 || (sides_prev & sides_this & sides_next) == 0) {
+                out = src;
+                return;
+            }
+            sides_this = sides_next;
+        }
+        return;
+    }
     for (size_t i = 0; i < last; ++i) {
+        if (const int common = sides_prev & sides_this; common != 0) {
+            size_t next = i + 1;
+            if (common & int(Side::Left))
+                while (next <= last && src[next].x() < bbox.min.x()) ++next;
+            else if (common & int(Side::Right))
+                while (next <= last && src[next].x() > bbox.max.x()) ++next;
+            else if (common & int(Side::Bottom))
+                while (next <= last && src[next].y() < bbox.min.y()) ++next;
+            else
+                while (next <= last && src[next].y() > bbox.max.y()) ++next;
+            if (next > i + 1) {
+                i          = next - 1;
+                sides_this = sides(src[i]);
+                if (i == last)
+                    break;
+            }
+        }
         int sides_next = sides(src[i + 1]);
-        if (
-            sides_this == 0 ||
-            (sides_prev & sides_this & sides_next) == 0) {
+        if (sides_this == 0 || (sides_prev & sides_this & sides_next) == 0) {
+            if (out.empty())
+                out.reserve(cnt);
             out.emplace_back(src[i]);
             sides_prev = sides_this;
-        } else {
         }
         sides_this = sides_next;
     }
 
     if (!out.empty()) {
-        if (get_entire_polygons) {
-            out=src;
-        } else {
-            if (int sides_next = sides(out.front());
-            sides_this == 0 ||
-            (sides_prev & sides_this & sides_next) == 0)
+        if (int sides_next = sides(out.front());
+            sides_this == 0 || (sides_prev & sides_this & sides_next) == 0)
             out.emplace_back(src.back());
-        }
     }
 }
 
@@ -116,29 +157,44 @@ void clip_clipper_polygon_with_subject_bbox(const Polygon &src, const BoundingBo
 {
     Polygons out;
     out.reserve(src.size());
-    for (const Polygon &p : src) out.emplace_back(clip_clipper_polygon_with_subject_bbox(p, bbox));
-    out.erase(std::remove_if(out.begin(), out.end(), [](const Polygon &polygon) { return polygon.empty(); }), out.end());
+    Polygon tmp;
+    for (const Polygon &p : src) {
+        clip_clipper_polygon_with_subject_bbox(p, bbox, tmp);
+        if (!tmp.empty())
+            out.emplace_back(std::move(tmp));
+    }
     return out;
 }
 [[nodiscard]] Polygons clip_clipper_polygons_with_subject_bbox(const ExPolygon &src, const BoundingBox &bbox, const bool get_entire_polygons)
 {
     Polygons out;
     out.reserve(src.num_contours());
-    out.emplace_back(clip_clipper_polygon_with_subject_bbox(src.contour, bbox, get_entire_polygons));
-    for (const Polygon &p : src.holes) out.emplace_back(clip_clipper_polygon_with_subject_bbox(p, bbox, get_entire_polygons));
-    out.erase(std::remove_if(out.begin(), out.end(), [](const Polygon &polygon) { return polygon.empty(); }), out.end());
+    Polygon tmp;
+    clip_clipper_polygon_with_subject_bbox(src.contour.points, bbox, tmp.points, get_entire_polygons);
+    if (!tmp.empty())
+        out.emplace_back(std::move(tmp));
+    for (const Polygon &p : src.holes) {
+        clip_clipper_polygon_with_subject_bbox(p.points, bbox, tmp.points, get_entire_polygons);
+        if (!tmp.empty())
+            out.emplace_back(std::move(tmp));
+    }
     return out;
 }
 [[nodiscard]] Polygons clip_clipper_polygons_with_subject_bbox(const ExPolygons &src, const BoundingBox &bbox, const bool get_entire_polygons)
 {
     Polygons out;
     out.reserve(number_polygons(src));
-    for (const ExPolygon &p : src) {
-        Polygons temp = clip_clipper_polygons_with_subject_bbox(p, bbox, get_entire_polygons);
-        out.insert(out.end(), temp.begin(), temp.end());
+    Polygon tmp;
+    for (const ExPolygon &ep : src) {
+        clip_clipper_polygon_with_subject_bbox(ep.contour.points, bbox, tmp.points, get_entire_polygons);
+        if (!tmp.empty())
+            out.emplace_back(std::move(tmp));
+        for (const Polygon &p : ep.holes) {
+            clip_clipper_polygon_with_subject_bbox(p.points, bbox, tmp.points, get_entire_polygons);
+            if (!tmp.empty())
+                out.emplace_back(std::move(tmp));
+        }
     }
-
-    out.erase(std::remove_if(out.begin(), out.end(), [](const Polygon &polygon) {return polygon.empty(); }), out.end());
     return out;
 }
 }
@@ -199,9 +255,14 @@ C2::Paths64 to_paths64(PathsProvider &&paths)
     out.reserve(paths.size());
     for (const Points &path : paths) {
         C2::Path64 &dst = out.emplace_back();
-        dst.reserve(path.size());
-        for (const Point &pt : path)
-            dst.emplace_back(pt.x(), pt.y());
+        if constexpr (sizeof(Point) == sizeof(C2::Point64) && std::is_same_v<coord_t, int64_t>) {
+            const C2::Point64 *first = reinterpret_cast<const C2::Point64*>(path.data());
+            dst.assign(first, first + path.size());
+        } else {
+            dst.reserve(path.size());
+            for (const Point &pt : path)
+                dst.emplace_back(pt.x(), pt.y());
+        }
     }
     return out;
 }
@@ -221,10 +282,18 @@ bool append_offset_path(C2::Paths64 &out, const PathT &path, double shortest, C2
     if (end == C2::EndType::Polygon || end == C2::EndType::Joined)
         while (high > 0 && same(path[high], path[0]))
             -- high;
+    int apart = 1;
+    while (apart <= high && ! same(path[apart], path[apart - 1]))
+        ++ apart;
     C2::Path64 dst;
     dst.reserve(high + 1);
-    dst.emplace_back(px(path[0]), py(path[0]));
-    for (int i = 1, last = 0; i <= high; ++ i)
+    if constexpr (sizeof(path[0]) == sizeof(C2::Point64) && std::is_same_v<coord_t, int64_t>) {
+        const C2::Point64 *first = reinterpret_cast<const C2::Point64*>(path.data());
+        dst.assign(first, first + apart);
+    } else
+        for (int i = 0; i < apart; ++ i)
+            dst.emplace_back(px(path[i]), py(path[i]));
+    for (int i = apart, last = apart - 1; i <= high; ++ i)
         if (! same(path[i], path[last])) {
             dst.emplace_back(px(path[i]), py(path[i]));
             last = i;
@@ -237,6 +306,10 @@ bool append_offset_path(C2::Paths64 &out, const PathT &path, double shortest, C2
 
 inline Points c2_to_points(const C2::Path64 &path)
 {
+    if constexpr (sizeof(Point) == sizeof(C2::Point64) && std::is_same_v<coord_t, int64_t>) {
+        const Point *first = reinterpret_cast<const Point*>(path.data());
+        return Points(first, first + path.size());
+    }
     Points out;
     out.reserve(path.size());
     for (const C2::Point64 &pt : path)
@@ -389,29 +462,239 @@ ExPolygons c2_to_expolygons(const C2::PolyTree64 &tree)
     return out;
 }
 
+static_assert(sizeof(Point) == 2 * sizeof(coord_t) && alignof(Point) >= alignof(coord_t));
+
+struct ScopedClipper64
+{
+    C2::Clipper64                 *ptr;
+    std::vector<C2::PathView64>   *views;
+    bool                           borrowed;
+    std::optional<C2::Clipper64>   fallback;
+    std::vector<C2::PathView64>    fallback_views;
+
+    ScopedClipper64()
+    {
+        thread_local C2::Clipper64               tl_clipper;
+        thread_local std::vector<C2::PathView64> tl_views;
+        thread_local bool                        tl_in_use = false;
+        in_use_flag = &tl_in_use;
+        if (! tl_in_use) {
+            tl_in_use = true;
+            ptr       = &tl_clipper;
+            views     = &tl_views;
+            borrowed  = true;
+        } else {
+            fallback.emplace();
+            ptr      = &(*fallback);
+            views    = &fallback_views;
+            borrowed = false;
+        }
+    }
+
+    ~ScopedClipper64()
+    {
+        if (borrowed) {
+            ptr->ClearReuse();
+            views->clear();
+            if (views->capacity() > 4096)
+                std::vector<C2::PathView64>().swap(*views);
+            *in_use_flag = false;
+        }
+    }
+
+    C2::Clipper64 &get() { return *ptr; }
+
+    template<typename PathsProvider>
+    void add_subject(PathsProvider &&paths)
+    {
+        if constexpr (std::is_same_v<coord_t, int64_t>) {
+            views->clear();
+            views->reserve(paths.size());
+            for (const Points &p : paths)
+                views->push_back(C2::PathView64{ p.empty() ? nullptr : reinterpret_cast<const int64_t *>(p.data()->data()), p.size() });
+            ptr->AddSubjectView(views->data(), views->size());
+        } else {
+            ptr->AddSubject(to_paths64(std::forward<PathsProvider>(paths)));
+        }
+    }
+
+    template<typename PathsProvider>
+    void add_open_subject(PathsProvider &&paths)
+    {
+        if constexpr (std::is_same_v<coord_t, int64_t>) {
+            views->clear();
+            views->reserve(paths.size());
+            for (const Points &p : paths)
+                views->push_back(C2::PathView64{ p.empty() ? nullptr : reinterpret_cast<const int64_t *>(p.data()->data()), p.size() });
+            ptr->AddOpenSubjectView(views->data(), views->size());
+        } else {
+            ptr->AddOpenSubject(to_paths64(std::forward<PathsProvider>(paths)));
+        }
+    }
+
+    template<typename PathsProvider>
+    void add_clip(PathsProvider &&paths)
+    {
+        if constexpr (std::is_same_v<coord_t, int64_t>) {
+            views->clear();
+            views->reserve(paths.size());
+            for (const Points &p : paths)
+                views->push_back(C2::PathView64{ p.empty() ? nullptr : reinterpret_cast<const int64_t *>(p.data()->data()), p.size() });
+            ptr->AddClipView(views->data(), views->size());
+        } else {
+            ptr->AddClip(to_paths64(std::forward<PathsProvider>(paths)));
+        }
+    }
+
+    bool execute_polygons(C2::ClipType type, C2::FillRule fill, Polygons &out)
+    {
+        if constexpr (std::is_same_v<coord_t, int64_t>) {
+            return ptr->ExecuteDirectReuse(type, fill, &out, alloc_polygon_direct, finish_polygon_direct, false);
+        } else {
+            C2::Paths64 tmp;
+            if (! ptr->ExecuteReuse(type, fill, tmp))
+                return false;
+            out = c2_to_polygons(tmp);
+            return true;
+        }
+    }
+
+    bool execute_polylines(C2::ClipType type, C2::FillRule fill, Polylines &out)
+    {
+        if constexpr (std::is_same_v<coord_t, int64_t>) {
+            return ptr->ExecuteDirectReuse(type, fill, &out, alloc_polyline_direct, finish_polyline_direct, true);
+        } else {
+            C2::Paths64 closed, open;
+            if (! ptr->Execute(type, fill, closed, open))
+                return false;
+            out = c2_to_polylines(open);
+            return true;
+        }
+    }
+
+private:
+    bool *in_use_flag;
+
+    static int64_t *alloc_polygon_direct(void *ctx, size_t count, bool)
+    {
+        auto    *out = static_cast<Polygons *>(ctx);
+        Polygon &p   = out->emplace_back();
+        p.points.resize(count);
+        return reinterpret_cast<int64_t *>(p.points.data()->data());
+    }
+
+    static void finish_polygon_direct(void *ctx, size_t actual, bool)
+    {
+        auto *out = static_cast<Polygons *>(ctx);
+        if (actual == 0)
+            out->pop_back();
+        else
+            out->back().points.resize(actual);
+    }
+
+    static int64_t *alloc_polyline_direct(void *ctx, size_t count, bool is_open)
+    {
+        if (! is_open) {
+            thread_local std::vector<int64_t> discard;
+            discard.resize(count * 2);
+            return discard.data();
+        }
+        auto     *out = static_cast<Polylines *>(ctx);
+        Polyline &pl  = out->emplace_back();
+        pl.points.resize(count);
+        return reinterpret_cast<int64_t *>(pl.points.data()->data());
+    }
+
+    static void finish_polyline_direct(void *ctx, size_t actual, bool is_open)
+    {
+        if (! is_open)
+            return;
+        auto *out = static_cast<Polylines *>(ctx);
+        if (actual == 0)
+            out->pop_back();
+        else
+            out->back().points.resize(actual);
+    }
+};
+
+bool c2_nothing_left(C2::ClipType type, size_t subject_size, size_t clip_size)
+{
+    return (type == C2::ClipType::Intersection && (subject_size == 0 || clip_size == 0)) || (type == C2::ClipType::Difference && subject_size == 0) ||
+        (subject_size == 0 && clip_size == 0);
+}
+
+static_assert(sizeof(C2::Point64) == 2 * sizeof(int64_t));
+
+inline C2::PathView64 c2_view(const C2::Path64 &path) { return { path.empty() ? nullptr : &path.data()->x, path.size() }; }
+inline C2::PathView64 c2_view(const Points &path) { return { path.empty() ? nullptr : reinterpret_cast<const int64_t *>(path.data()->data()), path.size() }; }
+
+template<class PathsT>
+std::vector<C2::PathView64> c2_views(const PathsT &paths)
+{
+    std::vector<C2::PathView64> out;
+    out.reserve(paths.size());
+    for (const auto &path : paths)
+        out.emplace_back(c2_view(path));
+    return out;
+}
+
+template<class TSubject, class TClip, class... TOut>
+bool c2_clip_near(C2::ClipType type, const TSubject &subject, const TClip &clip, C2::FillRule fill, bool open, TOut &...out)
+{
+    static constexpr size_t too_small = 64;
+    if constexpr (! std::is_same_v<coord_t, int64_t>)
+        return false;
+    if (type != C2::ClipType::Intersection && type != C2::ClipType::Difference)
+        return false;
+    size_t count = 0;
+    for (const auto &path : subject)
+        count += path.size();
+    for (const auto &path : clip)
+        count += path.size();
+    if (count < too_small)
+        return false;
+    C2::PathIndex64 subject_index(c2_views(subject), C2::PathType::Subject, open);
+    C2::PathIndex64 clip_index(c2_views(clip), C2::PathType::Clip, false);
+    if (! C2::PathIndex64::WorthNarrowing(type, subject_index, clip_index))
+        return false;
+    ScopedClipper64 scoped;
+    scoped.get().PreserveCollinear(false);
+    return scoped.get().ExecuteNear(type, fill, subject_index, clip_index, out...);
+}
+
 template<class TOut>
 void c2_clip(C2::ClipType type, const C2::Paths64 &subject, const C2::Paths64 &clip, C2::FillRule fill, TOut &out)
 {
-    C2::Clipper64 clipper;
+    if (c2_nothing_left(type, subject.size(), clip.size()) || c2_clip_near(type, subject, clip, fill, false, out))
+        return;
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
     clipper.PreserveCollinear(false);
     clipper.AddSubject(subject);
     if (! clip.empty())
         clipper.AddClip(clip);
-    if (!clipper.Execute(type, fill, out))
+    if (! clipper.ExecuteReuse(type, fill, out))
         throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
 }
 
 Polylines c2_clip_open(C2::ClipType type, const C2::Paths64 &subject, const C2::Paths64 &clip)
 {
-    C2::Clipper64 clipper;
+    if (subject.empty())
+        return {};
+    if (clip.empty() && type == C2::ClipType::Intersection)
+        return {};
+    if (C2::Paths64 closed, open; c2_clip_near(type, subject, clip, C2::FillRule::NonZero, true, closed, open))
+        return c2_to_polylines(open);
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
     clipper.PreserveCollinear(false);
     clipper.AddOpenSubject(subject);
     if (! clip.empty())
         clipper.AddClip(clip);
-    C2::Paths64 closed, open;
-    if (!clipper.Execute(type, C2::FillRule::NonZero, closed, open))
+    Polylines out;
+    if (! scoped.execute_polylines(type, C2::FillRule::NonZero, out))
         throw Slic3r::RuntimeError("Clipper2 open-path clipping failed.");
-    return c2_to_polylines(open);
+    return out;
 }
 
 void c2_offset_setup(C2::ClipperOffset &co, float delta, JoinType joinType, double miterLimit)
@@ -454,7 +737,7 @@ void c2_offset_closed_paths(C2::Paths64 &&paths, float delta, JoinType joinType,
     if (c2_offset_as_group(paths, areas)) {
         if (delta < 0. && std::all_of(areas.begin(), areas.end(), [](double a) { return a == 0.; }))
             return;
-        co.AddPaths(paths, to_c2(joinType), C2::EndType::Polygon);
+        co.AddPaths(std::move(paths), to_c2(joinType), C2::EndType::Polygon);
         co.Execute(delta, out);
         return;
     }
@@ -473,11 +756,15 @@ void c2_offset_closed_paths(C2::Paths64 &&paths, float delta, JoinType joinType,
 template<class PathsT, class TOut>
 void c2_offset_closed(PathsT &&src, float delta, JoinType joinType, double miterLimit, TOut &out)
 {
+    if (src.size() == 0)
+        return;
     const double shortest = std::abs(delta * ClipperOffsetShortestEdgeFactor);
     C2::Paths64  paths;
     paths.reserve(src.size());
     for (const auto &path : src)
         append_offset_path(paths, path, shortest, C2::EndType::Polygon);
+    if (paths.empty())
+        return;
     c2_offset_closed_paths(std::move(paths), delta, joinType, miterLimit, out);
 }
 
@@ -517,9 +804,11 @@ void c2_offset_expolygons(const ExPolygonRange &src, float delta, JoinType joinT
                     std::reverse(paths.back().begin(), paths.back().end());
             }
     }
+    if (paths.empty())
+        return;
     C2::ClipperOffset co;
     c2_offset_setup(co, delta, joinType, miterLimit);
-    co.AddPaths(paths, to_c2(joinType), C2::EndType::Polygon);
+    co.AddPaths(std::move(paths), to_c2(joinType), C2::EndType::Polygon);
     co.Execute(delta, out);
 }
 
@@ -547,15 +836,19 @@ Polygons c2_offset_lines(PathsProvider &&src, float delta, JoinType joinType, do
         c2_offset_closed(std::forward<PathsProvider>(src), delta, joinType, miterLimit, out);
         return c2_to_polygons(out);
     }
+    if (src.size() == 0)
+        return {};
     const C2::EndType end      = to_c2(endType);
     const double      shortest = std::abs(delta * ClipperOffsetShortestEdgeFactor);
     C2::Paths64       paths;
     paths.reserve(src.size());
     for (const Points &path : src)
         append_offset_path(paths, path, shortest, end);
+    if (paths.empty())
+        return {};
     C2::ClipperOffset co;
     c2_offset_setup(co, delta, joinType, miterLimit);
-    co.AddPaths(paths, to_c2(joinType), end);
+    co.AddPaths(std::move(paths), to_c2(joinType), end);
     co.Execute(delta, out);
     return c2_to_polygons(out);
 }
@@ -563,6 +856,8 @@ Polygons c2_offset_lines(PathsProvider &&src, float delta, JoinType joinType, do
 template<class PathsProvider>
 C2::Paths64 c2_clip_paths(PathsProvider &&clip, ApplySafetyOffset do_safety_offset)
 {
+    if (clip.size() == 0)
+        return {};
     if (do_safety_offset == ApplySafetyOffset::No)
         return to_paths64(std::forward<PathsProvider>(clip));
     C2::Paths64 out;
@@ -582,7 +877,7 @@ Slic3r::Polygons offset(const Slic3r::Polygon &polygon, const float delta, JoinT
         return {};
     C2::ClipperOffset co;
     c2_offset_setup(co, delta, joinType, miterLimit);
-    co.AddPaths(paths, to_c2(joinType), C2::EndType::Polygon);
+    co.AddPaths(std::move(paths), to_c2(joinType), C2::EndType::Polygon);
     C2::Paths64 out;
     co.Execute(area < 0. ? - delta : delta, out);
     return c2_to_polygons(out);
@@ -712,9 +1007,34 @@ template<class TSubj, class TClip>
 static inline Polygons _clipper(ClipType clipType, TSubj &&subject, TClip &&clip, ApplySafetyOffset do_safety_offset)
 {
     assert(do_safety_offset == ApplySafetyOffset::No || clipType != ctUnion);
-    C2::Paths64 out;
-    c2_clip(to_c2(clipType), to_paths64(std::forward<TSubj>(subject)), c2_clip_paths(std::forward<TClip>(clip), do_safety_offset), C2::FillRule::NonZero, out);
-    return c2_to_polygons(out);
+    if (subject.size() == 0 && (clipType == ctIntersection || clipType == ctDifference || clip.size() == 0))
+        return {};
+    if (clip.size() == 0 && clipType == ctIntersection)
+        return {};
+    C2::Paths64 safety_clip;
+    const bool  use_safety = do_safety_offset == ApplySafetyOffset::Yes && clip.size() > 0;
+    if (use_safety)
+        c2_offset_closed(std::forward<TClip>(clip), ClipperSafetyOffset, DefaultJoinType, DefaultMiterLimit, safety_clip);
+    if (use_safety && safety_clip.empty() && clipType == ctIntersection)
+        return {};
+    C2::Paths64 near_out;
+    if (use_safety ? c2_clip_near(to_c2(clipType), subject, safety_clip, C2::FillRule::NonZero, false, near_out) :
+                     c2_clip_near(to_c2(clipType), subject, clip, C2::FillRule::NonZero, false, near_out))
+        return c2_to_polygons(near_out);
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    if (subject.size() > 0)
+        scoped.add_subject(std::forward<TSubj>(subject));
+    if (use_safety) {
+        if (! safety_clip.empty())
+            clipper.AddClip(safety_clip);
+    } else if (clip.size() > 0)
+        scoped.add_clip(std::forward<TClip>(clip));
+    Polygons out;
+    if (! scoped.execute_polygons(to_c2(clipType), C2::FillRule::NonZero, out))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
+    return out;
 }
 
 Slic3r::Polygons diff(const Slic3r::Polygon &subject, const Slic3r::Polygon &clip, ApplySafetyOffset do_safety_offset)
@@ -747,9 +1067,19 @@ Slic3r::Polygons intersection(const Slic3r::Polygons &subject, const Slic3r::Pol
     { return _clipper(ctIntersection, ClipperUtils::PolygonsProvider(subject), ClipperUtils::PolygonsProvider(clip), do_safety_offset); }
 Slic3r::Polygons intersection(const Slic3r::Polygons &subject, const Slic3r::Polygons &clip, PolyFillType fill_type)
 {
-    C2::Paths64 out;
-    c2_clip(C2::ClipType::Intersection, to_paths64(ClipperUtils::PolygonsProvider(subject)), to_paths64(ClipperUtils::PolygonsProvider(clip)), to_c2(fill_type), out);
-    return c2_to_polygons(out);
+    if (subject.empty() || clip.empty())
+        return {};
+    if (C2::Paths64 near_out; c2_clip_near(C2::ClipType::Intersection, ClipperUtils::PolygonsProvider(subject), ClipperUtils::PolygonsProvider(clip), to_c2(fill_type), false, near_out))
+        return c2_to_polygons(near_out);
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::PolygonsProvider(subject));
+    scoped.add_clip(ClipperUtils::PolygonsProvider(clip));
+    Polygons out;
+    if (! scoped.execute_polygons(C2::ClipType::Intersection, to_c2(fill_type), out))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
+    return out;
 }
 Slic3r::Polygons intersection(const Slic3r::ExPolygon &subject, const Slic3r::ExPolygon &clip, ApplySafetyOffset do_safety_offset)
     { return _clipper(ctIntersection, ClipperUtils::ExPolygonProvider(subject), ClipperUtils::ExPolygonProvider(clip), do_safety_offset); }
@@ -774,9 +1104,16 @@ Slic3r::Polygons union_(const Slic3r::ExPolygons &subject)
     { return _clipper(ctUnion, ClipperUtils::ExPolygonsProvider(subject), ClipperUtils::EmptyPathsProvider(), ApplySafetyOffset::No); }
 Slic3r::Polygons union_(const Slic3r::Polygons &subject, const PolyFillType fillType)
 {
-    C2::Paths64 out;
-    c2_clip(C2::ClipType::Union, to_paths64(ClipperUtils::PolygonsProvider(subject)), {}, to_c2(fillType), out);
-    return c2_to_polygons(out);
+    if (subject.empty())
+        return {};
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::PolygonsProvider(subject));
+    Polygons out;
+    if (! scoped.execute_polygons(C2::ClipType::Union, to_c2(fillType), out))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
+    return out;
 }
 
 Slic3r::Polygons union_(const Slic3r::Polygons &subject, const Slic3r::Polygons &subject2)
@@ -791,8 +1128,33 @@ template <typename TSubject, typename TClip>
 static ExPolygons _clipper_ex(ClipType clipType, TSubject &&subject,  TClip &&clip, ApplySafetyOffset do_safety_offset, PolyFillType fill_type = pftNonZero)
 {
     assert(do_safety_offset == ApplySafetyOffset::No || clipType != ctUnion);
+    if (subject.size() == 0 && (clipType == ctIntersection || clipType == ctDifference || clip.size() == 0))
+        return {};
+    if (clip.size() == 0 && clipType == ctIntersection)
+        return {};
+    C2::Paths64 safety_clip;
+    const bool  use_safety = do_safety_offset == ApplySafetyOffset::Yes && clip.size() > 0;
+    if (use_safety)
+        c2_offset_closed(std::forward<TClip>(clip), ClipperSafetyOffset, DefaultJoinType, DefaultMiterLimit, safety_clip);
+    if (use_safety && safety_clip.empty() && clipType == ctIntersection)
+        return {};
+    C2::PolyTree64 near_out;
+    if (use_safety ? c2_clip_near(to_c2(clipType), subject, safety_clip, to_c2(fill_type), false, near_out) :
+                     c2_clip_near(to_c2(clipType), subject, clip, to_c2(fill_type), false, near_out))
+        return c2_to_expolygons(near_out);
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    if (subject.size() > 0)
+        scoped.add_subject(std::forward<TSubject>(subject));
+    if (use_safety) {
+        if (! safety_clip.empty())
+            clipper.AddClip(safety_clip);
+    } else if (clip.size() > 0)
+        scoped.add_clip(std::forward<TClip>(clip));
     C2::PolyTree64 out;
-    c2_clip(to_c2(clipType), to_paths64(std::forward<TSubject>(subject)), c2_clip_paths(std::forward<TClip>(clip), do_safety_offset), to_c2(fill_type), out);
+    if (! clipper.ExecuteReuse(to_c2(clipType), to_c2(fill_type), out))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
     return c2_to_expolygons(out);
 }
 
@@ -891,9 +1253,95 @@ Slic3r::ExPolygons xor_ex(const Slic3r::ExPolygons &subject, const Slic3r::ExPol
     return _clipper_ex(ctXor, ClipperUtils::ExPolygonsProvider(subject), ClipperUtils::ExPolygonsProvider(clip), do_safety_offset);
 }
 
+struct PreparedClip::Data
+{
+    explicit Data(C2::Paths64 &&src) : paths(std::move(src)), index(c2_views(paths), C2::PathType::Clip, false) { index.BuildAll(); }
+    C2::Paths64             paths;
+    mutable C2::PathIndex64 index;
+};
+
+PreparedClip::PreparedClip(const Polygons &polygons) : m_data(std::make_unique<Data>(to_paths64(ClipperUtils::PolygonsProvider(polygons)))) {}
+PreparedClip::PreparedClip(const ExPolygons &expolygons) : m_data(std::make_unique<Data>(to_paths64(ClipperUtils::ExPolygonsProvider(expolygons)))) {}
+PreparedClip::~PreparedClip() = default;
+PreparedClip::PreparedClip(PreparedClip &&) noexcept = default;
+PreparedClip &PreparedClip::operator=(PreparedClip &&) noexcept = default;
+bool PreparedClip::empty() const { return m_data->paths.empty(); }
+
+template<class TSubject, class... TOut>
+static bool prepared_clip(C2::ClipType type, const TSubject &subject, const PreparedClip::Data &clip, bool open, TOut &...out)
+{
+    C2::PathIndex64 subject_index(c2_views(subject), C2::PathType::Subject, open);
+    ScopedClipper64 scoped;
+    scoped.get().PreserveCollinear(false);
+    return scoped.get().ExecuteNear(type, C2::FillRule::NonZero, subject_index, clip.index, out...);
+}
+
+template<class TOut, class TSubject>
+static TOut prepared_clip_closed(C2::ClipType type, const TSubject &subject, const PreparedClip &clip)
+{
+    const C2::Paths64 &paths = clip.data().paths;
+    std::conditional_t<std::is_same_v<TOut, Polygons>, C2::Paths64, C2::PolyTree64> out;
+    if (! c2_nothing_left(type, subject.size(), paths.size()) && ! prepared_clip(type, subject, clip.data(), false, out))
+        c2_clip(type, to_paths64(subject), paths, C2::FillRule::NonZero, out);
+    if constexpr (std::is_same_v<TOut, Polygons>)
+        return c2_to_polygons(out);
+    else
+        return c2_to_expolygons(out);
+}
+
+static Polylines prepared_clip_open(C2::ClipType type, const Polylines &subject, const PreparedClip &clip)
+{
+    const ClipperUtils::PolylinesProvider provider(subject);
+    if (c2_nothing_left(type, subject.size(), clip.data().paths.size()))
+        return {};
+    if (C2::Paths64 closed, open; prepared_clip(type, provider, clip.data(), true, closed, open))
+        return c2_to_polylines(open);
+    return c2_clip_open(type, to_paths64(provider), clip.data().paths);
+}
+
+ExPolygons intersection_ex(const Polygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<ExPolygons>(C2::ClipType::Intersection, ClipperUtils::PolygonsProvider(subject), clip); }
+ExPolygons intersection_ex(const ExPolygon &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<ExPolygons>(C2::ClipType::Intersection, ClipperUtils::ExPolygonProvider(subject), clip); }
+ExPolygons intersection_ex(const ExPolygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<ExPolygons>(C2::ClipType::Intersection, ClipperUtils::ExPolygonsProvider(subject), clip); }
+ExPolygons diff_ex(const Polygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<ExPolygons>(C2::ClipType::Difference, ClipperUtils::PolygonsProvider(subject), clip); }
+ExPolygons diff_ex(const ExPolygon &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<ExPolygons>(C2::ClipType::Difference, ClipperUtils::ExPolygonProvider(subject), clip); }
+ExPolygons diff_ex(const ExPolygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<ExPolygons>(C2::ClipType::Difference, ClipperUtils::ExPolygonsProvider(subject), clip); }
+Polygons intersection(const Polygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<Polygons>(C2::ClipType::Intersection, ClipperUtils::PolygonsProvider(subject), clip); }
+Polygons intersection(const ExPolygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<Polygons>(C2::ClipType::Intersection, ClipperUtils::ExPolygonsProvider(subject), clip); }
+Polygons diff(const Polygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<Polygons>(C2::ClipType::Difference, ClipperUtils::PolygonsProvider(subject), clip); }
+Polygons diff(const ExPolygons &subject, const PreparedClip &clip)
+    { return prepared_clip_closed<Polygons>(C2::ClipType::Difference, ClipperUtils::ExPolygonsProvider(subject), clip); }
+Polylines intersection_pl(const Polylines &subject, const PreparedClip &clip) { return prepared_clip_open(C2::ClipType::Intersection, subject, clip); }
+Polylines diff_pl(const Polylines &subject, const PreparedClip &clip) { return prepared_clip_open(C2::ClipType::Difference, subject, clip); }
+
 template<typename PathsProvider1, typename PathsProvider2>
 Polylines _clipper_pl_open(ClipType clipType, PathsProvider1 &&subject, PathsProvider2 &&clip)
-    { return c2_clip_open(to_c2(clipType), to_paths64(std::forward<PathsProvider1>(subject)), to_paths64(std::forward<PathsProvider2>(clip))); }
+{
+    if (subject.size() == 0)
+        return {};
+    if (clip.size() == 0 && clipType == ctIntersection)
+        return {};
+    if (C2::Paths64 closed, open; c2_clip_near(to_c2(clipType), subject, clip, C2::FillRule::NonZero, true, closed, open))
+        return c2_to_polylines(open);
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_open_subject(std::forward<PathsProvider1>(subject));
+    if (clip.size() > 0)
+        scoped.add_clip(std::forward<PathsProvider2>(clip));
+    Polylines out;
+    if (! scoped.execute_polylines(to_c2(clipType), C2::FillRule::NonZero, out))
+        throw Slic3r::RuntimeError("Clipper2 open-path clipping failed.");
+    return out;
+}
 
 static void _clipper_pl_recombine(Polylines &polylines)
 {
@@ -925,6 +1373,10 @@ static void _clipper_pl_recombine(Polylines &polylines)
 template<typename PathProvider1, typename PathProvider2>
 Polylines _clipper_pl_closed(ClipType clipType, PathProvider1 &&subject, PathProvider2 &&clip)
 {
+    if (subject.size() == 0)
+        return {};
+    if (clip.size() == 0 && clipType == ctIntersection)
+        return {};
     C2::Paths64 paths;
     paths.reserve(subject.size());
     for (const Points &poly : subject) {
@@ -1105,8 +1557,15 @@ static void traverse_pt_outside_in(const std::vector<const C2::PolyPath64*> &nod
 
 Polygons union_pt_chained_outside_in(const Polygons &subject)
 {
+    if (subject.empty())
+        return {};
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::PolygonsProvider(subject));
     C2::PolyTree64 tree;
-    c2_clip(C2::ClipType::Union, to_paths64(ClipperUtils::PolygonsProvider(subject)), {}, C2::FillRule::EvenOdd, tree);
+    if (! clipper.ExecuteReuse(C2::ClipType::Union, C2::FillRule::EvenOdd, tree))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
     std::vector<const C2::PolyPath64*> top_level;
     top_level.reserve(tree.Count());
     for (const auto &node : tree)
@@ -1118,22 +1577,43 @@ Polygons union_pt_chained_outside_in(const Polygons &subject)
 
 Polygons simplify_polygons(const Polygons &subject)
 {
-    C2::Paths64 out;
-    c2_clip(C2::ClipType::Union, to_paths64(ClipperUtils::PolygonsProvider(subject)), {}, C2::FillRule::NonZero, out);
-    return c2_to_polygons(out);
+    if (subject.empty())
+        return {};
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::PolygonsProvider(subject));
+    Polygons out;
+    if (! scoped.execute_polygons(C2::ClipType::Union, C2::FillRule::NonZero, out))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
+    return out;
 }
 
 ExPolygons simplify_polygons_ex(const Polygons &subject)
 {
+    if (subject.empty())
+        return {};
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::PolygonsProvider(subject));
     C2::PolyTree64 out;
-    c2_clip(C2::ClipType::Union, to_paths64(ClipperUtils::PolygonsProvider(subject)), {}, C2::FillRule::NonZero, out);
+    if (! clipper.ExecuteReuse(C2::ClipType::Union, C2::FillRule::NonZero, out))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
     return c2_to_expolygons(out);
 }
 
 Polygons top_level_islands(const Slic3r::Polygons &polygons)
 {
+    if (polygons.empty())
+        return {};
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::PolygonsProvider(polygons));
     C2::PolyTree64 tree;
-    c2_clip(C2::ClipType::Union, to_paths64(ClipperUtils::PolygonsProvider(polygons)), {}, C2::FillRule::EvenOdd, tree);
+    if (! clipper.ExecuteReuse(C2::ClipType::Union, C2::FillRule::EvenOdd, tree))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
     Polygons out;
     out.reserve(tree.Count());
     for (const auto &island : tree)
@@ -1143,8 +1623,15 @@ Polygons top_level_islands(const Slic3r::Polygons &polygons)
 
 ExPolygons top_level_expolygons(const ExPolygons &expolygons, ExPolygons *nested)
 {
+    if (expolygons.empty())
+        return {};
+    ScopedClipper64 scoped;
+    C2::Clipper64  &clipper = scoped.get();
+    clipper.PreserveCollinear(false);
+    scoped.add_subject(ClipperUtils::ExPolygonsProvider(expolygons));
     C2::PolyTree64 tree;
-    c2_clip(C2::ClipType::Union, to_paths64(ClipperUtils::ExPolygonsProvider(expolygons)), {}, C2::FillRule::EvenOdd, tree);
+    if (! clipper.ExecuteReuse(C2::ClipType::Union, C2::FillRule::EvenOdd, tree))
+        throw Slic3r::RuntimeError("Clipper2 polygon clipping failed.");
     ExPolygons out;
     out.reserve(tree.Count());
     const size_t                   first_nested = nested ? nested->size() : 0;

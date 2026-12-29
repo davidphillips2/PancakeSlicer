@@ -1,6 +1,6 @@
 import { appUrl } from '../app-url';
 import type { StoredDocBase } from './backend';
-import { putAsset, readAsset, requireWorkspaceService, routeKey, serviceRequest } from './service';
+import { forgetAssets, putAsset, readAsset, requireWorkspaceService, routeKey, serviceRequest } from './service';
 import { captureProjectWire, prepareOnce, projectJson as serviceJson, projectWrite } from './project-wire';
 import { projectId } from './identity';
 export interface ProjectFailure {
@@ -93,12 +93,20 @@ const serviceDraftStore: ProjectDraftStore = {
     const preparation = prepareOnce(pendingDrafts, key, async () => projectWrite(await capture.draft(projectId())));
     let request: RequestInit;
     try { request = await preparation; } finally { capture.release(); }
-    for (const key of Object.keys(draft.doc.files ?? {})) {
-      const blob = draft.blobs[key];
-      if (!(blob instanceof Blob)) throw new Error(`Oops! A 3D model file in this draft is missing: ${key}`);
-      await putAsset(key, blob);
-    }
-    const ack = await serviceJson<{sequence:number}>(draftPath(draft.id), request, false, 'project');
+    const files = Object.keys(draft.doc.files ?? {});
+    const upload = async () => {
+      for (const key of files) {
+        const blob = draft.blobs[key];
+        if (!(blob instanceof Blob)) throw new Error(`Oops! A 3D model file in this draft is missing: ${key}`);
+        await putAsset(key, blob);
+      }
+    };
+    const send = () => serviceJson<{sequence:number}>(draftPath(draft.id), request, false, 'project');
+    await upload();
+    const ack = await send().catch(async (error: unknown) => {
+      if ((error as { code?: string }).code !== 'asset_missing') throw error;
+      forgetAssets(files); await upload(); return send();
+    });
     if (!ack || ack.sequence !== draft.sequence) throw new Error('Oops! The server returned an unexpected response while saving your draft.');
     acknowledged.set(draft.id, Math.max(acknowledged.get(draft.id) ?? 0, ack.sequence));
     if (pendingDrafts.get(key) === preparation) pendingDrafts.delete(key);

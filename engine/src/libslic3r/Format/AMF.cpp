@@ -13,6 +13,7 @@
 #include <boost/nowide/cstdio.hpp>
 
 #include "../Exception.hpp"
+#include "libslic3r/I18N.hpp"
 #include "../Model.hpp"
 #include "../Geometry.hpp"
 #include "../LocalesUtils.hpp"

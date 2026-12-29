@@ -40,14 +40,10 @@ SparseLineGrid<ElemT, Locator>::SparseLineGrid(coord_t cell_size, size_t elem_re
 template<class ElemT, class Locator> void SparseLineGrid<ElemT, Locator>::insert(const Elem &elem)
 {
     const std::pair<Point, Point> line = m_locator(elem);
-    using GridMap                      = std::unordered_multimap<GridPoint, Elem, PointHash>;
-    std::function<bool(GridMap *, const GridPoint)> process_cell_func_ = [&elem](GridMap *m_grid, const GridPoint grid_loc) {
-        m_grid->emplace(grid_loc, elem);
+    const std::function<bool(const GridPoint)> process_cell_func = [this, &elem](const GridPoint grid_loc) {
+        this->m_grid.emplace(grid_loc, elem);
         return true;
     };
-    using namespace std::placeholders;
-    GridMap                             *m_grid = &(this->m_grid);
-    std::function<bool(const GridPoint)> process_cell_func(std::bind(process_cell_func_, m_grid, _1));
 
     SparseGrid<ElemT>::processLineCells(line, process_cell_func);
 }

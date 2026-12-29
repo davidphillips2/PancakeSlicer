@@ -5,6 +5,7 @@
 #define LIGHTNING_DISTANCE_FIELD_H
 
 #include "../../BoundingBox.hpp"
+#include "../../Line.hpp"
 #include "../../Point.hpp"
 #include "../../Polygon.hpp"
 #include "libslic3r/libslic3r.h"
@@ -17,6 +18,30 @@
 
 namespace Slic3r::FillLightning
 {
+
+class OutlineBlocks
+{
+public:
+    OutlineBlocks() = default;
+    explicit OutlineBlocks(const Polygons &outlines);
+
+    void add(const Polygon &contour);
+    void finish();
+
+    bool   empty() const { return m_empty; }
+    bool   contains_or_touches(const Point &point) const;
+    double nearest(const Point &point, Point &nearest_point, std::vector<double> &distances) const;
+
+private:
+    static constexpr size_t block_size = 8;
+
+    bool                m_empty = true;
+    Lines               m_lines;
+    std::vector<double> m_min_x;
+    std::vector<double> m_max_x;
+    std::vector<double> m_min_y;
+    std::vector<double> m_max_y;
+};
 
 class DistanceField
 {

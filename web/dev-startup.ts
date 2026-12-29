@@ -14,6 +14,8 @@ const STARTUP_MODULES = [
 
 const LATE_STARTUP = new Set(['src/plater/Plater3D.tsx', 'src/components/Navigator.tsx', 'src/preflight/marks.ts', 'src/plater/orientPrompt.ts']);
 
+const EARLY_VIEWS = ['/src/components/Sidebar.tsx', '/src/components/SettingsTab.tsx', '/src/components/CanvasOverlays.tsx', '/src/flow/resolved.ts'];
+
 const TIMESTAMP = /([?&])t=\d+&?/;
 const IMPORT = /([?&])import&?/;
 const strip = (url: string, re: RegExp) => url.replace(re, '$1').replace(/[?&]$/, '');
@@ -163,7 +165,7 @@ export function buildStartup(): Plugin {
       order: 'post',
       handler(_html, { bundle, chunk: entry }) {
         if (!bundle) return [];
-        const startup = new Set(STARTUP_MODULES.map((url) => path.join(root, url)));
+        const startup = new Set([...STARTUP_MODULES, ...EARLY_VIEWS].map((url) => path.join(root, url)));
         const chunks = new Map(Object.values(bundle).flatMap((c) => c.type === 'chunk' ? [[c.fileName, c] as const] : []));
         const seen = new Set<string | undefined>();
         const vite = (name: string | undefined) => {

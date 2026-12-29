@@ -1,4 +1,5 @@
 #include "../ClipperUtils.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "../ExPolygon.hpp"
 #include "../Surface.hpp"
 #include "../VariableWidth.hpp"
@@ -13,6 +14,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 
 #include "FillConcentricInternal.hpp"
+#include "../BandLines.hpp"
 #include <cassert>
 #include <cstddef>
 #include <algorithm>
@@ -21,7 +23,7 @@
 #include <utility>
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Flow.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 namespace Slic3r { class Surface; }
 
@@ -79,6 +81,9 @@ void FillConcentricInternal::fill_surface_extrusion(const Surface* surface, cons
             }
             thick_polylines_out.emplace_back(std::move(thick_polyline));
         }
+
+        if (this->spread_starts)
+            spread_ring_starts(thick_polylines_out, firts_poly_idx, this->layer_id);
 
         size_t j = firts_poly_idx;
         for (size_t i = firts_poly_idx; i < thick_polylines_out.size(); ++i) {

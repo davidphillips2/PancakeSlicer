@@ -5,6 +5,7 @@
 	"from": "system",
 	"setting_id": "m9SR0PtzYpYRKgSB",
 	"instantiation": "true",
+	"nonplanar_head": "qidi-q2",
 	"box_id": "1",
 	"printer_model": "Qidi Q2",
 	"gcode_flavor": "klipper",

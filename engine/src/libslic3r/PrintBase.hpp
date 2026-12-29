@@ -20,7 +20,7 @@
 #include "ObjectID.hpp"
 #include "Model.hpp"
 #include "PlaceholderParser.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 
 namespace Slic3r {
 

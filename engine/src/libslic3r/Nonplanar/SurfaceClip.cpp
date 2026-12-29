@@ -92,46 +92,170 @@ std::vector<KernelBox> kernel_boxes(const HeadEnvelope &head, double pitch, bool
 }
 
 template<class Op>
+void sliding_lines_1(const float *in, int n, int a, int b, float *out, std::vector<float> &g, std::vector<float> &h)
+{
+    a = std::max(a, -(n - 1));
+    b = std::min(b, n - 1);
+    if (a > b) {
+        std::fill(out, out + n, Op::identity);
+        return;
+    }
+    if (a <= -(n - 1) && b >= n - 1) {
+        float acc = Op::identity;
+        for (int i = 0; i < n; ++i)
+            acc = Op::apply(acc, in[i]);
+        std::fill(out, out + n, acc);
+        return;
+    }
+    if (a == b) {
+        for (int k = 0; k < n; ++k) {
+            const int idx = k + a;
+            out[k] = idx >= 0 && idx < n ? in[idx] : Op::identity;
+        }
+        return;
+    }
+    const int64_t w = int64_t(b) - a + 1;
+    const int64_t L = int64_t(n) + w - 1;
+    g.resize(size_t(L));
+    h.resize(size_t(L));
+    float *gp = g.data();
+    float *hp = h.data();
+    int64_t rem = 0;
+    for (int64_t m = 0; m < L; ++m) {
+        const int64_t idx = m + a;
+        const float s = idx >= 0 && idx < n ? in[idx] : Op::identity;
+        gp[m] = rem == 0 ? s : Op::apply(gp[m - 1], s);
+        if (++rem == w) rem = 0;
+    }
+    int64_t hrem = (L - 1) % w;
+    for (int64_t m = L - 1; m >= 0; --m) {
+        const int64_t idx = m + a;
+        const float s = idx >= 0 && idx < n ? in[idx] : Op::identity;
+        hp[m] = (hrem == w - 1 || m == L - 1) ? s : Op::apply(hp[m + 1], s);
+        if (--hrem < 0) hrem = w - 1;
+    }
+    const float *gp_off = gp + (w - 1);
+    for (int k = 0; k < n; ++k)
+        out[k] = Op::apply(hp[k], gp_off[k]);
+}
+
+template<class Op>
 void sliding_lines(const float *in, int n, int lanes, int a, int b, float *out, std::vector<float> &g, std::vector<float> &h)
 {
+    if (lanes == 1) {
+        sliding_lines_1<Op>(in, n, a, b, out, g, h);
+        return;
+    }
     a = std::max(a, -(n - 1));
     b = std::min(b, n - 1);
     if (a > b) {
         std::fill(out, out + size_t(n) * lanes, Op::identity);
         return;
     }
+    if (a <= -(n - 1) && b >= n - 1) {
+        g.assign(size_t(lanes), Op::identity);
+        float *acc = g.data();
+        for (int i = 0; i < n; ++i) {
+            const float *row = in + size_t(i) * lanes;
+            for (int l = 0; l < lanes; ++l)
+                acc[l] = Op::apply(acc[l], row[l]);
+        }
+        for (int k = 0; k < n; ++k)
+            std::copy_n(acc, lanes, out + size_t(k) * lanes);
+        return;
+    }
     const int64_t w = int64_t(b) - a + 1;
     const int64_t L = int64_t(n) + w - 1;
     g.resize(size_t(L) * lanes);
     h.resize(size_t(L) * lanes);
-    auto src = [&](int64_t m, int lane) {
+    float *gp = g.data();
+    float *hp = h.data();
+    int64_t rem = 0;
+    for (int64_t m = 0; m < L; ++m) {
         const int64_t idx = m + a;
-        return idx >= 0 && idx < n ? in[size_t(idx) * lanes + lane] : Op::identity;
-    };
-    for (int64_t m = 0; m < L; ++m)
+        float *dst = gp + size_t(m) * lanes;
+        if (rem == 0) {
+            if (idx >= 0 && idx < n)
+                std::copy_n(in + size_t(idx) * lanes, lanes, dst);
+            else
+                std::fill_n(dst, lanes, Op::identity);
+        } else {
+            const float *prev = dst - lanes;
+            if (idx >= 0 && idx < n) {
+                const float *src = in + size_t(idx) * lanes;
+                for (int l = 0; l < lanes; ++l)
+                    dst[l] = Op::apply(prev[l], src[l]);
+            } else {
+                std::copy_n(prev, lanes, dst);
+            }
+        }
+        if (++rem == w) rem = 0;
+    }
+    int64_t hrem = (L - 1) % w;
+    for (int64_t m = L - 1; m >= 0; --m) {
+        const int64_t idx = m + a;
+        float *dst = hp + size_t(m) * lanes;
+        if (hrem == w - 1 || m == L - 1) {
+            if (idx >= 0 && idx < n)
+                std::copy_n(in + size_t(idx) * lanes, lanes, dst);
+            else
+                std::fill_n(dst, lanes, Op::identity);
+        } else {
+            const float *next = dst + lanes;
+            if (idx >= 0 && idx < n) {
+                const float *src = in + size_t(idx) * lanes;
+                for (int l = 0; l < lanes; ++l)
+                    dst[l] = Op::apply(next[l], src[l]);
+            } else {
+                std::copy_n(next, lanes, dst);
+            }
+        }
+        if (--hrem < 0) hrem = w - 1;
+    }
+    const size_t off = size_t(w - 1) * lanes;
+    for (int k = 0; k < n; ++k) {
+        const size_t base = size_t(k) * lanes;
+        const float *hr = hp + base;
+        const float *gr = gp + base + off;
+        float *dst = out + base;
         for (int l = 0; l < lanes; ++l)
-            g[size_t(m) * lanes + l] = m % w == 0 ? src(m, l) : Op::apply(g[size_t(m - 1) * lanes + l], src(m, l));
-    for (int64_t m = L - 1; m >= 0; --m)
-        for (int l = 0; l < lanes; ++l)
-            h[size_t(m) * lanes + l] = (m % w == w - 1 || m == L - 1) ? src(m, l) : Op::apply(h[size_t(m + 1) * lanes + l], src(m, l));
-    for (int k = 0; k < n; ++k)
-        for (int l = 0; l < lanes; ++l)
-            out[size_t(k) * lanes + l] = Op::apply(h[size_t(k) * lanes + l], g[size_t(k + w - 1) * lanes + l]);
+            dst[l] = Op::apply(hr[l], gr[l]);
+    }
 }
 
 template<class Op>
-std::vector<float> rect_sliding(const std::vector<float> &in, int nx, int ny, int a, int b, bool inf_x, int c, int d, bool inf_y)
+void rect_sliding_into(const std::vector<float> &in, int nx, int ny, int a, int b, bool inf_x, int c, int d, bool inf_y,
+                       std::vector<float> &tmp, std::vector<float> &out)
 {
-    std::vector<float> tmp(in.size()), out(in.size());
+    tmp.resize(in.size());
+    out.resize(in.size());
     if (inf_y)
         c = -(ny - 1), d = ny - 1;
     if (inf_x)
         a = -(nx - 1), b = nx - 1;
+    if (inf_y && inf_x) {
+        float acc = Op::identity;
+        for (float v : in) acc = Op::apply(acc, v);
+        std::fill(out.begin(), out.end(), acc);
+        return;
+    }
     constexpr int block = 64;
     tbb::parallel_for(tbb::blocked_range<int>(0, int((int64_t(nx) + block - 1) / block)), [&](const tbb::blocked_range<int> &range) {
         std::vector<float> lane_in, lane_out, g, h;
         for (int blk = range.begin(); blk < range.end(); ++blk) {
             const int x0 = blk * block, lanes = std::min(block, nx - x0);
+            if (inf_y) {
+                lane_out.assign(size_t(lanes), Op::identity);
+                float *acc = lane_out.data();
+                for (int y = 0; y < ny; ++y) {
+                    const float *row = &in[size_t(y) * nx + x0];
+                    for (int l = 0; l < lanes; ++l)
+                        acc[l] = Op::apply(acc[l], row[l]);
+                }
+                for (int y = 0; y < ny; ++y)
+                    std::copy_n(acc, lanes, &tmp[size_t(y) * nx + x0]);
+                continue;
+            }
             lane_in.resize(size_t(ny) * lanes);
             lane_out.resize(size_t(ny) * lanes);
             for (int y = 0; y < ny; ++y)
@@ -141,26 +265,43 @@ std::vector<float> rect_sliding(const std::vector<float> &in, int nx, int ny, in
                 std::copy_n(&lane_out[size_t(y) * lanes], lanes, &tmp[size_t(y) * nx + x0]);
         }
     });
+    if (inf_y) {
+        std::vector<float> g, h;
+        sliding_lines_1<Op>(tmp.data(), nx, a, b, out.data(), g, h);
+        for (int y = 1; y < ny; ++y)
+            std::copy_n(out.data(), nx, &out[size_t(y) * nx]);
+        return;
+    }
     tbb::parallel_for(tbb::blocked_range<int>(0, ny), [&](const tbb::blocked_range<int> &range) {
         std::vector<float> g, h;
         for (int y = range.begin(); y < range.end(); ++y)
-            sliding_lines<Op>(&tmp[size_t(y) * nx], nx, 1, a, b, &out[size_t(y) * nx], g, h);
+            sliding_lines_1<Op>(&tmp[size_t(y) * nx], nx, a, b, &out[size_t(y) * nx], g, h);
     });
+}
+
+template<class Op>
+std::vector<float> rect_sliding(const std::vector<float> &in, int nx, int ny, int a, int b, bool inf_x, int c, int d, bool inf_y)
+{
+    std::vector<float> tmp, out;
+    rect_sliding_into<Op>(in, nx, ny, a, b, inf_x, c, d, inf_y, tmp, out);
     return out;
 }
 
-bool minorant_pass(std::vector<float> &cur, int nx, int ny, const std::vector<KernelBox> &boxes)
+bool minorant_pass(std::vector<float> &cur, int nx, int ny, const std::vector<KernelBox> &boxes,
+                   std::vector<float> &src, std::vector<float> &tmp, std::vector<float> &w)
 {
     bool changed = false;
+    src.resize(cur.size());
+    for (size_t i = 0; i < cur.size(); ++i)
+        src[i] = std::isnan(cur[i]) ? FInf : cur[i];
     for (const KernelBox &k : boxes) {
-        std::vector<float> src(cur.size());
-        std::transform(cur.begin(), cur.end(), src.begin(), [](float v) { return std::isnan(v) ? FInf : v; });
-        const std::vector<float> w = rect_sliding<MinOp>(src, nx, ny, -k.i1, -k.i0, k.inf_x, -k.j1, -k.j0, k.inf_y);
+        rect_sliding_into<MinOp>(src, nx, ny, -k.i1, -k.i0, k.inf_x, -k.j1, -k.j0, k.inf_y, tmp, w);
         const bool  self = (k.inf_x || (k.i0 <= 0 && 0 <= k.i1)) && (k.inf_y || (k.j0 <= 0 && 0 <= k.j1));
         const float z    = self ? std::max(k.z, 0.f) : k.z;
         for (size_t i = 0; i < cur.size(); ++i)
             if (!std::isnan(cur[i]) && w[i] + z < cur[i]) {
                 cur[i]  = w[i] + z;
+                src[i]  = cur[i];
                 changed = true;
             }
     }
@@ -176,10 +317,11 @@ HeightField head_lipschitz_minorant(const HeightField &S, const HeadEnvelope &he
     if (S.empty())
         return out;
     const std::vector<KernelBox> boxes = kernel_boxes(head, S.pitch(), true);
+    std::vector<float> src, tmp, w;
     for (int it = 0; it < max_iterations; ++it) {
         if (throw_if_canceled)
             throw_if_canceled();
-        if (!minorant_pass(out.data(), S.nx(), S.ny(), boxes))
+        if (!minorant_pass(out.data(), S.nx(), S.ny(), boxes, src, tmp, w))
             break;
     }
     return out;

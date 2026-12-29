@@ -12,11 +12,14 @@
 #include <vector>
 #include <utility>
 #include "../ClipperUtils.hpp"
+#include "libslic3r/SVG.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "../EdgeGrid.hpp"
+#include "../FloatLanes.hpp"
 #include "../Geometry.hpp"
 #include "../Geometry/Circle.hpp"
 #include "../Point.hpp"
-#include "../PrintConfig.hpp"
+#include "../DynamicPrintConfig.hpp"
 #include "../Surface.hpp"
 #include "../libslic3r.h"
 #include "../VariableWidth.hpp"
@@ -39,9 +42,13 @@
 #include "FillLine.hpp"
 #include "FillRectilinear.hpp"
 #include "FillAdaptive.hpp"
+#include "FillAdaptiveTriangles.hpp"
 #include "FillLightning.hpp"
 #include "FillConcentricInternal.hpp"
 #include "FillCrossHatch.hpp"
+#include "FillOneStroke.hpp"
+#include "FillOpenFlow.hpp"
+#include "FillStaggered.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/ShortestPath.hpp"
 #include "libslic3r/Line.hpp"
@@ -71,6 +78,7 @@ Fill* Fill::new_from_type(const InfillPattern type)
     case ipMonotonic:           return new FillMonotonic();
     case ipLine:                return new FillLine();
     case ipGrid:                return new FillGrid();
+    case ipFastGrid:            return new FillFastGrid();
     case ipLateralLattice:           return new FillLateralLattice();
     case ipTriangles:           return new FillTriangles();
     case ipStars:               return new FillStars();
@@ -79,8 +87,12 @@ Fill* Fill::new_from_type(const InfillPattern type)
     case ipArchimedeanChords:   return new FillArchimedeanChords();
     case ipHilbertCurve:        return new FillHilbertCurve();
     case ipOctagramSpiral:      return new FillOctagramSpiral();
+    case ipOneStroke:           return new FillOneStroke();
+    case ipOpenFlow:            return new FillOpenFlow();
+    case ipStaggeredTriangles:  return new FillStaggered();
     case ipAdaptiveCubic:       return new FillAdaptive::Filler();
     case ipSupportCubic:        return new FillAdaptive::Filler();
+    case ipAdaptiveTriangles:   return new FillAdaptiveTriangles::Filler();
     case ipSupportBase:         return new FillSupportBase();
     case ipLightning:           return new FillLightning::Filler();
     case ipConcentricInternal:  return new FillConcentricInternal();
@@ -199,7 +211,8 @@ void Fill::_create_gap_fill(const Surface* surface, const FillParams& params, Ex
     if (this->print_object_config == nullptr) return;
 
     if ((this->print_object_config->gap_fill_target.value == gftNowhere) ||
-        (surface->surface_type == stInternalSolid && this->print_object_config->gap_fill_target.value != gftEverywhere))
+        (surface->surface_type == stInternalSolid && this->print_object_config->gap_fill_target.value != gftEverywhere) ||
+        !(params.density >= 1.f) || is_bridge(params.extrusion_role) || this->no_overlap_expolygons.empty())
         return;
 
     Flow new_flow = params.flow;
@@ -915,15 +928,59 @@ void mark_boundary_segments_touching_infill(
     Polylines perimeter_overlaps;
 #endif
 
+    if (std::all_of(boundary_intersections.begin(), boundary_intersections.end(), [](const auto &points) { return points.empty(); }))
+        return;
+
 	EdgeGrid::Grid grid;
 	grid.set_bbox(boundary_bbox.inflated(distance_colliding * 1.43));
-	grid.create(boundary, coord_t(std::max(clip_distance, distance_colliding) + scale_(10.)));
+    const coord_t grid_min_res = std::max<coord_t>(coord_t(scale_(1.5)), coord_t(std::ceil(distance_colliding * 3.0 + scale_(0.5))));
+    const coord_t grid_max_dim = std::max(grid.bbox().size().x(), grid.bbox().size().y());
+    const coord_t grid_res     = std::max(grid_min_res, coord_t(grid_max_dim / 128));
+	grid.create(boundary, grid_res);
 
 	struct Visitor {
+        struct Boxes { FloatLanes min_x, max_x, min_y, max_y; };
+        struct CellBox { float min_x = FLT_MAX, max_x = -FLT_MAX, min_y = FLT_MAX, max_y = -FLT_MAX; };
+
 		Visitor(const EdgeGrid::Grid &grid,
                 const std::vector<Points> &boundary, const std::vector<std::vector<double>> &boundary_parameters, std::vector<std::vector<ContourIntersectionPoint*>> &boundary_intersections,
                 const double radius) :
-			grid(grid), boundary(boundary), boundary_parameters(boundary_parameters), boundary_intersections(boundary_intersections), radius(radius), trim_l_threshold(0.5 * radius) {}
+			grid(grid), boundary(boundary), boundary_parameters(boundary_parameters), boundary_intersections(boundary_intersections), radius(radius), trim_l_threshold(0.5 * radius), cols(grid.cols())
+        {
+            const size_t num_cells = grid.rows() * grid.cols();
+            this->first_boxes.reserve(num_cells + 1);
+            this->first_boxes.emplace_back(0);
+            this->cell_boxes.reserve(num_cells);
+            this->first_segs.reserve(num_cells + 1);
+            this->first_segs.emplace_back(0);
+            this->cell_stamp.assign(num_cells, 0);
+            for (coord_t iy = 0; iy < coord_t(grid.rows()); ++ iy)
+                for (coord_t ix = 0; ix < coord_t(grid.cols()); ++ ix) {
+                    const auto cell = grid.cell_data_range(iy, ix);
+                    CellBox   &cell_box = this->cell_boxes.emplace_back();
+                    size_t lane = 0;
+                    for (auto it = cell.first; it != cell.second; ++ it) {
+                        if (boundary_intersections[it->first].empty())
+                            continue;
+                        if (lane == 0)
+                            this->boxes.push_back({ FloatLanes::Constant(FLT_MAX), FloatLanes::Constant(-FLT_MAX), FloatLanes::Constant(FLT_MAX), FloatLanes::Constant(-FLT_MAX) });
+                        const auto segment = grid.segment(*it);
+                        Boxes &box = this->boxes.back();
+                        box.min_x[lane] = float_below(std::min(segment.first.x(), segment.second.x()));
+                        box.max_x[lane] = float_above(std::max(segment.first.x(), segment.second.x()));
+                        box.min_y[lane] = float_below(std::min(segment.first.y(), segment.second.y()));
+                        box.max_y[lane] = float_above(std::max(segment.first.y(), segment.second.y()));
+                        cell_box.min_x  = std::min(cell_box.min_x, box.min_x[lane]);
+                        cell_box.max_x  = std::max(cell_box.max_x, box.max_x[lane]);
+                        cell_box.min_y  = std::min(cell_box.min_y, box.min_y[lane]);
+                        cell_box.max_y  = std::max(cell_box.max_y, box.max_y[lane]);
+                        this->segs.emplace_back(*it);
+                        lane = (lane + 1) & 3;
+                    }
+                    this->first_boxes.emplace_back(this->boxes.size());
+                    this->first_segs.emplace_back(this->segs.size());
+                }
+        }
 
 		void init(const Vec2d &infill_pt1, const Vec2d &infill_pt2) {
 			this->infill_pt1 = &infill_pt1;
@@ -932,28 +989,54 @@ void mark_boundary_segments_touching_infill(
             this->infill_bbox.merge(infill_pt1);
             this->infill_bbox.merge(infill_pt2);
             this->infill_bbox.offset(this->radius + SCALED_EPSILON);
+            this->infill_lanes = { FloatLanes::Constant(float_below(this->infill_bbox.min.x())), FloatLanes::Constant(float_above(this->infill_bbox.max.x())),
+                               FloatLanes::Constant(float_below(this->infill_bbox.min.y())), FloatLanes::Constant(float_above(this->infill_bbox.max.y())) };
+        }
+
+        void visit_cell_unchecked(size_t cell) {
+            const CellBox &cell_box = this->cell_boxes[cell];
+            if (this->infill_lanes.min_x[0] > cell_box.max_x || this->infill_lanes.max_x[0] < cell_box.min_x ||
+                this->infill_lanes.min_y[0] > cell_box.max_y || this->infill_lanes.max_y[0] < cell_box.min_y)
+                return;
+            const size_t first_box = this->first_boxes[cell];
+            const size_t end_box   = this->first_boxes[cell + 1];
+            const auto  *cell_data = this->segs.data() + this->first_segs[cell];
+            for (size_t i = first_box; i < end_box; ++ i) {
+                const Boxes &box = this->boxes[i];
+                unsigned overlaps = (lanes_at_most(this->infill_lanes.min_x, box.max_x) & lanes_at_most(box.min_x, this->infill_lanes.max_x) &
+                                          lanes_at_most(this->infill_lanes.min_y, box.max_y) & lanes_at_most(box.min_y, this->infill_lanes.max_y)).bits();
+                for (; overlaps != 0; overlaps &= overlaps - 1)
+                    this->visit_segment(cell_data[(i - first_box) * 4 + lowest_lane(overlaps)]);
+            }
         }
 
 		bool operator()(coord_t iy, coord_t ix) {
-			auto cell_data_range = this->grid.cell_data_range(iy, ix);
-			for (auto it_contour_and_segment = cell_data_range.first; it_contour_and_segment != cell_data_range.second; ++ it_contour_and_segment) {
-				auto segment = this->grid.segment(*it_contour_and_segment);
-                std::vector<ContourIntersectionPoint*> &intersections = boundary_intersections[it_contour_and_segment->first];
-                if (intersections.empty())
-                    continue;
+            const size_t cell = size_t(iy) * this->cols + ix;
+            if (this->cell_stamp[cell] == this->cur_stamp)
+                return true;
+            this->cell_stamp[cell] = this->cur_stamp;
+            if (this->first_boxes[cell] < this->first_boxes[cell + 1])
+                this->visit_cell_unchecked(cell);
+            return true;
+        }
+
+        void visit_segment(const std::pair<size_t, size_t> &contour_and_segment) {
+            {
+				auto segment = this->grid.segment(contour_and_segment);
+                std::vector<ContourIntersectionPoint*> &intersections = boundary_intersections[contour_and_segment.first];
 				const Vec2d seg_pt1 = segment.first.cast<double>();
 				const Vec2d seg_pt2 = segment.second.cast<double>();
                 std::pair<double, double> interval;
-                BoundingBoxf bbox_seg;
-                bbox_seg.merge(seg_pt1);
-                bbox_seg.merge(seg_pt2);
+                if (std::max(seg_pt1.x(), seg_pt2.x()) < this->infill_bbox.min.x() || std::min(seg_pt1.x(), seg_pt2.x()) > this->infill_bbox.max.x() ||
+                    std::max(seg_pt1.y(), seg_pt2.y()) < this->infill_bbox.min.y() || std::min(seg_pt1.y(), seg_pt2.y()) > this->infill_bbox.max.y())
+                    return;
 #ifdef INFILL_DEBUG_OUTPUT
 #endif
-                if (this->infill_bbox.overlap(bbox_seg) && line_rounded_thick_segment_collision(seg_pt1, seg_pt2, *this->infill_pt1, *this->infill_pt2, this->radius, interval)) {
-                    const std::vector<double> &contour_parameters = boundary_parameters[it_contour_and_segment->first];
+                if (line_rounded_thick_segment_collision(seg_pt1, seg_pt2, *this->infill_pt1, *this->infill_pt2, this->radius, interval)) {
+                    const std::vector<double> &contour_parameters = boundary_parameters[contour_and_segment.first];
                     const double contour_length = contour_parameters.back();
-					const double param_seg_pt1  = contour_parameters[it_contour_and_segment->second];
-                    const double param_seg_pt2  = contour_parameters[it_contour_and_segment->second + 1];
+					const double param_seg_pt1  = contour_parameters[contour_and_segment.second];
+                    const double param_seg_pt2  = contour_parameters[contour_and_segment.second + 1];
 #ifdef INFILL_DEBUG_OUTPUT
                     this->perimeter_overlaps.push_back({ Point((seg_pt1 + (seg_pt2 - seg_pt1).normalized() * interval.first).cast<coord_t>()),
                                                          Point((seg_pt1 + (seg_pt2 - seg_pt1).normalized() * interval.second).cast<coord_t>()) });
@@ -1005,7 +1088,6 @@ void mark_boundary_segments_touching_infill(
 #endif
 				}
 			}
-			return true;
 		}
 
 		const EdgeGrid::Grid 			   			        &grid;
@@ -1014,15 +1096,42 @@ void mark_boundary_segments_touching_infill(
         std::vector<std::vector<ContourIntersectionPoint*>> &boundary_intersections;
 		const double								         radius;
         const double                                         trim_l_threshold;
+        const size_t                                         cols;
 
 		const Vec2d 								        *infill_pt1;
 		const Vec2d 								        *infill_pt2;
         BoundingBoxf                                         infill_bbox;
+        Boxes                                                infill_lanes;
+        std::vector<Boxes>                                   boxes;
+        std::vector<CellBox>                                 cell_boxes;
+        std::vector<size_t>                                  first_boxes;
+        std::vector<std::pair<size_t, size_t>>               segs;
+        std::vector<size_t>                                  first_segs;
+        std::vector<uint32_t>                                cell_stamp;
+        uint32_t                                             cur_stamp = 0;
 
 #ifdef INFILL_DEBUG_OUTPUT
         Polylines                                            perimeter_overlaps;
 #endif
 	} visitor(grid, boundary, boundary_parameters, boundary_intersections, distance_colliding);
+
+    const double  grid_min_x  = double(grid.bbox().min.x());
+    const double  grid_min_y  = double(grid.bbox().min.y());
+    const double  inv_res     = 1.0 / double(grid.resolution());
+    const coord_t max_ix      = coord_t(grid.cols()) - 1;
+    const coord_t max_iy      = coord_t(grid.rows()) - 1;
+    const double  d_max_ix    = double(max_ix);
+    const double  d_max_iy    = double(max_iy);
+    const size_t  grid_cols   = grid.cols();
+    const double  r_eps       = distance_colliding + SCALED_EPSILON;
+    auto to_ix = [grid_min_x, inv_res, max_ix, d_max_ix](double x) -> coord_t {
+        const double t = (x - grid_min_x) * inv_res;
+        return t <= 0. ? 0 : (t >= d_max_ix ? max_ix : coord_t(t));
+    };
+    auto to_iy = [grid_min_y, inv_res, max_iy, d_max_iy](double y) -> coord_t {
+        const double t = (y - grid_min_y) * inv_res;
+        return t <= 0. ? 0 : (t >= d_max_iy ? max_iy : coord_t(t));
+    };
 
 	for (const Polyline &polyline : infill) {
 #ifdef INFILL_DEBUG_OUTPUT
@@ -1036,56 +1145,70 @@ void mark_boundary_segments_touching_infill(
             visitor.perimeter_overlaps.clear();
 #endif
 			for (size_t point_idx = start_point.idx_segment; point_idx <= end_point.idx_segment; ++ point_idx) {
-#if 0
-				Point pt1, pt2;
-				Vec2d pt1d, pt2d;
-				if (point_idx == start_point.idx_segment) {
-					pt1d = start_point.point;
-					pt1  = pt1d.cast<coord_t>();
-				} else {
-					pt1  = polyline.points[point_idx];
-					pt1d = pt1.cast<double>();
-				}
-				if (point_idx == start_point.idx_segment) {
-					pt2d = end_point.point;
-					pt2  = pt1d.cast<coord_t>();
-				} else {
-					pt2  = polyline.points[point_idx];
-					pt2d = pt2.cast<double>();
-				}
-				visitor.init(pt1d, pt2d);
-				grid.visit_cells_intersecting_thick_line(pt1, pt2, distance_colliding, visitor);
-#else
 				Vec2d pt1 = (point_idx == start_point.idx_segment) ? start_point.point : polyline.points[point_idx    ].cast<double>();
 				Vec2d pt2 = (point_idx == end_point  .idx_segment) ? end_point  .point : polyline.points[point_idx + 1].cast<double>();
-#if 0
-					{
-						static size_t iRun = 0;
-						ExPolygon expoly(Polygon(*grid.contours().front()));
-						for (size_t i = 1; i < grid.contours().size(); ++i)
-							expoly.holes.emplace_back(Polygon(*grid.contours()[i]));
-						SVG svg(debug_out_path("%s-%d.svg", "FillBase-mark_boundary_segments_touching_infill0", iRun ++).c_str(), get_extents(expoly));
-						svg.draw(expoly, "green");
-						svg.draw(polyline, "blue");
-						svg.draw(Line(pt1.cast<coord_t>(), pt2.cast<coord_t>()), "magenta", scale_(0.1));
-					}
-#endif
-				visitor.init(pt1, pt2);
-				Vec2d v = (pt2 - pt1).normalized() * distance_colliding;
-				Vec2d vperp = perp(v);
-				Vec2d a = pt1 - v - vperp;
-				Vec2d b = pt2 + v - vperp;
-                assert(grid.bbox().contains(a.cast<coord_t>()));
-                assert(grid.bbox().contains(b.cast<coord_t>()));
-				grid.visit_cells_intersecting_line(a.cast<coord_t>(), b.cast<coord_t>(), visitor);
-				a = pt1 - v + vperp;
-				b = pt2 + v + vperp;
-                assert(grid.bbox().contains(a.cast<coord_t>()));
-                assert(grid.bbox().contains(b.cast<coord_t>()));
-                grid.visit_cells_intersecting_line(a.cast<coord_t>(), b.cast<coord_t>(), visitor);
-#endif
-#ifdef INFILL_DEBUG_OUTPUT
-#endif
+                const double min_x = std::min(pt1.x(), pt2.x()) - r_eps;
+                const double max_x = std::max(pt1.x(), pt2.x()) + r_eps;
+                const double min_y = std::min(pt1.y(), pt2.y()) - r_eps;
+                const double max_y = std::max(pt1.y(), pt2.y()) + r_eps;
+                const coord_t ix0 = to_ix(min_x);
+                const coord_t ix1 = to_ix(max_x);
+                const coord_t iy0 = to_iy(min_y);
+                const coord_t iy1 = to_iy(max_y);
+                if (ix0 == ix1 && iy0 == iy1) {
+                    const size_t cell = size_t(iy0) * grid_cols + size_t(ix0);
+                    if (visitor.first_boxes[cell] < visitor.first_boxes[cell + 1]) {
+                        visitor.init(pt1, pt2);
+                        visitor.visit_cell_unchecked(cell);
+                    }
+                } else if ((ix1 - ix0 + 1) * (iy1 - iy0 + 1) <= 4) {
+                    bool any = false;
+                    for (coord_t iy = iy0; iy <= iy1 && !any; ++iy)
+                        for (coord_t ix = ix0; ix <= ix1; ++ix) {
+                            const size_t cell = size_t(iy) * grid_cols + size_t(ix);
+                            if (visitor.first_boxes[cell] < visitor.first_boxes[cell + 1]) {
+                                any = true;
+                                break;
+                            }
+                        }
+                    if (any) {
+                        visitor.init(pt1, pt2);
+                        for (coord_t iy = iy0; iy <= iy1; ++iy)
+                            for (coord_t ix = ix0; ix <= ix1; ++ix) {
+                                const size_t cell = size_t(iy) * grid_cols + size_t(ix);
+                                if (visitor.first_boxes[cell] < visitor.first_boxes[cell + 1])
+                                    visitor.visit_cell_unchecked(cell);
+                            }
+                    }
+                } else {
+                    visitor.init(pt1, pt2);
+                    ++visitor.cur_stamp;
+                    if (visitor.cur_stamp == 0) {
+                        std::fill(visitor.cell_stamp.begin(), visitor.cell_stamp.end(), 0);
+                        visitor.cur_stamp = 1;
+                    }
+                    Vec2d v = (pt2 - pt1).normalized() * distance_colliding;
+                    Vec2d vperp = perp(v);
+                    Vec2d a = pt1 - v - vperp;
+                    Vec2d b = pt2 + v - vperp;
+                    assert(grid.bbox().contains(a.cast<coord_t>()));
+                    assert(grid.bbox().contains(b.cast<coord_t>()));
+                    grid.visit_cells_intersecting_line(a.cast<coord_t>(), b.cast<coord_t>(), visitor);
+                    a = pt1 - v + vperp;
+                    b = pt2 + v + vperp;
+                    assert(grid.bbox().contains(a.cast<coord_t>()));
+                    assert(grid.bbox().contains(b.cast<coord_t>()));
+                    grid.visit_cells_intersecting_line(a.cast<coord_t>(), b.cast<coord_t>(), visitor);
+                    for (const Vec2d &ep : { pt1, pt2 }) {
+                        const coord_t ex0 = to_ix(ep.x() - r_eps);
+                        const coord_t ex1 = to_ix(ep.x() + r_eps);
+                        const coord_t ey0 = to_iy(ep.y() - r_eps);
+                        const coord_t ey1 = to_iy(ep.y() + r_eps);
+                        for (coord_t iy = ey0; iy <= ey1; ++iy)
+                            for (coord_t ix = ex0; ix <= ex1; ++ix)
+                                visitor(iy, ix);
+                    }
+                }
 			}
 #ifdef INFILL_DEBUG_OUTPUT
             Polylines perimeter_overlaps;

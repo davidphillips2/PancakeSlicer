@@ -1,39 +1,42 @@
 import { appUrl } from './app-url';
 import { serviceAnswered } from './api/access';
 import { librarySync } from './flow/library-sync';
-import { pageId as id, tabTopic } from './tabs';
+import { getState } from './state/store';
 
-export type LiveEvent = 'revision' | 'connections' | 'session' | 'down' | 'up';
-type Message = { kind: 'event'; type: LiveEvent; data: string } | { kind: 'hello' }
-  | { kind: 'beat' | 'claim' | 'bye'; term: number; id: string };
+export type LiveEvent = 'connections' | 'project' | 'down' | 'up';
 
-const BEAT_MS = 1_000, DEAD_MS = 3_000, CLAIM_MS = 250, STALE_MS = 12_000, CHECK_MS = 2_000;
+const STALE_MS = 15_000, CHECK_MS = 2_000, PROBE_MS = 8_000, REST_MS = 60_000;
 const handlers = new Map<LiveEvent, Set<(data: string) => void>>();
-const latest = new Map<LiveEvent, string>();
-let started = false;
-let role: 'follower' | 'claimant' | 'leader' = 'follower', term = 0, heardLeader = 0, beaten = 0;
+let started = false, resting = false, cursor = '', connections = '';
+let restTimer: ReturnType<typeof setTimeout> | undefined;
 
-const deliver = (type: LiveEvent, data: string) => {
-  const lost = librarySync.get().value === 'reconnecting';
-  if (type === 'down' && !lost) librarySync.send({ type: 'STREAM_LOST' }); else if (type !== 'down' && lost) librarySync.send({ type: 'STREAM_BACK' });
-  if (type !== 'down' && type !== 'up') latest.set(type, data);
+function deliver(type: LiveEvent, data: string) {
+  if (type === 'down') librarySync.send({ type: 'STREAM_LOST' });
+  else if (librarySync.get().value === 'reconnecting') librarySync.send({ type: 'STREAM_BACK' });
+  if (type === 'connections') connections = data;
   handlers.get(type)?.forEach((h) => h(data));
-};
-const publish = (type: LiveEvent, data: string) => { deliver(type, data); post({ kind: 'event', type, data }); };
-const beat = () => { beaten = Date.now(); post({ kind: 'beat', term, id }); };
-const outranks = (t: number, other: string) => t > term || (t === term && other < id);
+}
+function patched(data: string): string | null {
+  if (!connections) return null;
+  type Row = { printer: string };
+  const snap = JSON.parse(connections) as { status: Row[]; transfers: unknown[] }, change = JSON.parse(data) as { status?: Row[]; transfers?: unknown[] };
+  const rows = new Map(change.status?.map((s) => [s.printer, s]));
+  return JSON.stringify({ ...snap, status: snap.status.map((s) => rows.get(s.printer) ?? s), transfers: change.transfers ?? snap.transfers });
+}
 
-let current: { source: EventSource; watch: ReturnType<typeof setInterval>; heard(): void } | null = null;
+let current: { source: EventSource; watch: ReturnType<typeof setInterval>; probe(): void } | null = null;
 function close() { if (current) { current.source.close(); clearInterval(current.watch); current = null; } }
 function open() {
-  if (role !== 'leader') return;
   close();
-  const source = new EventSource(appUrl('/api/events'));
+  resting = false;
+  if (document.visibilityState === 'hidden') { clearTimeout(restTimer); restTimer = setTimeout(rest, REST_MS); }
+  const resume = cursor && connections ? `&after=${encodeURIComponent(cursor)}` : '';
+  const source = new EventSource(appUrl(`/api/events?deltas=1${resume}`));
   let heard = Date.now();
   const lost = () => {
     if (current?.source !== source) return;
     close();
-    publish('down', '');
+    deliver('down', '');
   };
   let checked = Date.now();
   const watch = setInterval(() => {
@@ -42,60 +45,55 @@ function open() {
     if (document.visibilityState === 'hidden' || slept) { heard = Math.max(heard, now - CHECK_MS); return; }
     if (now - heard > STALE_MS) lost();
   }, CHECK_MS);
-  current = { source, watch, heard: () => { heard = Date.now(); } };
-  const alive = () => { heard = Date.now(); beat(); serviceAnswered(); if (librarySync.get().value === 'reconnecting') publish('up', ''); };
+  current = { source, watch, probe: () => { heard = Math.min(heard, Date.now() - STALE_MS + PROBE_MS); } };
+  const alive = () => { heard = Date.now(); serviceAnswered(); if (librarySync.get().value === 'reconnecting') deliver('up', ''); };
+  const on = (type: string, act: (data: string) => void) => source.addEventListener(type, (e) => {
+    cursor = (e as MessageEvent<string>).lastEventId || cursor;
+    alive(); act((e as MessageEvent<string>).data);
+  });
   source.addEventListener('ping', alive);
-  for (const type of ['revision', 'connections', 'session'] as const) source.addEventListener(type, (e) => { alive(); publish(type, (e as MessageEvent<string>).data); });
+  on('connections', (data) => deliver('connections', data));
+  on('project', (data) => deliver('project', data));
+  for (const type of ['status', 'transfers']) on(type, (data) => {
+    const full = patched(data);
+    if (full) deliver('connections', full);
+  });
   source.onerror = lost;
 }
 
-function follow() { if (role === 'leader') close(); role = 'follower'; heardLeader = Date.now(); }
-function claim() {
-  role = 'claimant'; term += 1;
-  post({ kind: 'claim', term, id });
-  const mine = term;
-  setTimeout(() => { if (role === 'claimant' && term === mine) { role = 'leader'; beat(); open(); } }, CLAIM_MS);
+function rest() {
+  if (document.visibilityState !== 'hidden' || !current) return;
+  if (getState().printerConnections.transfers.some((t) => t.state === 'uploading' || t.state === 'starting')) { restTimer = setTimeout(rest, REST_MS); return; }
+  close();
+  resting = true;
 }
-function leave() { if (role === 'leader') { close(); post({ kind: 'bye', term, id }); } role = 'follower'; heardLeader = Date.now(); }
-function rejoin() { heardLeader = Date.now() - DEAD_MS + 2 * CLAIM_MS; post({ kind: 'hello' }); }
-
-function receive(m: Message) {
-  if (m.kind === 'event') { heardLeader = Date.now(); deliver(m.type, m.data); return; }
-  if (m.kind === 'hello') { if (role === 'leader') { beat(); for (const [type, data] of latest) post({ kind: 'event', type, data }); } return; }
-  if (m.kind === 'bye') { if (role === 'follower') claim(); return; }
-  if (outranks(m.term, m.id)) { term = m.term; follow(); }
-  else if (role === 'leader') beat();
-  else if (m.kind === 'beat') heardLeader = Date.now();
+function wake() {
+  clearTimeout(restTimer);
+  if (document.visibilityState === 'hidden') { restTimer = setTimeout(rest, REST_MS); return; }
+  if (resting) open();
+  else if (librarySync.get().value === 'reconnecting') librarySync.send({ type: 'WAKE' });
+  else current?.probe();
 }
-const post = tabTopic<Message>('events', (m) => { if (started) receive(m); });
+function leave() { if (current) { close(); resting = true; } }
 
 function start() {
   if (started || import.meta.env.MODE === 'demo') return;
   started = true;
   librarySync.send({ type: 'STREAM_OPENER', open });
-  setInterval(() => {
-    const now = Date.now();
-    if (role === 'follower' && now - heardLeader > DEAD_MS) claim();
-    else if (role === 'leader' && now - beaten >= BEAT_MS) beat();
-  }, CLAIM_MS);
   window.addEventListener('pagehide', leave);
   document.addEventListener('freeze', leave);
-  document.addEventListener('resume', rejoin);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'visible') return;
-    if (role === 'leader' && current) current.heard();
-    else if (role === 'follower') heardLeader = Date.now();
-  });
-  window.addEventListener('pageshow', (e) => { if (e.persisted) rejoin(); });
-  rejoin();
+  document.addEventListener('resume', wake);
+  document.addEventListener('visibilitychange', wake);
+  window.addEventListener('online', wake);
+  window.addEventListener('pageshow', (e) => { if (e.persisted) wake(); });
+  open();
 }
 
 export function onLiveEvent(type: LiveEvent, handler: (data: string) => void): () => void {
   let set = handlers.get(type);
   if (!set) handlers.set(type, set = new Set());
   set.add(handler);
-  const last = latest.get(type);
-  if (last !== undefined) handler(last);
+  if (type === 'connections' && connections) handler(connections);
   start();
   return () => { set!.delete(handler); };
 }

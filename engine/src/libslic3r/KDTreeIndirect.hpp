@@ -73,6 +73,8 @@ public:
         visit_recursive(0, 0, visitor);
     }
 
+    const std::vector<size_t>& nodes() const { return m_nodes; }
+
     CoordinateFn coordinate;
 
 private:

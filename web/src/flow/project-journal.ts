@@ -1,9 +1,8 @@
 import type { DraftRef, ProjectDraft, ProjectDraftStore, ProjectFailure } from '../persist/drafts';
 import type { DraftCheckpoint, DraftCodec } from './project-recovery';
-import type { ProjectDraftInventory } from './project';
 export function createDraftJournal<D>(owner: string, storage: () => Promise<ProjectDraftStore>, codec: () => Promise<DraftCodec<D>>,
   beginMutation: (id: string) => (error?: unknown) => void = () => () => {}) {
-  let serial = 0, tail = Promise.resolve();
+  let serial = 0, pace = 250, tail = Promise.resolve();
   const failures = new Map<string, unknown>();
   type Capture = { checkpoint: DraftCheckpoint; baseRevision: number; document: D; failure: ProjectFailure | null; editedAt: number; supersedes: readonly DraftRef[] };
   const pending = new Map<string, { latest: Capture; durable: Promise<ProjectDraft>; release(): void }>();
@@ -19,7 +18,7 @@ export function createDraftJournal<D>(owner: string, storage: () => Promise<Proj
       }
       let release!: () => void;
       const delay = new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 250);
+        const timer = setTimeout(resolve, pace);
         release = () => { clearTimeout(timer); resolve(); };
       });
       const batch = { latest, durable: null! as Promise<ProjectDraft>, release };
@@ -27,17 +26,20 @@ export function createDraftJournal<D>(owner: string, storage: () => Promise<Proj
         await delay;
         pending.delete(projectId);
         const { checkpoint, baseRevision, document, failure, editedAt, supersedes } = batch.latest;
-        const { encode, nameOf, plateCount } = await codec(), { stored, blobs } = encode(document);
+        const { encode, nameOf, plateCount } = await codec(), { stored, blobs } = await encode(document);
         const draft: ProjectDraft = { ...checkpoint, owner, projectId, baseRevision, doc: stored,
           name: nameOf(document), objects: plateCount(document), updatedAt: Date.now(), editedAt, kind: 'dirty', failure,
           blobs: Object.fromEntries(blobs) };
-        await (await storage()).put(draft, supersedes); failures.delete(projectId); return draft;
+        const started = performance.now();
+        await (await storage()).put(draft, supersedes);
+        pace = Math.max(250, Math.min(2000, (performance.now() - started) * 2)); failures.delete(projectId); return draft;
       });
       batch.durable = durable; pending.set(projectId, batch);
       void durable.then(() => finish(), (error: unknown) => finish(error));
       tail = durable.then(() => {}, (error) => { failures.set(projectId, error); });
       return { checkpoint, durable };
     },
+    leaving(projectId: string): DraftCheckpoint { return { id: `${owner}.${projectId}`, sequence: ++serial }; },
     async flush(projectId?: string) {
       for (const batch of pending.values()) batch.release();
       for (;;) { const waiting = tail; await waiting; if (waiting === tail) break; }
@@ -45,9 +47,4 @@ export function createDraftJournal<D>(owner: string, storage: () => Promise<Proj
       if (error !== undefined) throw error;
     },
   };
-}
-
-export async function readDraftInventory(storage: () => Promise<ProjectDraftStore>, previous: ProjectDraftInventory): Promise<ProjectDraftInventory> {
-  try { return { status: 'ready', drafts: await (await storage()).listMetadata(), error: null }; }
-  catch (error) { return { ...previous, status: 'error', error: error instanceof Error ? error.message : String(error) }; }
 }

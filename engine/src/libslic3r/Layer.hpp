@@ -9,8 +9,10 @@
 #include "Flow.hpp"
 #include "SurfaceCollection.hpp"
 #include "ExtrusionEntityCollection.hpp"
+#include "LineDirections.hpp"
 #include "Nonplanar/CurvedTopsSurface.hpp"
 #include <vector>
+#include <memory>
 #include <cstddef>
 #include <algorithm>
 #include <string>
@@ -26,6 +28,7 @@ class ExPolygon;
 using ExPolygons = std::vector<ExPolygon>;
 class Layer;
 using LayerPtrs = std::vector<Layer*>;
+class PackedLayer;
 class LayerRegion;
 using LayerRegionPtrs = std::vector<LayerRegion*>;
 class PrintRegion;
@@ -65,6 +68,7 @@ public:
     ExPolygons                  fill_expolygons;
     SurfaceCollection           fill_surfaces;
     ExPolygons                  fill_no_overlap_expolygons;
+    std::vector<ExPolygons>     wall_strips;
 
     Polylines          			unsupported_bridge_edges;
 
@@ -101,7 +105,8 @@ public:
     void    export_region_slices_to_svg_debug(const char *name) const;
     void    export_region_fill_surfaces_to_svg_debug(const char *name) const;
 
-    bool    has_extrusions() const { return ! this->perimeters.entities.empty() || ! this->fills.entities.empty(); }
+    bool    has_perimeters() const { return m_packed_perimeters || ! this->perimeters.entities.empty(); }
+    bool    has_extrusions() const { return this->has_perimeters() || m_packed_fills || ! this->fills.entities.empty(); }
     void    simplify_infill_extrusion_entity() { simplify_entity_collection(&fills); }
     void    simplify_wall_extrusion_entity() { simplify_entity_collection(&perimeters); }
 private:
@@ -123,6 +128,8 @@ private:
 
     NonplanarSurfaces  m_nonplanar_surfaces;
     bool               m_nonplanar_perimeters_projected { false };
+    bool               m_packed_perimeters { false };
+    bool               m_packed_fills { false };
 };
 
 class Layer
@@ -138,6 +145,7 @@ public:
     bool                slicing_errors;
     bool                top_textured = false;
     ExPolygons          zaa_flat_tops;
+    std::vector<TurnedLines> turned_lines;
     coordf_t            slice_z;
     coordf_t            print_z;
     coordf_t            height;
@@ -178,6 +186,12 @@ public:
     void                    restore_untyped_slices();
     void                    restore_untyped_slices_no_extra_perimeters();
     ExPolygons              merged(float offset) const;
+    virtual void            release_printed();
+    void                    release_sliced();
+    enum Parts { Slices = 1, Walls = 2, Infill = 4, Paths = Walls | Infill, Everything = Slices | Paths };
+    const PackedLayer      *packed() const { return m_packed.get(); }
+    void                    pack();
+    void                    unpack();
     template <class T> bool any_internal_region_slice_contains(const T &item) const {
         for (const LayerRegion *layerm : m_regions) if (layerm->slices.any_internal_contains(item)) return true;
         return false;
@@ -260,9 +274,26 @@ protected:
     void    simplify_support_loop(ExtrusionLoop* loop);
 
 private:
+    friend class LoadedLayer;
+    void                clear_parts(int parts);
+
     size_t              m_id;
     PrintObject        *m_object;
     LayerRegionPtrs     m_regions;
+    std::shared_ptr<PackedLayer> m_packed;
+};
+
+class LoadedLayer
+{
+public:
+    explicit LoadedLayer(const Layer &layer, Layer::Parts parts = Layer::Everything);
+    ~LoadedLayer();
+    LoadedLayer(const LoadedLayer &) = delete;
+    LoadedLayer &operator=(const LoadedLayer &) = delete;
+
+private:
+    Layer &m_layer;
+    int    m_parts;
 };
 
 enum SupportInnerType {
@@ -275,15 +306,18 @@ class SupportLayer : public Layer
 public:
     ExPolygons                  support_islands;
     ExtrusionEntityCollection   support_fills;
+    ExtrusionEntityCollection   full_support_fills;
     SupportInnerType            support_type = stInnerNormal;
 
     ExPolygons base_areas;
 
 
     virtual bool                has_extrusions() const { return ! support_fills.empty(); }
+    virtual void                release_printed();
 
     size_t                      interface_id() const { return m_interface_id; }
 
+    const ExtrusionEntityCollection &fills_before_simplifying() const { return full_support_fills.empty() ? support_fills : full_support_fills; }
     void simplify_support_extrusion_path() { this->simplify_support_entity_collection(&support_fills); }
 
 protected:

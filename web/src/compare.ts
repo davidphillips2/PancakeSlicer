@@ -51,7 +51,6 @@ const compare = createMachine<CompareState['state'], CompareEvent, CompareContex
     failed: { on: settled },
   },
 });
-export const compareMachine = compare;
 
 const subscribe = (l: () => void) => (listeners.add(l), () => void listeners.delete(l));
 export function useCompare(): CompareState {

@@ -3,18 +3,21 @@ import { phoneSheetQuery } from '../workspace-sheet';
 import { Skeleton } from './Skeleton';
 import { loadSource, noteViewerProgress, viewerFirstMoves, viewerReady, viewerError, scrubViewer } from '../flow/viewer';
 import { Suspense, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { getState, printerPreset, setState, subscribeStore, useStore } from '../state/store';
+import { getState, printerPreset, setState, subscribeStore, toast, useStore } from '../state/store';
 import { layerOfMove, peekJump, setGcodeListener, setJumpListener, setLoadedStream, takeGcode, takeJump } from '../preview/jump';
 import { setCompareWanted, useCompareWanted, useStandardData } from '../compare';
-import { wholePartLayers } from '../preview/explain-record';
 import { useMethods } from '../methods';
 import { computeRanges, drawMasks, mergeRanges, EXTENDED_VIEWS, hexToRgb, type ColorContext, type NonplanarColor, type Ranges, type ViewType, type Visibility } from '../preview/colors';
-import { loadMoves, type PreviewData } from '../preview/data';
+import { loadMoves, prewarmMovesLoader, type LoadHandlers, type PreviewData } from '../preview/data';
+import { extendJob, movesSource, setExtendedView, takeStandby, type MovesSource } from '../preview/standby';
+import { LIVE_VIEWS, clearLiveFrame, liveFrame, onLiveFrame, seamSpan, setLiveFocus } from '../preview/live-frame';
 import { NonplanarHover, explain, type HoverInfo } from '../preview/hover';
 import { PreviewScene } from '../preview/PreviewScene';
 import { loadSurfaceGrid, useSurfaceGrid } from '../preview/surface-grid';
 import { clearanceScale, loadClearanceScale } from '../preview/clearance';
 import { Legend } from './PreviewLegend';
+import { usePhysics } from './PhysicsPanel';
+import type { PhysicsColors } from '../preview/colors';
 import { LayerSlider } from './PreviewSliders';
 import { EventList, EventMenu, eventTicks } from './LayerEvents';
 import { ownsKeys } from '../keys';
@@ -23,8 +26,11 @@ import { toggleViewOption, useViewOptions } from '../plater/viewOptions';
 import { filamentColor } from '../plater/filamentColor';
 import { setVisibleToolpaths } from '../preview/visible';
 import { preloadable } from '../preloadable';
+import { filamentTicks, moveAtLine, nextStop, previewStops, type StopKind } from '../preview/stops';
 import './preview.css';
 import { slotFilaments } from '../profiles/slots';
+import { PreflightPanel } from './PreflightPanel';
+import { readPreflight, type PreflightFinding } from '../preview/preflight';
 
 const SHOW_STATS = new URLSearchParams(location.search).has('stats');
 const ExplainLegend = preloadable(() => import('./PreviewExplain').then((m) => ({ default: m.ExplainLegend })));
@@ -41,31 +47,63 @@ const ToolPosition = preloadable(() => import('./ToolPosition'));
 
 export const jobColours = () => slotFilaments(getState()).map((_, i) => filamentColor(getState(), i + 1));
 
-export function colorContext(d: PreviewData, ui: Pick<PreviewUi, 'view' | 'nonplanar'>, ranges: Ranges): ColorContext {
+export function colorContext(d: PreviewData, ui: Pick<PreviewUi, 'view' | 'nonplanar'>, ranges: Ranges, physics?: PhysicsColors | null): ColorContext {
   const extruderColors = (d.meta.extruder_colors?.length ? d.meta.extruder_colors : jobColours()).map(hexToRgb);
-  return { view: ui.view, nonplanar: ui.nonplanar, ranges, extruderColors, colorPrintColors: (d.meta.color_print_colors ?? []).map(hexToRgb), clearance: clearanceScale() };
+  return { view: ui.view, nonplanar: ui.nonplanar, ranges, extruderColors, colorPrintColors: (d.meta.color_print_colors ?? []).map(hexToRgb), clearance: clearanceScale(), physics: physics ?? undefined };
 }
 
 let current: { key: string; file?: File; data: PreviewData; cancel(): void } | null = null;
-let live: { header(d: PreviewData): void; chunk(d: PreviewData): void; done(d: PreviewData): void; error(d: PreviewData): void } | null = null;
+let coming: { key: string; data: PreviewData; cancel(): void } | null = null;
+let live: { header(d: PreviewData): void; chunk(d: PreviewData): void; done(d: PreviewData): void; error(d: PreviewData): void; swapping(d: PreviewData): void; swapped(d: PreviewData): void; stay(): void } | null = null;
 
-const extendedJobs = new Set<string>();
-let extendedView = false;
 export const canExtend = (d: PreviewData) => !!d.sourceUrl && d.sourceUrl === getState().api?.movesUrl(getState().job.id ?? '');
 
-function startLoad(src: { key: string; url?: string; file?: File; shellLayers?: boolean }) {
+const dropComing = () => { coming?.cancel(); coming = null; };
+
+function startSwap(src: MovesSource) {
+  dropComing();
+  const mine = (d: PreviewData) => coming?.data === d;
+  const on = {
+    chunk: (d: PreviewData) => live?.swapping(d),
+    done: (d: PreviewData) => {
+      if (live) return live.swapped(d);
+      current?.cancel();
+      current = coming;
+      coming = null;
+    },
+    error: () => live?.stay(),
+  };
+  const handlers: LoadHandlers = {
+    header: () => {},
+    chunk: (d) => { if (mine(d)) on.chunk(d); },
+    done: (d) => { if (mine(d)) on.done(d); },
+    error: (d) => { if (mine(d)) { coming = null; on.error(); } },
+  };
+  const handle = takeStandby(src.key, handlers) ?? loadMoves(src, handlers, getState().job.colours ?? jobColours());
+  coming = { key: src.key, ...handle };
+  if (handle.data.error) { coming = null; on.error(); }
+  else if (handle.data.done) on.done(handle.data);
+  else if (handle.data.loaded) on.chunk(handle.data);
+}
+
+function startLoad(src: MovesSource) {
+  dropComing();
   current?.cancel();
   loadSource({ id: src.key });
   const mine = (d: PreviewData) => current?.data === d;
   const note = (d: PreviewData) => noteViewerProgress({ id: src.key, loaded: d.loaded, total: d.n, bytes: d.bytes });
-  const handle = loadMoves(src, {
+  const handlers: LoadHandlers = {
     header: (d) => { if (!mine(d)) return; note(d); live?.header(d); },
     chunk: (d) => { if (!mine(d)) return; note(d); live?.chunk(d); viewerFirstMoves(src.key, d.loaded); },
     done: (d) => mine(d) && (live ? live.done(d) : viewerReady(src.key, d.loaded)),
     error: (d) => mine(d) && (live ? live.error(d) : viewerError(src.key, d.error ?? 'Oops! Couldn\'t load the 3D preview')),
-  }, src.key.startsWith('job:') ? getState().job.colours ?? jobColours() : undefined);
+  };
+  const handle = takeStandby(src.key, handlers) ?? loadMoves(src, handlers, src.key.startsWith('job:') ? getState().job.colours ?? jobColours() : undefined);
   current = { key: src.key, file: src.file, ...handle };
   setLoadedStream({ key: src.key, data: handle.data });
+  if (live || !handle.data.loaded) return;
+  note(handle.data);
+  if (handle.data.done) viewerReady(src.key, handle.data.loaded); else viewerFirstMoves(src.key, handle.data.loaded);
 }
 
 subscribeStore(() => {
@@ -81,13 +119,10 @@ subscribeStore(() => {
   }
 });
 
-function source(): { key: string; url?: string; file?: File; shellLayers?: boolean } | null {
+function source(): MovesSource | null {
   const q = new URLSearchParams(location.search).get('moves');
   if (q) return { key: `url:${q}`, url: q };
-  const s = getState();
-  if (s.job.state !== 'done' || !s.job.id || !s.api) return null;
-  const ext = extendedJobs.has(s.job.id) || (extendedView);
-  return { key: `job:${s.job.id}${ext ? ':extended' : ''}`, url: s.api.movesUrl(s.job.id) + (ext ? '?extended=1' : ''), shellLayers: wholePartLayers(s.job.status?.record) };
+  return movesSource(getState().job);
 }
 
 const layerShare = (d: PreviewData, k: number) => {
@@ -101,6 +136,7 @@ const layerShare = (d: PreviewData, k: number) => {
 export function sharedRanges(d: PreviewData, other: PreviewData | null, ui: Pick<PreviewUi, 'view' | 'nonplanar' | 'vis'>): Ranges {
   const slope = ui.view === 'nonplanar' && ui.nonplanar === 'slope';
   if (slope) d.computeSlope();
+  if (ui.view === 'visible_lines') { d.computeVisibleLines(); other?.computeVisibleLines(); }
   if (!other?.header) return computeRanges(d, ui.vis);
   if (slope) other.computeSlope();
   return mergeRanges(computeRanges(d, ui.vis), computeRanges(other, ui.vis));
@@ -212,7 +248,10 @@ export function PreviewView() {
   useEffect(() => sceneRef.current?.setBed(machine), [machine, epoch]);
   useEffect(() => sceneRef.current?.setShells(objects, ui.shells), [objects, ui.shells, epoch]);
 
-  const colorCtx = (d: PreviewData) => colorContext(d, ui, ranges.current!);
+  const physics = usePhysics(data, ui.view === 'physics');
+  const physicsColors = useRef<PhysicsColors | null>(null);
+  physicsColors.current = ui.view === 'physics' ? physics.colors : null;
+  const colorCtx = (d: PreviewData) => colorContext(d, ui, ranges.current!, physicsColors.current);
   const other = useStandardData();
   const comparingRef = useRef(false);
   const recolor = (d: PreviewData) => {
@@ -226,10 +265,11 @@ export function PreviewView() {
       sceneRef.current?.setData(d);
       setData(d);
       ranges.current = computeRanges(d, ui.vis);
+      sceneRef.current?.setColors(colorCtx(d));
       bump();
     },
     chunk: (d) => {
-      if (!ranges.current || performance.now() - lastRanges.current > 500) recolor(d);
+      if (!ranges.current || (ui.view !== 'feature' && performance.now() - lastRanges.current > 500)) recolor(d);
       sceneRef.current?.sync();
       bumpLoad();
     },
@@ -244,6 +284,61 @@ export function PreviewView() {
       setData(d);
       bump();
     },
+    swapping: (d) => {
+      const scene = sceneRef.current;
+      if (!scene || !d.header) return;
+      if (scene.backData !== d) scene.setBackData(d);
+      scene.syncBack(ui.view === 'feature' ? colorCtx(d) : null);
+    },
+    swapped: (d) => {
+      const scene = sceneRef.current, key = coming!.key;
+      if (!scene) return;
+      const old = data?.layers ?? [], last = d.layers.length - 1;
+      const near = (z: number) => { let at = 0; for (let i = 1; i <= last; ++i) if (Math.abs(d.layers[i].z - z) < Math.abs(d.layers[at].z - z)) at = i; return at; };
+      const top = !old.length || layers[1] >= old.length - 1 ? Number.MAX_SAFE_INTEGER : near(old[layers[1]].z), low = !old.length || layers[0] <= 0 ? 0 : near(old[Math.min(layers[0], old.length - 1)].z);
+      try {
+        if (scene.backData !== d) scene.setBackData(d);
+        ranges.current = sharedRanges(d, null, ui);
+        scene.syncBack(colorCtx(d));
+        if (ui.view !== 'feature') scene.recolorBack(colorCtx(d), 0, d.loaded);
+        scene.setLive(null);
+        scene.promote();
+      } catch {
+        return handlers.stay();
+      }
+      const high = Math.min(top, last), [from] = d.layerSpan(oneLayer ? high : low, high), [, to] = d.layerSpan(high, high);
+      scene.setDrawState({ range: [from, to], ...drawMasks(ui.vis, false) }, null);
+      drawRange.current = [from, to];
+      current?.cancel();
+      current = coming;
+      coming = null;
+      setLoadedStream({ key, data: d });
+      loadSource({ id: key });
+      noteViewerProgress({ id: key, loaded: d.loaded, total: d.n, bytes: d.bytes });
+      viewerReady(key, d.loaded);
+      setLayers([low, top]);
+      setMovePos(null);
+      setData(d);
+      clearLiveFrame();
+      prewarmMovesLoader();
+    },
+    stay: () => {
+      const src = source();
+      clearLiveFrame();
+      sceneRef.current?.clear();
+      ranges.current = null;
+      if (src) startLoad(src);
+      setData(null);
+    },
+  };
+  const comparingNow = useRef(false);
+  const showFrame = (d: PreviewData, low: number, high: number, whole: boolean) => {
+    const scene = sceneRef.current, top = d.layers[high], frame = liveFrame();
+    if (!scene) return;
+    if (!frame || !top || !whole || !LIVE_VIEWS.has(ui.view) || grid || methods || comparingNow.current) return scene.setLive(null);
+    if (frame.kind === 'seams') return scene.setLive(frame, seamSpan(frame, d.layers[low].z, top.z));
+    if (Math.abs(frame.z - top.z) > 2e-3) return scene.setLive(null);
+    scene.setLive(frame, [1, frame.data.n], d.layerSpan(high, high)[0]);
   };
   const restorePreview = (d: PreviewData) => {
     const scene = sceneRef.current;
@@ -265,6 +360,7 @@ export function PreviewView() {
     };
   });
   useEffect(() => setDrop((old) => old?.jobId === job.id ? old : null), [job.id]);
+  useEffect(() => setEventMenu(null), [data]);
   useEffect(() => {
     const src = dropped ? { key: `file:${dropped.name}:${dropped.size}`, file: dropped } : source();
     if (!src) {
@@ -279,20 +375,27 @@ export function PreviewView() {
       setMovePos(null);
       return;
     }
-    if (current?.key === src.key && current.file === src.file) {
-      loadSource({id: src.key});
+    const held = current?.key === src.key && current.file === src.file;
+    if (!held && !dropped && src.key.startsWith('job:') && current?.key.startsWith('job:') && current.data.done && !current.data.error && data === current.data && sceneRef.current?.holds(data)) {
+      startSwap(src);
+      return;
+    }
+    if (!held) {
+      sceneRef.current?.clear();
+      ranges.current = null;
+      startLoad(src);
+      setLayers([0, Number.MAX_SAFE_INTEGER]);
+      setMovePos(null);
+    }
+    if (current && (held || current.data.header)) {
+      if (held) loadSource({id: src.key});
       if (current.data.error) viewerError(src.key, current.data.error);
       else if (current.data.done) viewerReady(src.key, current.data.loaded);
       setData(current.data);
       restorePreview(current.data);
       return;
     }
-    sceneRef.current?.clear();
-    ranges.current = null;
-    startLoad(src);
     setData(null);
-    setLayers([0, Number.MAX_SAFE_INTEGER]);
-    setMovePos(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job.id, job.state, dropped, extendTick]);
 
@@ -301,7 +404,25 @@ export function PreviewView() {
     recolor(data);
     bump();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ui.view, ui.nonplanar, ui.vis]);
+  }, [ui.view, ui.nonplanar, ui.vis, physics.colors]);
+
+  const deformBase = useRef<{ data: PreviewData; pos: Float32Array } | null>(null);
+  useEffect(() => {
+    const scene = sceneRef.current, d = data, base = deformBase.current;
+    const disp = physics.shown?.disp;
+    const want = !!d?.done && ui.view === 'physics' && physics.deform > 0 && !!disp && disp.length === d.loaded * 3;
+    if (base && (base.data !== d || !want)) {
+      base.data.pos.set(base.pos);
+      deformBase.current = null;
+      if (scene && base.data === d && scene.holds(d)) scene.updatePositions();
+    }
+    if (!want || !scene || !d || !disp) return;
+    if (!deformBase.current) deformBase.current = { data: d, pos: d.pos.slice(0, d.loaded * 3) };
+    const src = deformBase.current.pos, k = physics.deform;
+    for (let i = 0; i < d.loaded * 3; ++i) d.pos[i] = src[i] + disp[i] * k;
+    scene.updatePositions();
+  }, [ui.view, physics.deform, physics.shown, data, data?.done]);
+  useEffect(() => () => { const b = deformBase.current; if (b) b.data.pos.set(b.pos); deformBase.current = null; }, []);
 
   const layerCount = data?.layers.length ?? 0;
   const hi = Math.min(layers[1], Math.max(0, layerCount - 1));
@@ -309,6 +430,8 @@ export function PreviewView() {
   const [topFirst, topEnd] = data && layerCount ? data.layerSpan(hi, hi) : [1, 1];
   const topMoves = Math.max(0, topEnd - topFirst);
   const pos = movePos == null ? topMoves : Math.min(movePos, topMoves);
+  const setPhysicsCursor = physics.setCursor;
+  useEffect(() => { if (ui.view === 'physics') setPhysicsCursor(topFirst + pos - 1); }, [setPhysicsCursor, ui.view, topFirst, pos]);
   const seekOrder = (vertex: number) => {
     if (!data?.layers.length) return;
     const move = Math.max(1, Math.min(data.loaded - 1, vertex));
@@ -323,6 +446,13 @@ export function PreviewView() {
     setGcodeListener((file) => setDropped(file));
     return () => setGcodeListener(null);
   }, []);
+  const jumpToStop = (kind: StopKind, forward: boolean) => {
+    if (!data?.done) return;
+    const move = nextStop(previewStops(data)[kind], topFirst + pos - 1, forward);
+    if (move === null) return toast(kind === 'pause' ? 'no_pauses_in_print' : 'no_filament_changes_in_print');
+    scrubViewer(move, layerOfMove(data, move) ?? 0);
+    seekOrder(move);
+  };
   const [jumpTick, setJumpTick] = useState(0);
   useEffect(() => {
     setJumpListener(() => setJumpTick((n) => n + 1));
@@ -348,9 +478,18 @@ export function PreviewView() {
     const [s0] = layerCount ? data.layerSpan(lo, hi) : [1];
     const s1 = topFirst + pos;
     drawRange.current = [s0, s1];
-    scene.setDrawState({ range: [s0, s1], ...drawMasks(ui.vis, !!grid) }, pos < topMoves ? s1 - 1 : null);
+    const vis = ui.view === 'physics' && physics.channel === 'string' ? { ...ui.vis, travel: true } : ui.vis;
+    scene.setDrawState({ range: [s0, s1], ...drawMasks(vis, !!grid) }, pos < topMoves ? s1 - 1 : null);
+    showFrame(data, lo, hi, pos === topMoves);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, data?.loaded, data?.done, lo, hi, pos, topFirst, topMoves, ui.vis, ui.surface, layerCount, job.status, grid, epoch]);
+  }, [data, data?.loaded, data?.done, lo, hi, pos, topFirst, topMoves, ui.vis, ui.surface, ui.view, physics.channel, layerCount, job.status, grid, epoch]);
+  useLayoutEffect(() => onLiveFrame(() => { if (data) showFrame(data, lo, hi, pos === topMoves); }));
+  useEffect(() => () => onLiveFrame(() => {}), []);
+  const focusZ = data?.done && layerCount ? data.layers[hi].z : null;
+  useEffect(() => {
+    setLiveFocus(focusZ);
+    return () => setLiveFocus(null);
+  }, [focusZ]);
 
   (window as unknown as { __preview: unknown }).__preview = {
     scene: sceneRef.current,
@@ -361,7 +500,7 @@ export function PreviewView() {
     setVis: (v: Partial<Visibility>, shells?: boolean) => setUi((u) => ({ ...u, vis: { ...u.vis, ...v }, shells: shells ?? u.shells })),
   };
 
-  useEffect(() => { setVisibleToolpaths(data?.done ? { data, layers } : null); }, [data, data?.done, layers]);
+  useEffect(() => { setVisibleToolpaths(data?.done ? { data, layers: [lo, hi] } : null); }, [data, data?.done, lo, hi]);
   useEffect(() => () => setVisibleToolpaths(null), []);
   useEffect(() => { oneBackup.current = null; }, [layerCount]);
   const toggleOneLayer = () => {
@@ -389,9 +528,9 @@ export function PreviewView() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (ownsKeys(e) || e.ctrlKey || e.metaKey || e.altKey || getState().tab !== 'preview') return;
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) scrubViewer(topFirst + pos - 1, hi);
-      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        const d = e.key === 'ArrowUp' ? 1 : -1;
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) scrubViewer(topFirst + pos - 1, hi);
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(e.key)) {
+        const d = (e.key.endsWith('Up') ? 1 : -1) * (e.key.startsWith('Page') ? 10 : e.shiftKey ? 5 : 1);
         setLayers(([a, b]) => [a, Math.max(a, Math.min(layerCount - 1, Math.min(b, layerCount - 1) + d))]);
         setMovePos(null);
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -400,6 +539,8 @@ export function PreviewView() {
       } else if (e.key === 'c' || e.key === 'C') toggleViewOption('gcodeWindow');
       else if (e.key === 'l' || e.key === 'L') toggleOneLayer();
       else if (e.key === 'G' && e.shiftKey) jumpToLayer();
+      else if (e.key.toLowerCase() === 'p') jumpToStop('pause', !e.shiftKey);
+      else if (e.key.toLowerCase() === 't') jumpToStop('filament', !e.shiftKey);
       else if (e.key === 'Home') setMovePos(1);
       else if (e.key === 'End') setMovePos(null);
       else return;
@@ -407,11 +548,28 @@ export function PreviewView() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [layerCount, topMoves, oneLayer, layers, hi]);
+  }, [layerCount, topMoves, oneLayer, layers, hi, topFirst, pos, data]);
 
+  const ticks = useMemo(() => { const own = data?.layers.length ? eventTicks(events, data.layers) : []; return data ? [...own, ...filamentTicks(data, own)] : own; }, [events, data, data?.done, layerCount]);
   const record = ownStatus?.record;
   const comparing = !!compare && !!record && !job.stale;
+  const preflight = useMemo(() => readPreflight(record), [record]);
+  const [finding, setFinding] = useState<PreflightFinding | null>(null);
+  useEffect(() => setFinding(null), [preflight]);
+  useEffect(() => {
+    if (finding) sceneRef.current?.setMark([finding.x, finding.y, finding.z], finding.severity === 'error' ? '--danger' : '--status-warn');
+    else sceneRef.current?.setMark(null);
+  }, [finding, epoch]);
+  const showFinding = (next: PreflightFinding | null) => {
+    setFinding(next);
+    if (!next || !data?.layers.length) return;
+    const move = moveAtLine(data, next.line), layer = next.line ? layerOfMove(data, move) ?? 0 : 0;
+    scrubViewer(move, layer);
+    setLayers(([first]) => [Math.min(first, layer), layer]);
+    setMovePos(null);
+  };
   comparingRef.current = comparing;
+  comparingNow.current = !!compare;
   useEffect(() => {
     if (!data?.header || data.error) return;
     recolor(data);
@@ -432,11 +590,11 @@ export function PreviewView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [record]);
   useEffect(() => {
-    extendedView = EXTENDED_VIEWS.has(ui.view);
+    setExtendedView(EXTENDED_VIEWS.has(ui.view));
     if (!data?.header || data.header.extended || !EXTENDED_VIEWS.has(ui.view)) return;
     const id = getState().job.id;
     if (!dropped && id && canExtend(data)) {
-      extendedJobs.add(id);
+      extendJob(id);
       setExtendTick((t) => t + 1);
     } else setUi((u) => ({ ...u, view: 'feature' }));
   }, [data, ui.view]);
@@ -471,6 +629,12 @@ export function PreviewView() {
           if (e.pointerType !== 'mouse') return e.buttons && tip && setTip(null);
           showTip(e, e.buttons !== 0);
         }}
+        onDoubleClick={(e) => {
+          const move = data?.header ? sceneRef.current?.pick(e.clientX, e.clientY) : null;
+          if (move == null) return;
+          scrubViewer(move, layerOfMove(data!, move) ?? 0);
+          seekOrder(move);
+        }}
         onPointerDown={(e) => (tapAt.current = { x: e.clientX, y: e.clientY })}
         onPointerUp={(e) => {
           const t = tapAt.current;
@@ -499,11 +663,13 @@ export function PreviewView() {
           setUi={setUi}
           loaded={data.loaded}
           ranges={ranges.current}
+          physics={physics}
           scene={sceneRef.current}
           explainOnly={!!grid || methods}
           summary={before ? <Suspense fallback={null}><SliceDiffSummary record={record!} /></Suspense> : undefined}
           headAction={methods ? <Suspense fallback={null}><DoneMethods /></Suspense> : before && <Suspense fallback={null}><DoneComparing /></Suspense>}
           explain={explainKey}
+          preflight={preflight && data.done && !methods && !comparing && <PreflightPanel report={preflight} selected={finding} onSelect={showFinding} />}
         />
       )}
       {job.state === 'done' && !methods && !data?.header && !data?.error && (
@@ -539,7 +705,7 @@ export function PreviewView() {
             setLayers(oneLayer ? ([x]) => [x, b] : [a, b]);
             setMovePos(null);
           }}
-          ticks={eventTicks(events, data!.layers)}
+          ticks={ticks}
           onPlus={(anchor) => setEventMenu({ anchor, layer: hi })}
         />
       )}
@@ -568,7 +734,7 @@ export function PreviewView() {
         <Suspense fallback={null}><ToolPosition data={data!} at={topFirst + pos - 1} view={ui.view} /></Suspense>
       )}
       {gcodeWindow && layerCount > 0 && topMoves > 0 && (
-        <Suspense fallback={null}><GcodeWindow line={data!.gcode[topFirst + pos - 1]} file={dropped} onClose={() => toggleViewOption('gcodeWindow')} /></Suspense>
+        <Suspense fallback={null}><GcodeWindow line={data!.gcode[topFirst + pos - 1]} file={dropped} onLine={(line) => { const move = moveAtLine(data!, line); scrubViewer(move, layerOfMove(data!, move) ?? 0); seekOrder(move); }} onClose={() => toggleViewOption('gcodeWindow')} /></Suspense>
       )}
     </div>
   );

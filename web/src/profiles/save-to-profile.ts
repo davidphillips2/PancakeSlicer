@@ -1,8 +1,10 @@
-import { newSpeedModel, speedModelOf, SPEED_FEATURES, type SpeedModel } from './speed-rules';
+import { SPEED_FEATURES } from './speed-rules';
 import type { Config, ConfigValue, PresetType } from '../api/types';
 import { switchPreset } from '../actions';
 import { authoredChanges } from '../state/changes';
-import { getState, presetEdits, resolvePreset, setState, toast, type State } from '../state/store';
+import { effectiveConfig, getState, presetEdits, resolvePreset, setOption, setState, toast, type State } from '../state/store';
+import { documentGeneration, undoable } from '../state/history';
+import { CALIBRATION_SETTINGS, type CalibrationRun } from '../calibration-result';
 import { clampHeight, type ScaleRow } from './auto-rules';
 import { effectiveLayerHeight, printerOverrides } from './context';
 import { acknowledgeProfileSave, captureProfileSave, profileSaves } from './project-draft';
@@ -10,8 +12,9 @@ import { LibraryWriteError } from './library-writes';
 import { commitRecords, removeRecords } from './transactions';
 import rules from '../../../server/profile_rules.json';
 import { calibrationFor, calibrationTarget, slotNozzle } from './context';
-import { ownValues, recordKind, recordOf, withOwnValues, type ProfileRecord } from './view';
-import { getRecord, recordKey, type AnyRecord, type CalibrationRecord, type PrinterRecord, type ProcessRecord, type RecordKind, NAME_MAX, nameLength } from './records';
+import { installedVariant, optionIndex, replaceAt } from '../multinozzle/config';
+import { ownValues, recordKind, recordOf, valueBelow, withOwnValues, type ProfileRecord, type ProfileValues } from './view';
+import { getRecord, recordKey, type AnyRecord, type CalibrationRecord, type FilamentRecord, type PrinterRecord, type ProcessRecord, type RecordKind, NAME_MAX, nameLength } from './records';
 import { listProfiles } from './catalog';
 import { slotFilaments } from './slots';
 import { randomId } from '../random-id';
@@ -28,11 +31,6 @@ const speedModelOfRecord = (r: ProfileRecord | undefined) => (r as ProcessRecord
 const selectedKey = (s: State, type: PresetType, slot: number) => (type === 'machine' ? s.printer : type === 'process' ? s.process : slotFilaments(s)[slot]) ?? '';
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-export function autoOf(source: unknown, scales: ScaleRow[], speedModel?: SpeedModel | null): { auto?: object } {
-  const prior = (source as { auto?: { preferredHeight?: number; heightRule?: string; speedModel?: SpeedModel } } | undefined)?.auto;
-  const model = speedModel === null ? undefined : speedModel ?? speedModelOf(source) ?? (scales.length ? newSpeedModel() : undefined);
-  return scales.length || prior?.preferredHeight || prior?.heightRule || model ? { auto: { schema: 3, scales, ...(prior?.preferredHeight ? { preferredHeight: prior.preferredHeight } : {}), ...(prior?.heightRule ? { heightRule: prior.heightRule } : {}), ...(model ? {speedModel: model} : {}) } } : {};
-}
 export type ValueChoice = 'formula' | 'fix' | 'project' | 'printer' | 'calibration' | 'filament';
 export interface ValueSource { source: 'formula' | 'printer' | 'calibration' | 'filament'; row?: ScaleRow; printer?: string; filament?: string }
 export const CALIBRATION_KEYS = new Set<string>(rules.calibrationKeys);
@@ -183,5 +181,66 @@ export async function saveAsNewProfile(type: PresetType, slot: number, name: str
     switchPreset(type, slot, key, 'discard');
     restoreChanges(type, slot, key, before);
     void removeRecords(type === 'machine' ? 'printer' : type, [created]).catch((e: unknown) => toast('undo_save_as_failed', { detail: message(e) }));
+  } } });
+}
+
+export type CalibrationTarget = 'calibration' | 'filament' | 'printer' | 'project';
+export const calibrationResult = (run: CalibrationRun, value: number): Record<string, string> =>
+  ({ [CALIBRATION_SETTINGS[run.test]]: String(value), ...(run.test === 'pressure-advance' ? { enable_pressure_advance: '1' } : {}) });
+export function calibrationIndex(s: State, run: CalibrationRun, type: 'filament' | 'machine', key: string, config: Config): number {
+  const nozzle = s.records.printers.find((p) => p.id === run.printer)?.nozzles[run.extruder];
+  return optionIndex(key, type, config, { extruder: run.extruder, variant: installedVariant(config, type, nozzle, run.extruder) }) ?? 0;
+}
+function mapEdits(s: State, run: CalibrationRun, type: 'filament' | 'machine', edit: (values: Config, was: Config | undefined) => Config, was: State): Partial<State> {
+  if (s.printer !== run.printer) return {};
+  if (type === 'machine') return { dirty: { ...s.dirty, machine: edit(s.dirty.machine, was.dirty.machine) },
+    ...(s.projectPresets ? { projectPresets: { ...s.projectPresets, machine: edit(s.projectPresets.machine, was.projectPresets?.machine) } } : {}) };
+  const slots = slotFilaments(s);
+  return { filamentEdits: { ...s.filamentEdits, [run.filament]: edit(s.filamentEdits[run.filament] ?? {}, was.filamentEdits[run.filament]) },
+    ...(s.projectPresets ? { projectPresets: { ...s.projectPresets, filaments: s.projectPresets.filaments.map((f, i) => slots[i] === run.filament ? edit(f, was.projectPresets?.filaments[i]) : f) } } : {}) };
+}
+export async function saveCalibrationResult(run: CalibrationRun, value: number, target: CalibrationTarget, filamentProfile: ProfileValues, machineProfile: ProfileValues): Promise<void> {
+  const s = getState(), result = calibrationResult(run, value), keys = Object.keys(result);
+  const written = (base: (key: string) => ConfigValue | undefined): Config => Object.fromEntries(keys.map((k) =>
+    [k, replaceAt(base(k), calibrationIndex(s, run, 'filament', k, filamentProfile.values), result[k])]));
+  if (target === 'project') {
+    const slot = s.printer === run.printer ? slotFilaments(s).indexOf(run.filament) : -1;
+    if (slot < 0) throw new Error('That filament isn\'t loaded in this project.');
+    const current = effectiveConfig(s, 'filament', slot), values = written((k) => current[k]);
+    undoable('Save calibration result', () => keys.forEach((k) => setOption('filament', k, values[k]!, slot)));
+    toast('saved_4', { value: 'this project' });
+    return;
+  }
+  if (!s.api) throw new Error('Offline—couldn\'t save that result.');
+  const filament = recordOf(s, 'filament', run.filament) as FilamentRecord | undefined, printer = recordOf(s, 'machine', run.printer) as PrinterRecord | undefined;
+  if (!filament || filament.archived || !printer || printer.archived) throw new Error('That profile isn\'t in your library anymore.');
+  const row = s.records.calibrations.find((c) => c.filament === run.filament && c.printer === run.printer && c.extruder === run.extruder
+    && Math.abs(c.nozzle - run.nozzle) < 1e-6 && (c.volume ?? '') === (run.volume ?? ''));
+  const shadowed = [...keys, ...(run.test === 'temperature' ? ['temperature_offset'] : [])];
+  const kept = Object.fromEntries(Object.entries(row?.values ?? {}).filter(([k]) => !shadowed.includes(k)));
+  const next: { kind: RecordKind; record: AnyRecord; remove?: boolean }[] = [], back: typeof next = [];
+  if (target === 'printer') {
+    next.push({ kind: 'printer', record: withOwnValues('machine', printer, { ...printer.machine, retraction_length: replaceAt(machineProfile.values.retraction_length, calibrationIndex(s, run, 'machine', 'retraction_length', machineProfile.values), String(value)) }) });
+    back.push({ kind: 'printer', record: printer });
+  } else {
+    if (target === 'filament') {
+      next.push({ kind: 'filament', record: withOwnValues('filament', filament, { ...filament.settings, ...written((k) => valueBelow(filamentProfile.layers[k], 'calibration')) }) });
+      back.push({ kind: 'filament', record: filament });
+    }
+    const owned = target === 'calibration' ? { ...kept, ...written((k) => filamentProfile.values[k]) } : kept;
+    if (target === 'calibration' || row && shadowed.some((k) => k in row.values)) {
+      const record: CalibrationRecord = row ? { ...row, values: owned } : { id: `calibration:${randomId()}`, revision: 0, filament: run.filament, printer: run.printer,
+        extruder: run.extruder, nozzle: run.nozzle, ...(run.volume ? { volume: run.volume } : {}), values: owned };
+      next.push({ kind: 'calibration', record, remove: !Object.keys(owned).length });
+      back.push({ kind: 'calibration', record: row ?? record, remove: !row });
+    }
+  }
+  const type = target === 'printer' ? 'machine' as const : 'filament' as const, cleared = target === 'printer' ? ['retraction_length'] : keys;
+  const generation = documentGeneration();
+  const drop = (values: Config) => Object.fromEntries(Object.entries(values).filter(([k]) => !cleared.includes(k)));
+  const restore = (values: Config, was: Config = {}) => ({ ...values, ...Object.fromEntries(Object.entries(was).filter(([k]) => cleared.includes(k))) });
+  await commitRecords(next, { label: 'Save calibration result', apply: (st) => mapEdits(st, run, type, drop, s) });
+  toast('saved_4', { value: target === 'printer' ? printer.name : target === 'filament' ? filament.name : `${filament.name} for ${printer.name}` }, { action: { label: 'Undo', run: () => {
+    void commitRecords(back, { label: 'Undo save' }).then(() => { if (documentGeneration() === generation) setState((st) => mapEdits(st, run, type, restore, s)); }, (e) => toast('undo_save_failed', { detail: message(e) }));
   } } });
 }

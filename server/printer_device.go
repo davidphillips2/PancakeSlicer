@@ -2,8 +2,6 @@ package main
 
 import (
 	"archive/zip"
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +33,9 @@ func (s *Server) deviceJob(st PrinterStatus) *deviceJob {
 		t := h.list[i]
 		if t.Printer != st.Printer || !t.Start || t.State != TransferDone || stem(t.Filename) != stem(st.File) {
 			continue
+		}
+		if sum := s.sends.archive.summary(t.Print); sum != nil {
+			return &deviceJob{ID: t.Job, Plate: sum.Plate, SentAt: t.Started, Thumbnail: sum.Thumbnail}
 		}
 		j := s.jobs.Get(t.Job)
 		if j == nil {
@@ -92,50 +93,16 @@ func (s *Server) printerJobThumbnail(w http.ResponseWriter, r *http.Request) {
 	fail(w, 404, "no_thumbnail_available_job")
 }
 
-func controlHostDevice(ctx context.Context, p *PrinterConfig, secret string, in bambuControlRequest) error {
-	if p.Kind == "elegoolink" {
-		return controlElegooDevice(ctx, p, in)
-	}
-	if p.Kind == "creality" {
-		return controlCrealityDevice(ctx, p, in)
-	}
+func heaterGcode(in bambuControlRequest) (string, error) {
 	if in.Value == nil || in.Control != "nozzle" && in.Control != "bed" {
-		return errors.New("This printer connection only supports setting nozzle and bed temperatures.")
+		return "", errors.New("This connection only supports nozzle and bed temperatures.")
 	}
-	value := *in.Value
-	maxTemp := 120
-	gcode := "M140"
+	maxTemp, gcode := 120, "M140"
 	if in.Control == "nozzle" {
-		maxTemp = 300
-		gcode = "M104"
+		maxTemp, gcode = 300, "M104"
 	}
-	if value < 0 || value > maxTemp {
-		return errors.New("That target temperature is outside your printer's supported range.")
+	if *in.Value < 0 || *in.Value > maxTemp {
+		return "", fmt.Errorf("%d °C is outside the supported range (0–%d °C).", *in.Value, maxTemp)
 	}
-	h, base, err := httpSession(ctx, p, secret)
-	if err != nil {
-		return err
-	}
-	switch p.Kind {
-	case "moonraker":
-		body, _ := json.Marshal(map[string]any{"script": fmt.Sprintf("%s S%d", gcode, value)})
-		_, err = h.call(ctx, "POST", base.JoinPath("printer/gcode/script").String(), body, nil)
-	case "octoprint":
-		body := map[string]any{"command": "target", "target": value}
-		endpoint := "api/printer/bed"
-		if in.Control == "nozzle" {
-			endpoint = "api/printer/tool"
-			body = map[string]any{"command": "target", "targets": map[string]int{"tool0": value}}
-		}
-		raw, _ := json.Marshal(body)
-		_, err = h.call(ctx, "POST", base.JoinPath(endpoint).String(), raw, nil)
-	case "duet":
-		if _, err = duetConnect(ctx, h, base); err == nil {
-			defer duetDisconnect(h, base)
-			err = duetGcode(ctx, h, base, fmt.Sprintf("%s S%d", gcode, value))
-		}
-	default:
-		return errors.New("Live temperature and fan controls aren't supported over this connection type.")
-	}
-	return err
+	return fmt.Sprintf("%s S%d", gcode, *in.Value), nil
 }

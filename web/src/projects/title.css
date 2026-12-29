@@ -14,7 +14,7 @@
 :where(.orca-parity) .pt-name > .pt-text { padding-left: calc(var(--s-3) + 1px); }
 :where(.orca-parity) .pt-name > .pt-pencil { margin-right: calc(var(--s-3) + 1px); }
 :where(.orca-parity) .pt-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-:where(.orca-parity) .pt-pencil { flex: none; color: var(--ink-3); opacity: 0; transition: opacity .12s; }
+:where(.orca-parity) .pt-pencil { flex: none; color: var(--ink-3); opacity: 0; }
 :where(.orca-parity) .pt-name:hover, :where(.orca-parity) .pt-editing { background: var(--control-bg); }
 :where(.orca-parity) .pt-name:hover .pt-pencil, :where(.orca-parity) .pt-name:focus-visible .pt-pencil { opacity: 1; }
 :where(.orca-parity) .pt-name:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }

@@ -1,5 +1,4 @@
 import { appUrl } from '../app-url';
-import type { Config } from '../api/types';
 import { getState, type State } from '../state/store';
 import { editSetup } from '../printers/device-slots';
 import { paletteName } from '../components/filament-palette';
@@ -13,7 +12,6 @@ const hex = (value: unknown): string | undefined => {
   const v = String(Array.isArray(value) ? value[0] ?? '' : value ?? '');
   return /^#[\da-f]{6}/i.test(v) ? v.slice(0, 7).toUpperCase() : undefined;
 };
-export const configColour = (config: Config) => hex(config.filament_colour) ?? hex(config.default_filament_colour);
 
 export const EMPTY_SLOT_COLOUR = '#7A7A7A';
 export function reportedTray(s: State, slot: number, printer = s.printer): { colour: string } | { empty: true } | undefined {

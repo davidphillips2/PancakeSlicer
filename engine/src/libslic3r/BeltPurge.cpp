@@ -1,5 +1,5 @@
 #include "Print.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "Exception.hpp"
 #include "GCode/ToolOrdering.hpp"
 #include "Layer.hpp"
@@ -104,7 +104,7 @@ void Print::_plan_belt_purge()
     m_wipe_tower_data.tool_ordering.sort_and_build_data(*this, (unsigned int) -1, false);
 
     if (m_wipe_tower_data.tool_ordering.empty() || m_wipe_tower_data.tool_ordering.last_extruder() == unsigned(-1))
-        throw Slic3r::SlicingError("The print is empty. The model is not printable with current print settings.");
+        throw Slic3r::SlicingError("The print is empty. The model is not printable with current print settings.", "no_printable_layers");
 
     {
         bool         any_change = false;

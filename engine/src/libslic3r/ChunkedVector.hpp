@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <iterator>
 #include <memory>
@@ -64,21 +65,29 @@ public:
     using const_iterator = Iterator<const ChunkedVector, const T &>;
 
     ChunkedVector() = default;
-    ChunkedVector(ChunkedVector &&other) noexcept : m_chunks(std::move(other.m_chunks)), m_size(std::exchange(other.m_size, 0)) {}
+    ChunkedVector(ChunkedVector &&other) noexcept
+        : m_chunks(std::move(other.m_chunks)), m_spares(std::move(other.m_spares)), m_size(std::exchange(other.m_size, 0)) {}
     ChunkedVector &operator=(ChunkedVector &&other) noexcept
     {
         m_chunks = std::move(other.m_chunks);
+        m_spares = std::move(other.m_spares);
         m_size   = std::exchange(other.m_size, 0);
         other.m_chunks.clear();
+        other.m_spares.clear();
         return *this;
     }
     ChunkedVector(const ChunkedVector &other) { *this = other; }
     ChunkedVector &operator=(const ChunkedVector &other)
     {
         if (this != &other) {
-            resize(other.size());
-            for (size_t i = 0; i < m_size; ++i)
-                (*this)[i] = other[i];
+            clear();
+            m_chunks.reserve(other.m_chunks.size());
+            for (const std::unique_ptr<T[]> &chunk : other.m_chunks) {
+                m_chunks.emplace_back(chunk ? new T[chunk_size]() : nullptr);
+                if (chunk)
+                    std::copy_n(chunk.get(), chunk_size, m_chunks.back().get());
+            }
+            m_size = other.m_size;
             shrink_to_fit();
         }
         return *this;
@@ -129,25 +138,41 @@ public:
     }
     void clear()
     {
+        m_spares.clear();
         m_chunks.clear();
         m_chunks.shrink_to_fit();
         m_size = 0;
     }
     void shrink_to_fit()
     {
+        m_spares.clear();
         m_chunks.resize((m_size + chunk_size - 1) >> ChunkBits);
         m_chunks.shrink_to_fit();
     }
+
+    using Chunk = std::unique_ptr<T[]>;
+    const T     *chunk(size_t i) const { return m_chunks[i].get(); }
+    Chunk        take_chunk(size_t i) { return std::move(m_chunks[i]); }
+    static Chunk make_chunk() { return Chunk(new T[chunk_size]()); }
+    size_t       spare_chunks() const { return m_spares.size(); }
+    void         add_spare_chunk(Chunk &&chunk) { m_spares.emplace_back(std::move(chunk)); }
+    void         drop_spare_chunks() { m_spares.clear(); }
 
 private:
     void grow(size_t n)
     {
         while (capacity() < n)
-            m_chunks.emplace_back(new T[chunk_size]());
+            if (m_spares.empty())
+                m_chunks.emplace_back(make_chunk());
+            else {
+                m_chunks.emplace_back(std::move(m_spares.back()));
+                m_spares.pop_back();
+            }
     }
 
-    std::vector<std::unique_ptr<T[]>> m_chunks;
-    size_t                            m_size{ 0 };
+    std::vector<Chunk> m_chunks;
+    std::vector<Chunk> m_spares;
+    size_t             m_size{ 0 };
 };
 
 }

@@ -8,11 +8,20 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
+	"time"
 )
 
 var buildSourceSHA256 string
 
 var errSourceUnconfigured = errors.New("Source code archive isn't configured on this server.")
+
+var sourceVerified struct {
+	sync.Mutex
+	key  string
+	size int64
+	mod  time.Time
+}
 
 func sourceSHA256() string {
 	if buildSourceSHA256 != "" {
@@ -38,6 +47,11 @@ func openSourceArchive(c Config) (*os.File, error) {
 	if err != nil || !stat.Mode().IsRegular() {
 		return fail(errors.New("source archive is not a regular file"))
 	}
+	sourceVerified.Lock()
+	defer sourceVerified.Unlock()
+	if sourceVerified.key == c.SourceArchive+"\x00"+expected && sourceVerified.size == stat.Size() && sourceVerified.mod.Equal(stat.ModTime()) {
+		return file, nil
+	}
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
 		return fail(errors.New("Oops! Couldn't read the source code archive."))
@@ -48,6 +62,7 @@ func openSourceArchive(c Config) (*os.File, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return fail(err)
 	}
+	sourceVerified.key, sourceVerified.size, sourceVerified.mod = c.SourceArchive+"\x00"+expected, stat.Size(), stat.ModTime()
 	return file, nil
 }
 

@@ -10,7 +10,7 @@
 #include "libslic3r/Nonplanar/ConformalBottom.hpp"
 #include "libslic3r/Nonplanar/ConformalShells.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #include "test_helpers.hpp"
 #include "test_nonplanar_heads.hpp"

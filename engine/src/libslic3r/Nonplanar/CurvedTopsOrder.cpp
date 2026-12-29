@@ -3,6 +3,9 @@
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include <boost/log/trivial.hpp>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <cmath>
@@ -18,19 +21,23 @@
 namespace Slic3r {
 namespace {
 
-struct Piece {
-    ExtrusionPath path;
+struct Extent {
     Vec2d center;
-    double rx, ry, low, high;
+    double rx, ry, low, high, width, height;
+};
+
+struct Piece : Extent {
+    ExtrusionPath path;
 };
 
 Piece piece_of(ExtrusionPath path)
 {
     const Vec3d a = unscale(path.polyline.points.front()), b = unscale(path.polyline.points.back());
     if (a.z() > b.z()) path.reverse();
-    return {std::move(path), 0.5 * (a.head<2>() + b.head<2>()),
-            0.5 * std::abs(a.x() - b.x()), 0.5 * std::abs(a.y() - b.y()),
-            std::min(a.z(), b.z()), std::max(a.z(), b.z())};
+    const Extent extent {0.5 * (a.head<2>() + b.head<2>()),
+                         0.5 * std::abs(a.x() - b.x()), 0.5 * std::abs(a.y() - b.y()),
+                         std::min(a.z(), b.z()), std::max(a.z(), b.z()), double(path.width), double(path.height)};
+    return {extent, std::move(path)};
 }
 
 std::vector<Piece> split_paths(const std::vector<ExtrusionPath> &paths, double xy_step = 1., double z_step = .04)
@@ -51,18 +58,26 @@ std::vector<Piece> split_paths(const std::vector<ExtrusionPath> &paths, double x
     return out;
 }
 
-bool obstructs(const Piece &material, const Piece &tool, const NonplanarClearanceModel &head, bool flow_height = false)
+double lowest_box(const NonplanarClearanceModel &head)
+{
+    double low = std::numeric_limits<double>::infinity();
+    for (const auto &box : head.boxes) low = std::min(low, box.bottom);
+    return low - head.safety_mm;
+}
+
+bool obstructs(const Extent &material, const Extent &tool, const NonplanarClearanceModel &head, bool flow_height, double box_floor)
 {
     const double dz = material.high - tool.low;
-    const double grow = 0.5 * material.path.width + head.bead_margin + head.safety_mm;
+    const double grow = 0.5 * material.width + head.bead_margin + head.safety_mm;
     const Vec2d delta = material.center - tool.center;
     const double rx = material.rx + tool.rx, ry = material.ry + tool.ry;
     const double x = std::max(0., std::abs(delta.x()) - rx), y = std::max(0., std::abs(delta.y()) - ry);
     for (const auto &ring : head.nozzle) {
         const double bottom = flow_height && ring.bottom == head.contact_allowance_mm ?
-            std::min(.1, .5 * double(tool.path.height)) : ring.bottom;
+            std::min(.1, .5 * tool.height) : ring.bottom;
         if (dz > bottom - head.safety_mm && x * x + y * y < std::pow(ring.radius + grow, 2)) return true;
     }
+    if (!(dz > box_floor)) return false;
     for (const auto &box : head.boxes)
         if (dz > box.bottom - head.safety_mm && delta.x() + rx > box.x_min - grow &&
             delta.x() - rx < box.x_max + grow && delta.y() + ry > box.y_min - grow && delta.y() - ry < box.y_max + grow)
@@ -71,10 +86,28 @@ bool obstructs(const Piece &material, const Piece &tool, const NonplanarClearanc
 }
 
 using Graph = std::vector<std::vector<size_t>>;
-template<typename Visit>
-void visit_reachable_pairs(const std::vector<Piece> &pieces, const NonplanarClearanceModel &head, bool flow_height, Visit &&visit)
+struct Neighbours
 {
-    if (pieces.empty()) return;
+    double cell = 0.;
+    std::map<std::pair<int,int>, std::vector<size_t>> grid;
+    std::pair<int,int> key(const Vec2d &p) const { return { int(std::floor(p.x() / cell)), int(std::floor(p.y() / cell)) }; }
+    template<typename Visit> bool visit(const std::vector<Piece> &pieces, size_t i, Visit &&visit) const
+    {
+        const auto [cx,cy] = key(pieces[i].center);
+        for (int x = cx - 1; x <= cx + 1; ++x)
+            for (int y = cy - 1; y <= cy + 1; ++y) {
+                const auto found = grid.find({x,y});
+                if (found == grid.end()) continue;
+                for (size_t j : found->second)
+                    if (i != j && visit(i, j)) return true;
+            }
+        return false;
+    }
+};
+Neighbours neighbours_of(const std::vector<Piece> &pieces, const NonplanarClearanceModel &head, bool flow_height)
+{
+    Neighbours out;
+    if (pieces.empty()) return out;
     double low = pieces.front().low, high = pieces.front().high, reach = 0.;
     for (const auto &p : pieces) low = std::min(low, p.low), high = std::max(high, p.high);
     double contact = head.contact_allowance_mm;
@@ -87,32 +120,42 @@ void visit_reachable_pairs(const std::vector<Piece> &pieces, const NonplanarClea
     for (const auto &b : head.boxes)
         if (high - low > b.bottom - head.safety_mm)
             reach = std::max({reach, std::abs(b.x_min), std::abs(b.x_max), std::abs(b.y_min), std::abs(b.y_max)});
-    if (reach == 0.) return;
+    if (reach == 0.) return out;
     double half_width = 0.;
     for (const auto &p : pieces) half_width = std::max(half_width, 0.5 * double(p.path.width));
     reach += 1. + half_width + head.bead_margin + head.safety_mm;
-    const double cell = std::max(1., reach);
-    std::map<std::pair<int,int>, std::vector<size_t>> grid;
-    auto key = [cell](const Vec2d &p) { return std::make_pair(int(std::floor(p.x() / cell)), int(std::floor(p.y() / cell))); };
-    for (size_t i = 0; i < pieces.size(); ++i) grid[key(pieces[i].center)].push_back(i);
-    for (size_t i = 0; i < pieces.size(); ++i) {
-        const auto [cx,cy] = key(pieces[i].center);
-        for (int x = cx - 1; x <= cx + 1; ++x)
-            for (int y = cy - 1; y <= cy + 1; ++y) {
-                const auto found = grid.find({x,y});
-                if (found == grid.end()) continue;
-                for (size_t j : found->second)
-                    if (i != j && visit(i, j)) return;
-            }
-    }
+    out.cell = std::max(1., reach);
+    for (size_t i = 0; i < pieces.size(); ++i) out.grid[out.key(pieces[i].center)].push_back(i);
+    return out;
 }
 
-Graph dependencies(const std::vector<Piece> &pieces, const NonplanarClearanceModel &head, bool flow_height = false)
+template<typename Visit>
+void visit_reachable_pairs(const std::vector<Piece> &pieces, const NonplanarClearanceModel &head, bool flow_height, Visit &&visit)
+{
+    const Neighbours neighbours = neighbours_of(pieces, head, flow_height);
+    if (neighbours.grid.empty()) return;
+    for (size_t i = 0; i < pieces.size(); ++i)
+        if (neighbours.visit(pieces, i, visit)) return;
+}
+
+
+Graph dependencies(const std::vector<Piece> &pieces, const NonplanarClearanceModel &head)
 {
     Graph graph(pieces.size());
-    visit_reachable_pairs(pieces, head, flow_height, [&](size_t i, size_t j) {
-        if (obstructs(pieces[j], pieces[i], head, flow_height)) graph[i].push_back(j);
-        return false;
+    const Neighbours neighbours = neighbours_of(pieces, head, false);
+    if (neighbours.grid.empty()) return graph;
+    const std::vector<Extent> extents(pieces.begin(), pieces.end());
+    const double box_floor = lowest_box(head);
+    double floor = box_floor;
+    for (const auto &ring : head.nozzle) floor = std::min(floor, ring.bottom - head.safety_mm);
+    tbb::this_task_arena::isolate([&] {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, pieces.size(), 32), [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i < range.end(); ++i)
+                neighbours.visit(pieces, i, [&](size_t, size_t j) {
+                    if (extents[j].high - extents[i].low > floor && obstructs(extents[j], extents[i], head, false, box_floor)) graph[i].push_back(j);
+                    return false;
+                });
+        });
     });
     return graph;
 }
@@ -174,14 +217,15 @@ bool continuous_curved_top_clear(const std::vector<ExtrusionPath> &paths, const 
         return refined[i];
     };
     bool clear = true;
+    const double box_floor = lowest_box(head);
     visit_reachable_pairs(pieces, head, flow_height, [&](size_t i, size_t j) {
         if (!(j < i && arc[i] - arc[j] > contact_run && (!closed || walked - (arc[i] - arc[j]) > contact_run)) ||
-            !obstructs(pieces[j], pieces[i], head, flow_height))
+            !obstructs(pieces[j], pieces[i], head, flow_height, box_floor))
             return false;
         bool blocked = false;
         for (const auto &tool : fine(i)) {
             for (const auto &material : fine(j))
-                if (obstructs(material, tool, head, flow_height)) { blocked = true; break; }
+                if (obstructs(material, tool, head, flow_height, box_floor)) { blocked = true; break; }
             if (blocked) break;
         }
         if (!blocked) return false;
@@ -242,17 +286,22 @@ std::vector<ExtrusionPath> order_curved_tops_paths(const std::vector<ExtrusionPa
     Vec2d from = unscale(start);
     double from_z = 0.;
     size_t previous_source = size_t(-1);
+    struct Tips { Vec3d first, last; size_t source; };
+    std::vector<Tips> tips;
+    tips.reserve(pieces.size());
+    for (const Piece &piece : pieces)
+        tips.push_back({ unscale(piece.path.polyline.points.front()), unscale(piece.path.polyline.points.back()), piece.path.source_path_id });
     while (!ready.empty()) {
         auto best = ready.begin();
         double distance = std::numeric_limits<double>::infinity();
         bool reverse = false;
         for (auto it = ready.begin(); it != ready.end(); ++it) {
-            const auto &path = pieces[*it].path;
+            const Tips &tip = tips[*it];
             for (bool reversed : {false, true}) {
-                const Vec3d begin = unscale(reversed ? path.polyline.points.back() : path.polyline.points.front());
+                const Vec3d &begin = reversed ? tip.last : tip.first;
                 const double dz = ordered.empty() ? 0. : begin.z() - from_z;
                 const double score = (begin.head<2>() - from).squaredNorm() + dz * dz +
-                    (path.source_path_id == previous_source ? 0. : 0.04);
+                    (tip.source == previous_source ? 0. : 0.04);
                 if (score < distance) distance = score, best = it, reverse = reversed;
             }
         }

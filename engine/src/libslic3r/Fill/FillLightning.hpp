@@ -3,6 +3,7 @@
 
 #include "libslic3r/ExPolygon.hpp"
 #include "FillBase.hpp"
+#include "FillData.hpp"
 #include <memory>
 #include <functional>
 #include <utility>
@@ -16,9 +17,6 @@ class PrintObject;
 
 namespace FillLightning {
 
-class Generator;
-struct GeneratorDeleter { void operator()(Generator *p); };
-using  GeneratorPtr = std::unique_ptr<Generator, GeneratorDeleter>;
 
 GeneratorPtr build_generator(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback);
 

@@ -18,10 +18,6 @@ export type SelectionEvent =
   | { type: 'ARROW'; direction: 'previous' | 'next' | 'first' | 'last'; shift?: boolean; focusOnly?: boolean }
   | { type: 'ESCAPE' } | { type: 'CLEAR' };
 
-export const selectionTransitions = {
-  empty: { SYNC: 'derive', CLICK: 'derive', SELECT_ALL: 'derive', SET: 'derive', ARROW: 'derive', ESCAPE: 'empty', CLEAR: 'empty' },
-  selected: { SYNC: 'derive', CLICK: 'derive', SELECT_ALL: 'derive', SET: 'derive', ARROW: 'derive', ESCAPE: 'empty', CLEAR: 'empty' },
-} as const satisfies Record<ProfileSelection['value'], Record<SelectionEvent['type'], ProfileSelection['value'] | 'derive'>>;
 
 const unique = (keys: readonly ProfileKey[]) => [...new Set(keys)];
 function selection(context: SelectionContext, keys: readonly ProfileKey[]): ProfileSelection {

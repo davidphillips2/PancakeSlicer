@@ -18,6 +18,14 @@
 #include <algorithm>
 #include <numeric>
 #include <cmath>
+#if defined(__x86_64__) || defined(_M_AMD64) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
 
 #ifdef USINGZ
 namespace Clipper2Lib_Z {
@@ -105,6 +113,24 @@ namespace Clipper2Lib {
   struct is_round_invocable<T, std::void_t<decltype(std::round(std::declval<T>()))>> : std::true_type {};
 
 
+  template <typename T, typename T2>
+  inline T RoundAway(const T2 value)
+  {
+#if defined(__x86_64__) || defined(_M_AMD64) || defined(_M_X64)
+    if constexpr (std::is_same_v<T, int64_t> && std::is_same_v<T2, double>)
+      if (std::fabs(value) < 4e18)
+      {
+        const T whole = static_cast<T>(value);
+        const double rest = value - static_cast<double>(whole);
+        return whole + static_cast<T>(rest >= 0.5) - static_cast<T>(rest <= -0.5);
+      }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if constexpr (std::is_same_v<T, int64_t> && std::is_floating_point_v<T2>)
+      return vcvtad_s64_f64(static_cast<double>(value));
+#endif
+    return static_cast<T>(std::round(value));
+  }
+
   //By far the most widely used filling rules for polygons are EvenOdd
   //and NonZero, sometimes called Alternate and Winding respectively.
   //https://en.wikipedia.org/wiki/Nonzero-rule
@@ -129,8 +155,8 @@ namespace Clipper2Lib {
       if constexpr (std::is_integral_v<T> &&
         is_round_invocable<T2>::value && !std::is_integral_v<T2>)
       {
-        x = static_cast<T>(std::round(x_));
-        y = static_cast<T>(std::round(y_));
+        x = RoundAway<T>(x_);
+        y = RoundAway<T>(y_);
         z = z_;
       }
       else
@@ -183,8 +209,8 @@ namespace Clipper2Lib {
       if constexpr (std::is_integral_v<T> &&
         is_round_invocable<T2>::value && !std::is_integral_v<T2>)
       {
-        x = static_cast<T>(std::round(x_));
-        y = static_cast<T>(std::round(y_));
+        x = RoundAway<T>(x_);
+        y = RoundAway<T>(y_);
       }
       else
       {
@@ -276,6 +302,18 @@ namespace Clipper2Lib {
   static const PointD InvalidPointD = PointD(
     (std::numeric_limits<double>::max)(),
     (std::numeric_limits<double>::max)());
+
+  template<typename T = int64_t>
+  inline T RoundNearest(double value)
+  {
+#if defined(__x86_64__) || defined(_M_AMD64) || defined(_M_X64)
+    return static_cast<T>(_mm_cvtsd_si64(_mm_set_sd(value)));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return static_cast<T>(vcvtnd_s64_f64(value));
+#else
+    return static_cast<T>(std::nearbyint(value));
+#endif
+  }
 
   template<typename T>
   static inline Point<T> MidPoint(const Point<T>& p1, const Point<T>& p2)
@@ -733,6 +771,11 @@ namespace Clipper2Lib {
     const auto ab = static_cast<__int128_t>(a) * static_cast<__int128_t>(b);
     const auto cd = static_cast<__int128_t>(c) * static_cast<__int128_t>(d);
     return ab == cd;
+#elif defined(_MSC_VER) && defined(_M_X64)
+    int64_t ab_hi, cd_hi;
+    const int64_t ab_lo = _mul128(a, b, &ab_hi);
+    const int64_t cd_lo = _mul128(c, d, &cd_hi);
+    return ab_lo == cd_lo && ab_hi == cd_hi;
 #else
     // nb: unsigned values needed for calculating overflow carry
     const auto abs_a = static_cast<uint64_t>(std::abs(a));
@@ -765,6 +808,12 @@ namespace Clipper2Lib {
     if (ab > cd) return 1;
     else if (ab < cd) return -1;
     else return 0;
+#elif defined(_MSC_VER) && defined(_M_X64)
+    int64_t ab_hi, cd_hi;
+    const uint64_t ab_lo = static_cast<uint64_t>(_mul128(static_cast<int64_t>(a), static_cast<int64_t>(b), &ab_hi));
+    const uint64_t cd_lo = static_cast<uint64_t>(_mul128(static_cast<int64_t>(c), static_cast<int64_t>(d), &cd_hi));
+    if (ab_hi != cd_hi) return ab_hi > cd_hi ? 1 : -1;
+    return static_cast<int>(ab_lo > cd_lo) - static_cast<int>(ab_lo < cd_lo);
 #else
     const auto ab = MultiplyUInt64(std::abs(a), std::abs(b));
     const auto cd = MultiplyUInt64(std::abs(c), std::abs(d));
@@ -927,8 +976,8 @@ namespace Clipper2Lib {
       double hitx = ((ln1dx * ln1c) - (ln2dx * ln0c)) / det;
       double hity = ((ln2dy * ln0c) - (ln1dy * ln1c)) / det;
 
-      ip.x = originx + (T)nearbyint(hitx);
-      ip.y = originy + (T)nearbyint(hity);
+      ip.x = originx + RoundNearest<T>(hitx);
+      ip.y = originy + RoundNearest<T>(hity);
     }
     else
     {
@@ -1008,6 +1057,11 @@ namespace Clipper2Lib {
   inline bool SegmentsIntersect(const Point64& seg1a, const Point64& seg1b,
     const Point64& seg2a, const Point64& seg2b, bool inclusive = false)
   {
+    if ((std::max)(seg1a.x, seg1b.x) < (std::min)(seg2a.x, seg2b.x) ||
+        (std::max)(seg2a.x, seg2b.x) < (std::min)(seg1a.x, seg1b.x) ||
+        (std::max)(seg1a.y, seg1b.y) < (std::min)(seg2a.y, seg2b.y) ||
+        (std::max)(seg2a.y, seg2b.y) < (std::min)(seg1a.y, seg1b.y))
+      return false;
     double dy1 = static_cast<double>(seg1b.y - seg1a.y);
     double dx1 = static_cast<double>(seg1b.x - seg1a.x);
     double dy2 = static_cast<double>(seg2b.y - seg2a.y);
@@ -1063,8 +1117,8 @@ namespace Clipper2Lib {
     if (q < 0) q = 0; else if (q > 1) q = 1;
     if constexpr (std::is_integral_v<T>)
       return Point<T>(
-        seg1.x + static_cast<T>(nearbyint(q * dx)),
-        seg1.y + static_cast<T>(nearbyint(q * dy)));
+        seg1.x + RoundNearest<T>(q * dx),
+        seg1.y + RoundNearest<T>(q * dy));
     else
       return Point<T>(
         seg1.x + static_cast<T>(q * dx),

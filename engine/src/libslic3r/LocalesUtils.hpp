@@ -35,6 +35,7 @@ private:
 bool is_decimal_separator_point();
 
 
+char *format_general(char *out, float value);
 std::string float_to_string_decimal_point(double value, int precision = -1);
 double string_to_double_decimal_point(const std::string_view str, size_t* pos = nullptr);
 double atof_decimal_point(std::string_view str);

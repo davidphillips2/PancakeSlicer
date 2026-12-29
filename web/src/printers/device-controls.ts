@@ -2,8 +2,9 @@ import { createMachine, useMachine, type Machine } from '../flow/fsm';
 import { failureText, type ApiError } from '../api/access';
 import { controlDevice } from './connections';
 
-export type DeviceControl = 'nozzle' | 'bed' | 'chamber' | 'fan' | 'speed' | 'light';
-export interface DeviceCommand { control: DeviceControl; fan?: string; extruder?: number }
+export type DeviceControl = 'nozzle' | 'bed' | 'chamber' | 'fan' | 'speed' | 'light' | 'speed_percent' | 'flow_percent' | 'z_offset' | 'ams_auto_refill' | 'ams_read_insert' | 'ams_read_startup' | 'ams_remaining' | 'option';
+export type PrintOption = 'auto_recovery' | 'prompt_sound' | 'tangle' | 'nozzle_clump' | 'air_print' | 'first_layer' | 'failure' | 'plate' | 'record';
+export interface DeviceCommand { control: DeviceControl; fan?: string; extruder?: number; option?: PrintOption }
 
 type ControlState = 'idle' | 'queued' | 'pending' | 'sending' | 'retrying' | 'applied' | 'failed';
 interface ControlContext { value: number | null; next: number | null; error: string | null; request: number }
@@ -72,7 +73,7 @@ function create(printer: string, command: DeviceCommand): ControlMachine {
 }
 
 const machines = new Map<string, ControlMachine>();
-const keyOf = (printer: string, c: DeviceCommand) => `${printer}\n${c.control}\n${c.fan ?? ''}\n${c.extruder ?? ''}`;
+const keyOf = (printer: string, c: DeviceCommand) => `${printer}\n${c.control}\n${c.fan ?? ''}\n${c.extruder ?? ''}\n${c.option ?? ''}`;
 function machineOf(printer: string, command: DeviceCommand): ControlMachine {
   const key = keyOf(printer, command);
   let m = machines.get(key);

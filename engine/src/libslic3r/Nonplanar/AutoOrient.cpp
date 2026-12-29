@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "libslic3r/Geometry.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
 #include <tbb/parallel_for.h>

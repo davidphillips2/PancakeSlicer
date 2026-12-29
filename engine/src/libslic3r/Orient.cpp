@@ -1,6 +1,7 @@
 #include "Orient.hpp"
 #include "Geometry.hpp"
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 #include <ios>
 #include <iomanip>
@@ -10,16 +11,16 @@
 #include <cmath>
 #include "libslic3r.h"
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <iostream>
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include "Model.hpp"
-#include "AABBMesh.hpp"
 #include "BoundingBox.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include <numeric>
-#include <boost/geometry/index/rtree.hpp>
 #include <boost/log/trivial.hpp>
 #include <string>
 #include <sstream>
@@ -29,157 +30,555 @@
 #include <unordered_map>
 #include <utility>
 
-#if defined(_MSC_VER) && defined(__clang__)
-#define BOOST_NO_CXX17_HDR_STRING_VIEW
-#endif
-
-#include <boost/multiprecision/integer.hpp>
-#include <boost/rational.hpp>
-#include "BoundingBox.hpp"
-
-#undef MAX3
-#define MAX3(a,b,c) std::max(std::max(a,b),c)
-
-#undef MEDIAN
-#define MEDIAN3(a,b,c) std::max(std::min(a,b), std::min(std::max(a,b),c))
-#ifndef SQ
-#define SQ(x) ((x)*(x))
-#endif
-
 namespace Slic3r {
 
 namespace orientation {
 
-    struct CostItems {
-        float overhang = 0;
-        float bottom = 0;
-        float bottom_hull = 0;
-        float contour = 0;
-        float area_laf = 0;
-        float area_projected = 0;
-        float volume = 0;
-        float area_total = 0;
-        float radius = 0;
-        float height_to_bottom_hull_ratio = 0;
-        float unprintability = 0;
-        Eigen::VectorXf areas_cooling;
-        CostItems() = default;
-        static std::string field_names() {
-            return "                                      overhang, bottom, bothull, contour, A_laf, A_prj, unprintability";
-        }
-        std::string field_values() {
-            std::stringstream ss;
-            ss << std::fixed << std::setprecision(1);
-            ss << overhang << ",\t" << bottom << ",\t" << bottom_hull << ",\t" << contour << ",\t" << area_laf << ",\t" << area_projected << ",\t" << unprintability;
-            return ss.str();
-        }
+namespace {
+
+struct CostItems {
+    float overhang = 0.f;
+    float bottom = 0.f;
+    float bottom_hull = 0.f;
+    float contour = 0.f;
+    float area_laf = 0.f;
+    float area_projected = 0.f;
+    float volume = 0.f;
+    float area_total = 0.f;
+    float radius = 0.f;
+    float height_to_bottom_hull_ratio = 0.f;
+    float unprintability = 0.f;
+    double float_area = 0.;
+    double float_volume = 0.;
+    Vec3d size{0., 0., 0.};
+    bool com_stable = false;
+    float com_margin = 0.f;
+    Eigen::VectorXf areas_cooling;
+
+    static std::string field_names() {
+        return "                                      overhang, bottom, bothull, contour, A_laf, A_prj, unprintability";
+    }
+    std::string field_values() const {
+        std::stringstream ss;
+        ss << std::fixed << std::setprecision(1);
+        ss << overhang << ",\t" << bottom << ",\t" << bottom_hull << ",\t" << contour << ",\t" << area_laf << ",\t" << area_projected << ",\t" << unprintability;
+        return ss.str();
+    }
+};
+
+struct Hit {
+    uint32_t cell;
+    float    z;
+    float    nz;
+    bool operator<(const Hit &o) const {
+        return cell != o.cell ? cell < o.cell : z < o.z;
+    }
+};
+
+static Eigen::Matrix3f build_frame(const Vec3f &up)
+{
+    const Vec3f u = up.normalized();
+    const Vec3f a = std::abs(u.x()) < 0.9f ? Vec3f(1.f, 0.f, 0.f) : Vec3f(0.f, 1.f, 0.f);
+    const Vec3f e1 = u.cross(a).normalized();
+    const Vec3f e2 = u.cross(e1);
+    Eigen::Matrix3f r;
+    r.row(0) = e1;
+    r.row(1) = e2;
+    r.row(2) = u;
+    return r;
+}
+
+static float cross2d(const Vec2f &o, const Vec2f &a, const Vec2f &b)
+{
+    return (a.x() - o.x()) * (b.y() - o.y()) - (a.y() - o.y()) * (b.x() - o.x());
+}
+
+static std::vector<Vec2f> convex_hull_2d_pts(std::vector<Vec2f> &pts)
+{
+    if (pts.size() < 3)
+        return {};
+    std::sort(pts.begin(), pts.end(), [](const Vec2f &a, const Vec2f &b) {
+        return a.x() != b.x() ? a.x() < b.x() : a.y() < b.y();
+    });
+    pts.erase(std::unique(pts.begin(), pts.end(), [](const Vec2f &a, const Vec2f &b) {
+        return std::abs(a.x() - b.x()) < 1e-4f && std::abs(a.y() - b.y()) < 1e-4f;
+    }), pts.end());
+    if (pts.size() < 3)
+        return {};
+    std::vector<Vec2f> h;
+    h.reserve(pts.size() * 2);
+    for (const Vec2f &p : pts) {
+        while (h.size() >= 2 && cross2d(h[h.size() - 2], h.back(), p) <= 0.f)
+            h.pop_back();
+        h.push_back(p);
+    }
+    const size_t lower_sz = h.size() + 1;
+    for (int i = int(pts.size()) - 2; i >= 0; --i) {
+        const Vec2f &p = pts[i];
+        while (h.size() >= lower_sz && cross2d(h[h.size() - 2], h.back(), p) <= 0.f)
+            h.pop_back();
+        h.push_back(p);
+    }
+    if (!h.empty())
+        h.pop_back();
+    return h;
+}
+
+static void eval_support_polygon(const std::vector<Vec2f> &hull, const Vec2f &com, float &hull_area, bool &stable, float &margin)
+{
+    hull_area = 0.f;
+    stable = false;
+    margin = -1e6f;
+    const size_t n = hull.size();
+    if (n < 3)
+        return;
+    double area2 = 0.;
+    float min_inward = std::numeric_limits<float>::max();
+    float min_dist_sq = std::numeric_limits<float>::max();
+    for (size_t i = 0; i < n; ++i) {
+        const Vec2f &a = hull[i];
+        const Vec2f &b = hull[(i + 1) % n];
+        area2 += double(a.x()) * double(b.y()) - double(b.x()) * double(a.y());
+        const Vec2f ab = b - a;
+        const float len2 = ab.squaredNorm();
+        if (len2 < 1e-12f)
+            continue;
+        const float inv_len = 1.f / std::sqrt(len2);
+        const Vec2f ap = com - a;
+        const float signed_d = (ab.x() * ap.y() - ab.y() * ap.x()) * inv_len;
+        min_inward = std::min(min_inward, signed_d);
+        const float t = std::clamp(ap.dot(ab) / len2, 0.f, 1.f);
+        const Vec2f diff = com - (a + t * ab);
+        min_dist_sq = std::min(min_dist_sq, diff.squaredNorm());
+    }
+    hull_area = float(0.5 * std::abs(area2));
+    if (hull_area < 1e-3f)
+        return;
+    if (min_inward >= 0.f) {
+        stable = true;
+        margin = min_inward;
+    } else {
+        stable = false;
+        margin = -std::sqrt(min_dist_sq);
+    }
+}
+
+static std::vector<Vec3f> main_facings(const std::vector<Vec3f> &normals, const std::vector<float> &areas, float steps, float spread, size_t count)
+{
+    struct Bucket {
+        double area = 0.;
+        float  largest = 0.f;
+        Vec3f  normal{0.f, 0.f, 0.f};
+        Vec3d  sum{0., 0., 0.};
     };
+    auto key = [steps](const Vec3f &n) {
+        const auto part = [steps](float v) { return int64_t(std::lround(v * steps)) + 1024; };
+        return (part(n.x()) << 24) | (part(n.y()) << 12) | part(n.z());
+    };
+    std::unordered_map<int64_t, Bucket> buckets;
+    for (size_t i = 0; i < normals.size(); ++i) {
+        if (!(areas[i] > 0.f))
+            continue;
+        Bucket &b = buckets[key(normals[i])];
+        b.area += double(areas[i]);
+        if (areas[i] > b.largest) {
+            b.largest = areas[i];
+            b.normal  = normals[i];
+        }
+    }
+    std::vector<std::pair<int64_t, Bucket>> top(buckets.begin(), buckets.end());
+    count = std::min(count, top.size());
+    std::partial_sort(top.begin(), top.begin() + count, top.end(), [](const auto &a, const auto &b) {
+        return a.second.area != b.second.area ? a.second.area > b.second.area : a.first < b.first;
+    });
+    top.resize(count);
+    buckets.clear();
+    buckets.insert(top.begin(), top.end());
+    const float near = std::cos(spread * float(PI) / 180.f);
+    for (size_t i = 0; i < normals.size(); ++i)
+        if (areas[i] > 0.f)
+            if (auto it = buckets.find(key(normals[i])); it != buckets.end() && it->second.normal.dot(normals[i]) >= near)
+                it->second.sum += double(areas[i]) * normals[i].cast<double>();
+    std::vector<Vec3f> out;
+    for (const auto &entry : top)
+        if (const Vec3d &sum = buckets[entry.first].sum; sum.squaredNorm() > 0.)
+            out.push_back(sum.normalized().cast<float>());
+    return out;
+}
 
-
+}
 
 class AutoOrienter {
 public:
-    int face_count_hull;
-    OrientMesh *orient_mesh = NULL;
-    TriangleMesh* mesh;
-    TriangleMesh mesh_convex_hull;
-    Eigen::MatrixXf normals, normals_quantize, normals_hull, normals_hull_quantize;
-    Eigen::VectorXf areas, areas_hull;
-    Eigen::VectorXf is_apperance;
-    Eigen::MatrixXf z_projected;
-    Eigen::VectorXf z_max, z_max_hull;
-    Eigen::VectorXf z_median;
-    Eigen::VectorXf z_mean;
-    Eigen::VectorXf areas_cooling;
+    OrientMesh   *orient_mesh = nullptr;
+    const TriangleMesh *mesh = nullptr;
+    TriangleMesh  mesh_convex_hull;
     std::vector<Vec3f> face_normals;
+    std::vector<float> areas;
+    std::vector<uint8_t> is_appearance;
     std::vector<Vec3f> face_normals_hull;
+    std::vector<float> areas_hull;
+    double total_area = 0.;
+    double mesh_volume = 0.;
+    double char_len = 1.;
+    Vec3f  com{0.f, 0.f, 0.f};
+    Eigen::Matrix3f pca_axes = Eigen::Matrix3f::Identity();
+    float  bbox_area = 0.f;
+    float  bbox_radius = 0.f;
     OrientParams params;
     bool has_cooling_fan = false;
+    Eigen::VectorXf areas_cooling;
+    std::vector<Vec3f> orientations;
+    std::function<void(unsigned)> progressind;
 
-    std::vector< Vec3f> orientations;
-    std::function<void(unsigned)> progressind = { };
-
-public:
-    AutoOrienter(OrientMesh* orient_mesh_,
-                 const OrientParams           &params_,
+    AutoOrienter(OrientMesh *orient_mesh_,
+                 const OrientParams &params_,
                  std::function<void(unsigned)> progressind_,
-                 std::function<bool(void)>     stopcond_)
+                 std::function<bool(void)> stopcond_)
+        : orient_mesh(orient_mesh_)
+        , mesh(&orient_mesh_->mesh)
+        , params(params_)
+        , has_cooling_fan(orient_mesh_->has_cooling_fan)
+        , progressind(std::move(progressind_))
     {
-        orient_mesh = orient_mesh_;
-        mesh = &orient_mesh->mesh;
-        params = params_;
-        has_cooling_fan = orient_mesh->has_cooling_fan;
-        progressind = progressind_;
-        params.ASCENT = cos(PI - orient_mesh->overhang_angle * PI / 180);
-
+        params.ASCENT = float(std::cos(PI - orient_mesh->overhang_angle * PI / 180.));
         preprocess();
     }
 
-    AutoOrienter(TriangleMesh* mesh_)
+    explicit AutoOrienter(const TriangleMesh *mesh_)
+        : mesh(mesh_)
     {
-        mesh = mesh_;
         preprocess();
     }
 
-    struct VecHash {
-        size_t operator()(const Vec3f& n1) const {
-            return std::hash<coord_t>()(int(n1(0)*100+100)) + std::hash<coord_t>()(int(n1(1)*100+100)) * 101 + std::hash<coord_t>()(int(n1(2)*100+100)) * 10221;
+    void preprocess()
+    {
+        const indexed_triangle_set &its = mesh->its;
+        const size_t nf = its.indices.size();
+        const size_t nv = its.vertices.size();
+        face_normals.resize(nf);
+        areas.resize(nf);
+        is_appearance.resize(nf, 0);
+
+        const BoundingBoxf3 bb = mesh->bounding_box();
+        bbox_area = float(bb.area());
+        bbox_radius = float(bb.radius());
+
+        double vol6 = 0.;
+        Vec3d com_vol(0., 0., 0.);
+        Vec3d com_area(0., 0., 0.);
+        total_area = 0.;
+        const bool has_props = its.properties.size() == nf;
+
+        for (size_t i = 0; i < nf; ++i) {
+            const Vec3i32 &f = its.indices[i];
+            const Vec3f &v0 = its.vertices[f[0]];
+            const Vec3f &v1 = its.vertices[f[1]];
+            const Vec3f &v2 = its.vertices[f[2]];
+            const Vec3f c = (v1 - v0).cross(v2 - v0);
+            const float len = c.norm();
+            const float a = 0.5f * len;
+            areas[i] = a;
+            face_normals[i] = len > 1e-12f ? (c / len) : Vec3f(0.f, 0.f, 0.f);
+            total_area += double(a);
+            if (has_props && its.properties[i].type == EnumFaceTypes::eExteriorAppearance)
+                is_appearance[i] = 1;
+            const Vec3d d0 = v0.cast<double>();
+            const Vec3d d1 = v1.cast<double>();
+            const Vec3d d2 = v2.cast<double>();
+            const double t6 = d0.dot(d1.cross(d2));
+            vol6 += t6;
+            com_vol += (d0 + d1 + d2) * t6;
+            com_area += (d0 + d1 + d2) * (double(a) / 3.);
         }
-    };
 
-    Vec3f quantize_vec3f(const Vec3f n1) {
-        return Vec3f(floor(n1(0) * 1000) / 1000, floor(n1(1) * 1000) / 1000, floor(n1(2) * 1000) / 1000);
+        if (std::abs(vol6) > 1e-4) {
+            mesh_volume = std::abs(vol6) / 6.;
+            com = (com_vol / (4. * vol6)).cast<float>();
+        } else {
+            const Vec3d sz = bb.size();
+            mesh_volume = std::max(1., sz.x() * sz.y() * sz.z() * 0.3);
+            com = total_area > 1e-6 ? Vec3f((com_area / total_area).cast<float>()) : Vec3f(bb.center().cast<float>());
+        }
+        total_area = std::max(total_area, 1e-6);
+        mesh_volume = std::max(mesh_volume, 0.2 * total_area);
+        char_len = std::max(std::cbrt(mesh_volume), 1.0);
+
+        if (nv >= 3) {
+            Vec3d mean(0., 0., 0.);
+            for (const Vec3f &v : its.vertices)
+                mean += v.cast<double>();
+            mean /= double(nv);
+            Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+            for (const Vec3f &v : its.vertices) {
+                const Vec3d d = v.cast<double>() - mean;
+                cov.noalias() += d * d.transpose();
+            }
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
+            if (eig.info() == Eigen::Success)
+                pca_axes = eig.eigenvectors().cast<float>();
+        }
+
+        mesh_convex_hull = mesh->convex_hull_3d();
+        const indexed_triangle_set &hits = mesh_convex_hull.its;
+        const size_t nh = hits.indices.size();
+        face_normals_hull.resize(nh);
+        areas_hull.resize(nh);
+        for (size_t i = 0; i < nh; ++i) {
+            const Vec3i32 &f = hits.indices[i];
+            const Vec3f c = (hits.vertices[f[1]] - hits.vertices[f[0]]).cross(hits.vertices[f[2]] - hits.vertices[f[0]]);
+            const float len = c.norm();
+            areas_hull[i] = 0.5f * len;
+            face_normals_hull[i] = len > 1e-12f ? (c / len) : Vec3f(0.f, 0.f, 0.f);
+        }
     }
 
     void collect_orientations()
     {
-        orientations = { { 0,0,-1 } };
-
-        area_cumulation_accurate(face_normals, normals_quantize, areas, 10);
-
-        area_cumulation_accurate(face_normals_hull, normals_hull_quantize, areas_hull, 14);
-
-        add_supplements();
-
-        if(progressind)
-            progressind(20);
-
-        remove_duplicates();
-
+        orientations = { Vec3f::UnitZ() };
+        auto add = [&](const Vec3f &up, float apart) {
+            const float same = std::cos(apart * float(PI) / 180.f);
+            if (std::none_of(orientations.begin(), orientations.end(), [&](const Vec3f &e) { return e.dot(up) > same; }))
+                orientations.push_back(up);
+        };
+        for (const Vec3f &n : main_facings(face_normals, areas, 200.f, 0.2f, 14))
+            add(-n, 0.1f);
+        for (const Vec3f &n : main_facings(face_normals_hull, areas_hull, 200.f, 0.2f, 14))
+            add(-n, 0.1f);
+        for (int k = 0; k < 3; ++k)
+            for (float side : { 1.f, -1.f }) {
+                add(side * Vec3f::Unit(k), 1.f);
+                add(side * pca_axes.col(k), 2.5f);
+            }
+        for (const Vec3f &n : main_facings(face_normals, areas, 25.f, 3.f, 8))
+            add(-n, 2.5f);
+        for (const Vec3f &n : main_facings(face_normals_hull, areas_hull, 25.f, 3.f, 8))
+            add(-n, 2.5f);
+        const int around = 20;
+        for (int i = 0; i < around; ++i) {
+            const float z = 1.f - 2.f * (float(i) + 0.5f) / float(around), r = std::sqrt(std::max(0.f, 1.f - z * z));
+            const float turn = float(PI * (1.0 + std::sqrt(5.0))) * (float(i) + 0.5f);
+            add(pca_axes * Vec3f(std::cos(turn) * r, std::sin(turn) * r, z), 2.5f);
+        }
         if (progressind)
             progressind(30);
     }
 
+    CostItems evaluate_candidate(const Vec3f &up, bool need_cooling, bool need_size) const
+    {
+        CostItems costs;
+        costs.area_total = bbox_area;
+        costs.radius = bbox_radius;
+        costs.volume = float(mesh_volume);
+
+        const indexed_triangle_set &its = mesh->its;
+        const size_t nv = its.vertices.size();
+        const size_t nf = its.indices.size();
+        if (nv == 0 || nf == 0)
+            return costs;
+
+        const Eigen::Matrix3f R = build_frame(up);
+        std::vector<Vec3f> p(nv);
+        Vec3f lo = Vec3f::Constant(std::numeric_limits<float>::max());
+        Vec3f hi = Vec3f::Constant(std::numeric_limits<float>::lowest());
+        for (size_t v = 0; v < nv; ++v) {
+            const Vec3f q = R * its.vertices[v];
+            p[v] = q;
+            lo = lo.cwiseMin(q);
+            hi = hi.cwiseMax(q);
+        }
+        const float height = std::max(hi.z() - lo.z(), 1e-4f);
+
+        if (need_size) {
+            Vec3d axis;
+            double angle;
+            Matrix3d rot;
+            Geometry::rotation_from_two_vectors(up.cast<double>(), {0., 0., 1.}, axis, angle, &rot);
+            const Eigen::Matrix3f rotf = rot.cast<float>();
+            Vec3f rlo = Vec3f::Constant(std::numeric_limits<float>::max());
+            Vec3f rhi = Vec3f::Constant(std::numeric_limits<float>::lowest());
+            for (size_t v = 0; v < nv; ++v) {
+                const Vec3f q = rotf * its.vertices[v];
+                rlo = rlo.cwiseMin(q);
+                rhi = rhi.cwiseMax(q);
+            }
+            costs.size = (rhi - rlo).cast<double>();
+        }
+
+        const float first_h = params.FIRST_LAY_H;
+        const float half_first_h = first_h * 0.5f;
+        const float ascent = params.ASCENT;
+        const float mod_cos = -0.70710678f;
+        const float mod_span = std::max(mod_cos - ascent, 1e-4f);
+        const float app_mul = params.APPERANCE_FACE_SUPP;
+
+        double bed_contact = 0.;
+        double ov_area = 0.;
+        double marked_area = 0.;
+        double mod_ov_area = 0.;
+        double laf_area = 0.;
+
+        if (need_cooling)
+            costs.areas_cooling = Eigen::VectorXf::Zero(nf);
+
+        for (size_t f = 0; f < nf; ++f) {
+            const float a = areas[f];
+            if (a <= 0.f)
+                continue;
+            const Vec3i32 &idx = its.indices[f];
+            const float z0 = p[idx[0]].z() - lo.z();
+            const float z1 = p[idx[1]].z() - lo.z();
+            const float z2 = p[idx[2]].z() - lo.z();
+            const float zmax = std::max(z0, std::max(z1, z2));
+            const float nz = face_normals[f].dot(up);
+
+            if (zmax < first_h + 0.05f && nz < -0.95f)
+                bed_contact += double(a);
+
+            if (zmax >= half_first_h - EPSILON) {
+                if (nz < ascent) {
+                    const double marked = is_appearance[f] ? double(a) * double(app_mul) : 0.;
+                    ov_area += double(a) + marked;
+                    marked_area += marked;
+                } else if (nz < mod_cos) {
+                    const double w = double(mod_cos - nz) / double(mod_span);
+                    mod_ov_area += double(a) * w * w;
+                }
+                if (need_cooling && nz < -0.6427f && nz > -0.97f)
+                    costs.areas_cooling[f] = a * (1.f - nz);
+            }
+
+            const float anz = std::abs(nz);
+            if (anz < params.LAF_MAX && anz > params.LAF_MIN && zmax > first_h)
+                laf_area += double(a);
+        }
+
+        std::vector<Vec2f> low_pts;
+        low_pts.reserve(nv / 8 + 16);
+        const float low_thresh = lo.z() + std::max(0.35f, first_h * 1.5f);
+        for (size_t v = 0; v < nv; ++v)
+            if (p[v].z() <= low_thresh)
+                low_pts.emplace_back(p[v].x(), p[v].y());
+        const std::vector<Vec2f> hull = convex_hull_2d_pts(low_pts);
+        const Vec3f com_rot = R * com;
+        eval_support_polygon(hull, Vec2f(com_rot.x(), com_rot.y()), costs.bottom_hull, costs.com_stable, costs.com_margin);
+
+        const float dx = std::max(hi.x() - lo.x(), 1e-3f);
+        const float dy = std::max(hi.y() - lo.y(), 1e-3f);
+        const float pitch = std::max(0.5f, std::sqrt(dx * dy / 12000.f));
+        const float inv_pitch = 1.f / pitch;
+        const int nx = int(std::ceil(dx * inv_pitch)) + 1;
+        const int ny = int(std::ceil(dy * inv_pitch)) + 1;
+
+        std::vector<Hit> hits;
+        hits.reserve(std::min<size_t>(nf, 65536));
+        for (size_t f = 0; f < nf; ++f) {
+            const float nz = face_normals[f].dot(up);
+            if (std::abs(nz) < 1e-4f)
+                continue;
+            const Vec3i32 &idx = its.indices[f];
+            const Vec3f a = p[idx[0]] - lo;
+            const Vec3f b = p[idx[1]] - lo;
+            const Vec3f c = p[idx[2]] - lo;
+            const float minx = std::min(a.x(), std::min(b.x(), c.x()));
+            const float maxx = std::max(a.x(), std::max(b.x(), c.x()));
+            const float miny = std::min(a.y(), std::min(b.y(), c.y()));
+            const float maxy = std::max(a.y(), std::max(b.y(), c.y()));
+            const int x0 = std::max(0, int(std::ceil(minx * inv_pitch - 0.5f)));
+            const int x1 = std::min(nx - 1, int(std::floor(maxx * inv_pitch - 0.5f)));
+            if (x0 > x1)
+                continue;
+            const int y0 = std::max(0, int(std::ceil(miny * inv_pitch - 0.5f)));
+            const int y1 = std::min(ny - 1, int(std::floor(maxy * inv_pitch - 0.5f)));
+            if (y0 > y1)
+                continue;
+            const float bc_y = b.y() - c.y();
+            const float cb_x = c.x() - b.x();
+            const float ca_y = c.y() - a.y();
+            const float ac_x = a.x() - c.x();
+            const float denom = bc_y * ac_x + cb_x * (a.y() - c.y());
+            if (std::abs(denom) < 1e-12f)
+                continue;
+            const float inv_d = 1.f / denom;
+            for (int ix = x0; ix <= x1; ++ix) {
+                const float px = (float(ix) + 0.5f) * pitch - c.x();
+                const float l1_x = bc_y * px;
+                const float l2_x = ca_y * px;
+                for (int iy = y0; iy <= y1; ++iy) {
+                    const float py = (float(iy) + 0.5f) * pitch - c.y();
+                    const float l1 = (l1_x + cb_x * py) * inv_d;
+                    if (l1 < 0.f)
+                        continue;
+                    const float l2 = (l2_x + ac_x * py) * inv_d;
+                    if (l2 < 0.f || l1 + l2 > 1.f)
+                        continue;
+                    const float l3 = 1.f - l1 - l2;
+                    hits.push_back({ uint32_t(ix * ny + iy), l1 * a.z() + l2 * b.z() + l3 * c.z(), nz });
+                }
+            }
+        }
+        std::sort(hits.begin(), hits.end());
+        const double cell_area = double(pitch) * double(pitch);
+        double support_volume = 0., support_contact = 0.;
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const Hit &h = hits[i];
+            if (h.nz >= ascent || h.z <= half_first_h)
+                continue;
+            const bool lowest = (i == 0 || hits[i - 1].cell != h.cell);
+            support_volume += cell_area * double(lowest ? h.z : h.z - hits[i - 1].z);
+            support_contact += cell_area;
+            if (lowest) {
+                costs.float_area += cell_area / double(std::max(0.15f, -h.nz));
+                costs.float_volume += cell_area * double(h.z);
+            }
+        }
+
+        costs.bottom = float(bed_contact);
+        costs.overhang = float(ov_area);
+        costs.contour = 4.f * std::sqrt(costs.bottom);
+        costs.area_laf = float(laf_area);
+
+        const double material = 0.15 * support_volume + 0.35 * (support_contact + marked_area);
+        double cost = 1. + material / mesh_volume + 0.05 * double(height) / char_len - 0.05 * std::log1p(20. * bed_contact / total_area)
+                    + 0.1 * mod_ov_area / total_area + (params.use_low_angle_face ? 0.02 * laf_area / total_area : 0.);
+        if (!costs.com_stable) {
+            cost += 0.50 + 0.85 * (double(-costs.com_margin) / char_len);
+        } else if (costs.com_margin < 0.04f * height) {
+            cost += 0.14 * (1.0 - double(costs.com_margin) / std::max(0.04 * double(height), 1e-6));
+        }
+        if (bed_contact < 10.0) {
+            cost += 0.08;
+            if (costs.bottom_hull < 100.f)
+                cost += 0.25;
+        }
+        costs.unprintability = float(std::max(0.0, cost));
+        return costs;
+    }
+
     using Ranked = std::vector<std::pair<Vec3f, CostItems>>;
 
-    Ranked rank(bool log)
+    Ranked rank(bool log, bool need_size = false)
     {
-        std::unordered_map<Vec3f, CostItems, VecHash> results;
+        Ranked results_vector(orientations.size());
+        tbb::parallel_for(size_t(0), orientations.size(), [&](size_t i) {
+            const Vec3f up = orientations[i];
+            results_vector[i] = { up, evaluate_candidate(up, has_cooling_fan, need_size) };
+        });
+
         if (log) {
             BOOST_LOG_TRIVIAL(info) << CostItems::field_names();
             std::cout << CostItems::field_names() << std::endl;
-        }
-        for (int i = 0; i < orientations.size();i++) {
-            Vec3f orientation = -orientations[i];
-
-            project_vertices(orientation);
-
-            auto cost_items = get_features(orientation, params.min_volume);
-
-            float unprintability = target_function(cost_items, params.min_volume);
-
-            results[orientation] = cost_items;
-
-            if (log) {
-                BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(4) << "orientation:" << orientation.transpose() << ", cost:" << std::fixed << std::setprecision(4) << cost_items.field_values();
-                std::cout << std::fixed << std::setprecision(4) << "orientation:" << orientation.transpose() << ", cost:" << std::fixed << std::setprecision(4) << cost_items.field_values() << std::endl;
+            for (const auto &entry : results_vector) {
+                BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(4) << "orientation:" << entry.first.transpose() << ", cost:" << entry.second.field_values();
+                std::cout << std::fixed << std::setprecision(4) << "orientation:" << entry.first.transpose() << ", cost:" << entry.second.field_values() << std::endl;
             }
         }
         if (progressind)
             progressind(60);
 
-        Ranked results_vector(results.begin(), results.end());
-        sort(results_vector.begin(), results_vector.end(), [](const auto& p1, const auto& p2) {return p1.second.unprintability < p2.second.unprintability; });
+        std::sort(results_vector.begin(), results_vector.end(), [](const auto &p1, const auto &p2) {
+            return p1.second.unprintability < p2.second.unprintability;
+        });
 
         if (progressind)
             progressind(80);
@@ -188,372 +587,93 @@ public:
 
     static size_t best_index(const Ranked &results_vector, Vec3f &best_orientation)
     {
-        Vec3f n1 = {0, 0, 1};
+        if (results_vector.empty()) {
+            best_orientation = Vec3f(0.f, 0.f, 1.f);
+            return 0;
+        }
+        const Vec3f n1(0.f, 0.f, 1.f);
         best_orientation = results_vector[0].first;
-        size_t best_index = 0;
-
-        for (int i = 1; i< results_vector.size()-1; i++) {
-            if (abs(results_vector[i].second.unprintability - results_vector[0].second.unprintability) < EPSILON && abs(results_vector[0].first.dot(n1)-1) > EPSILON) {
-                if (abs(results_vector[i].first.dot(n1)-1) < EPSILON*EPSILON) {
-                    best_orientation = n1;
-                    best_index = i;
-                    break;
-                }
-            }
-            else {
+        size_t best_idx = 0;
+        const float best_cost = results_vector[0].second.unprintability;
+        const auto kept = [&n1](const Vec3f &up) { return (up - n1).norm() < 1e-4f; };
+        if (kept(best_orientation))
+            return 0;
+        for (size_t i = 1; i < results_vector.size(); ++i) {
+            if (results_vector[i].second.unprintability - best_cost > 0.005f)
+                break;
+            if (kept(results_vector[i].first)) {
+                best_orientation = n1;
+                best_idx = i;
                 break;
             }
-
         }
-        return best_index;
+        return best_idx;
     }
 
     Vec3d process()
     {
         collect_orientations();
-        Ranked results_vector = rank(true);
+        Ranked results_vector = rank(true, false);
         Vec3f best_orientation;
         const size_t best = best_index(results_vector, best_orientation);
-
-        areas_cooling = results_vector[best].second.areas_cooling;
-
-        BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(6) << "best:" << best_orientation.transpose() << ", costs:" << results_vector[0].second.field_values();
-        std::cout << std::fixed << std::setprecision(6) << "best:" << best_orientation.transpose() << ", costs:" << results_vector[0].second.field_values() << std::endl;
-
+        if (!results_vector.empty()) {
+            areas_cooling = results_vector[best].second.areas_cooling;
+            BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(6) << "best:" << best_orientation.transpose() << ", costs:" << results_vector[best].second.field_values();
+            std::cout << std::fixed << std::setprecision(6) << "best:" << best_orientation.transpose() << ", costs:" << results_vector[best].second.field_values() << std::endl;
+        }
         return best_orientation.cast<double>();
     }
 
     Ranked candidates(size_t &best)
     {
         collect_orientations();
-        Ranked ranked = rank(false);
-        Vec3f  best_orientation;
+        Ranked ranked = rank(false, true);
+        Vec3f best_orientation;
         best = best_index(ranked, best_orientation);
         return ranked;
     }
 
-    void preprocess()
-    {
-        int count_apperance = 0;
-        {
-            int face_count = mesh->facets_count();
-            auto its = mesh->its;
-            face_normals = its_face_normals(its);
-            areas = Eigen::VectorXf::Zero(face_count);
-            is_apperance = Eigen::VectorXf::Zero(face_count);
-            normals = Eigen::MatrixXf::Zero(face_count, 3);
-            normals_quantize = Eigen::MatrixXf::Zero(face_count, 3);
-            for (size_t i = 0; i < face_count; i++)
-            {
-                float area = its.facet_area(i);
-                normals.row(i) = face_normals[i];
-                normals_quantize.row(i) = quantize_vec3f(face_normals[i]);
-                areas(i) = area;
-                is_apperance(i) = (its.get_property(i).type == EnumFaceTypes::eExteriorAppearance);
-                count_apperance += (is_apperance(i)==1);
-            }
-        }
-
-        if (orient_mesh)
-            BOOST_LOG_TRIVIAL(debug) <<orient_mesh->name<< ", count_apperance=" << count_apperance;
-
-        {
-            mesh_convex_hull = mesh->convex_hull_3d();
-
-            int face_count = mesh_convex_hull.facets_count();
-            auto its = mesh_convex_hull.its;
-            face_count_hull = mesh_convex_hull.facets_count();
-            face_normals_hull = its_face_normals(its);
-            areas_hull = Eigen::VectorXf::Zero(face_count);
-            normals_hull = Eigen::MatrixXf::Zero(face_count_hull, 3);
-            normals_hull_quantize = Eigen::MatrixXf::Zero(face_count_hull, 3);
-            for (size_t i = 0; i < face_count; i++)
-            {
-                float area = its.facet_area(i);
-                normals_hull.row(i) = face_normals_hull[i];
-                normals_hull_quantize.row(i) = quantize_vec3f(face_normals_hull[i]);
-                areas_hull(i) = area;
-            }
-        }
-    }
-
-    void area_cumulation(const Eigen::MatrixXf& normals_, const Eigen::VectorXf& areas_, int num_directions = 10)
-    {
-        std::unordered_map<stl_normal, float, VecHash> alignments;
-        for (size_t i = 0; i < areas_.size(); i++)
-            alignments.insert(std::pair(normals_.row(i), 0));
-        for (size_t i = 0; i < areas_.size(); i++)
-        {
-            alignments[normals_.row(i)] += areas_(i);
-        }
-
-        typedef std::pair<stl_normal, float> PAIR;
-        std::vector<PAIR> align_counts(alignments.begin(), alignments.end());
-        sort(align_counts.begin(), align_counts.end(), [](const PAIR& p1, const PAIR& p2) {return p1.second > p2.second; });
-
-        num_directions = std::min((size_t)num_directions, align_counts.size());
-        for (size_t i = 0; i < num_directions; i++)
-        {
-            orientations.push_back(align_counts[i].first);
-            BOOST_LOG_TRIVIAL(debug) << align_counts[i].first.transpose() << ", area: " << align_counts[i].second;
-        }
-    }
-    void area_cumulation_accurate( std::vector<Vec3f>& normals_, const Eigen::MatrixXf& quantize_normals_, const Eigen::VectorXf& areas_, int num_directions = 10)
-    {
-        std::unordered_map<stl_normal, std::pair<std::vector<float>, Vec3f>, VecHash> alignments_;
-        Vec3f n1 = { 0, 0, 0 };
-        std::vector<float> current_areas = {0, 0};
-        for (size_t i = 0; i < areas_.size(); i++) {
-            alignments_.insert(std::pair(quantize_normals_.row(i), std::pair(current_areas, n1)));
-        }
-        for (size_t i = 0; i < areas_.size(); i++)
-        {
-            alignments_[quantize_normals_.row(i)].first[1] += areas_(i);
-            if (areas_(i) > alignments_[quantize_normals_.row(i)].first[0]){
-                alignments_[quantize_normals_.row(i)].second = normals_[i];
-                alignments_[quantize_normals_.row(i)].first[0] = areas_(i);
-            }
-        }
-
-        typedef std::pair<stl_normal, std::pair<std::vector<float>, Vec3f>> PAIR;
-        std::vector<PAIR> align_counts(alignments_.begin(), alignments_.end());
-        sort(align_counts.begin(), align_counts.end(), [](const PAIR& p1, const PAIR& p2) {return p1.second.first[1] > p2.second.first[1]; });
-
-        num_directions = std::min((size_t)num_directions, align_counts.size());
-        for (size_t i = 0; i < num_directions; i++)
-        {
-            orientations.push_back(align_counts[i].second.second);
-            BOOST_LOG_TRIVIAL(debug) << align_counts[i].second.second.transpose() << ", area: " << align_counts[i].second.first[1];
-        }
-    }
-    void add_supplements()
-    {
-        std::vector<Vec3f> vecs = { {0, 0, -1} ,{0.70710678, 0, -0.70710678},{0, 0.70710678, -0.70710678},
-            {-0.70710678, 0, -0.70710678},{0, -0.70710678, -0.70710678},
-            {1, 0, 0},{0.70710678, 0.70710678, 0},{0, 1, 0},{-0.70710678, 0.70710678, 0},
-            {-1, 0, 0},{-0.70710678, -0.70710678, 0},{0, -1, 0},{0.70710678, -0.70710678, 0},
-            {0.70710678, 0, 0.70710678},{0, 0.70710678, 0.70710678},
-            {-0.70710678, 0, 0.70710678},{0, -0.70710678, 0.70710678},{0, 0, 1} };
-        orientations.insert(orientations.end(), vecs.begin(), vecs.end());
-    }
-
-    void remove_duplicates(double tol=0.0000001)
-    {
-        for (auto it = orientations.begin()+1; it < orientations.end(); )
-        {
-            bool duplicate = false;
-            for (auto it_ok = orientations.begin(); it_ok < it; it_ok++)
-            {
-                if (it_ok->isApprox(*it, tol)) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            const Vec3f all_zero = { 0,0,0 };
-            if (duplicate || it->isApprox(all_zero,tol))
-                it = orientations.erase(it);
-            else
-                it++;
-        }
-    }
-
-    void project_vertices(Vec3f orientation)
-    {
-        int face_count = mesh->facets_count();
-        auto its = mesh->its;
-        z_projected.resize(face_count, 3);
-        z_max.resize(face_count, 1);
-        z_median.resize(face_count, 1);
-        z_mean.resize(face_count, 1);
-        for (size_t i = 0; i < face_count; i++)
-        {
-            float z0 = its.get_vertex(i,0).dot(orientation);
-            float z1 = its.get_vertex(i,1).dot(orientation);
-            float z2 = its.get_vertex(i,2).dot(orientation);
-            z_projected(i, 0) = z0;
-            z_projected(i, 1) = z1;
-            z_projected(i, 2) = z2;
-            z_max(i) = MAX3(z0,z1,z2);
-            z_median(i) = MEDIAN3(z0,z1,z2);
-            z_mean(i) = (z0 + z1 + z2) / 3;
-        }
-
-        z_max_hull.resize(mesh_convex_hull.facets_count(), 1);
-        its = mesh_convex_hull.its;
-        for (size_t i = 0; i < z_max_hull.rows(); i++)
-        {
-            float z0 = its.get_vertex(i,0).dot(orientation);
-            float z1 = its.get_vertex(i,1).dot(orientation);
-            float z2 = its.get_vertex(i,2).dot(orientation);
-            z_max_hull(i) = MAX3(z0, z1, z2);
-        }
-    }
-
-    static Eigen::VectorXi argsort(const Eigen::VectorXf& vec, std::string order="ascend")
-    {
-        Eigen::VectorXi ind = Eigen::VectorXi::LinSpaced(vec.size(), 0, vec.size() - 1);
-        std::function<bool(int, int)> rule;
-        if (order == "ascend") {
-            rule = [vec](int i, int j)->bool {
-                return vec(i) < vec(j);
-                };
-            }
-        else {
-            rule = [vec](int i, int j)->bool {
-                return vec(i) > vec(j);
-                };
-            }
-        std::sort(ind.data(), ind.data() + ind.size(), rule);
-        return ind;
-
-    }
-
-    CostItems get_features(Vec3f orientation, bool min_volume = true)
-    {
-        CostItems costs;
-        costs.area_total = mesh->bounding_box().area();
-        costs.radius = mesh->bounding_box().radius();
-        costs.volume = mesh->stats().volume > 0 ? mesh->stats().volume : its_volume(mesh->its);
-
-        float total_min_z = z_projected.minCoeff();
-        auto bottom_condition = (z_max.array() < total_min_z + this->params.FIRST_LAY_H - EPSILON).eval();
-        auto bottom_condition_hull = (z_max_hull.array() < total_min_z + this->params.FIRST_LAY_H - EPSILON).eval();
-        auto bottom_condition_2nd  = (z_max.array() < total_min_z + this->params.FIRST_LAY_H / 2.f - EPSILON).eval();
-        costs.bottom = bottom_condition.select(areas, 0).sum()*0.5 + bottom_condition_2nd.select(areas, 0).sum();
-
-        Eigen::VectorXf normal_projection(normals.rows(), 1);
-        for (size_t i = 0; i < normals.rows(); i++)
-        {
-            normal_projection(i) = normals.row(i).dot(orientation);
-        }
-        auto areas_appearance = areas.cwiseProduct((is_apperance * params.APPERANCE_FACE_SUPP + Eigen::VectorXf::Ones(is_apperance.rows(), is_apperance.cols()))).eval();
-        auto overhang_areas = ((normal_projection.array() < params.ASCENT) * (!bottom_condition_2nd)).select(areas_appearance, 0).eval();
-        Eigen::MatrixXf inner = normal_projection.array() - params.ASCENT;
-        inner = inner.cwiseMin(0).cwiseAbs();
-        if (min_volume)
-        {
-            Eigen::MatrixXf heights = z_mean.array() - total_min_z;
-            costs.overhang = (heights.array()* overhang_areas.array()*inner.array()).sum();
-        }
-        else {
-            costs.overhang = overhang_areas.array().cwiseAbs().sum();
-        }
-
-        {
-#if 1
-            costs.contour = 4 * sqrt(costs.bottom);
-#else
-            float contour = 0;
-            int face_count = mesh->facets_count();
-            auto its = mesh->its;
-            int contour_amout = 0;
-            for (size_t i = 0; i < face_count; i++)
-            {
-                if (bottom_condition(i)) {
-                    Eigen::VectorXi index = argsort(z_projected.row(i));
-                    stl_vertex line = its.get_vertex(i, index(0)) - its.get_vertex(i, index(1));
-                    contour += line.norm();
-                    contour_amout++;
-                }
-            }
-            costs.contour += contour + params.CONTOUR_AMOUNT * contour_amout;
-#endif
-        }
-
-        costs.bottom_hull = (bottom_condition_hull).select(areas_hull, 0).sum();
-
-        auto normal_projection_abs = normal_projection.cwiseAbs().eval();
-        Eigen::MatrixXf laf_areas = ((normal_projection_abs.array() < params.LAF_MAX) * (normal_projection_abs.array() > params.LAF_MIN) * (z_max.array() > total_min_z + params.FIRST_LAY_H)).select(areas, 0);
-        costs.area_laf = laf_areas.sum();
-
-        if (has_cooling_fan)
-        {
-            float angle_thres_high = -0.6427f;
-            float angle_thres_low = -0.97f;
-            Eigen::VectorXf ones_f = Eigen::VectorXf::Ones(mesh->facets_count());
-            auto overhang_area_condition = (normal_projection.array() < angle_thres_high && normal_projection.array() > angle_thres_low).eval();
-            Eigen::VectorXf areas_ = (overhang_area_condition * !bottom_condition_2nd).select(areas, 0);
-            Eigen::VectorXf weighted_areas = areas_.cwiseProduct(ones_f - normal_projection);
-            costs.areas_cooling = weighted_areas;
-        }
-
-        return costs;
-    }
-
-    float target_function(CostItems& costs, bool min_volume)
-    {
-        float cost=0;
-        float bottom = costs.bottom;
-        float bottom_hull = costs.bottom_hull;
-        if (min_volume)
-        {
-            float overhang = costs.overhang / 25;
-            cost = params.TAR_A * (overhang + params.TAR_B) + params.RELATIVE_F * ( overhang*params.TAR_C + params.TAR_D + params.TAR_LAF * costs.area_laf * params.use_low_angle_face) / (params.TAR_D + params.CONTOUR_F * costs.contour + params.BOTTOM_F * bottom + params.BOTTOM_HULL_F * bottom_hull + params.TAR_E * overhang + params.TAR_PROJ_AREA * costs.area_projected);
-        }
-        else {
-            float overhang = costs.overhang;
-            cost = params.RELATIVE_F * (costs.overhang * params.TAR_C + params.TAR_D + params.TAR_LAF * costs.area_laf * params.use_low_angle_face) / (params.TAR_D + params.CONTOUR_F * costs.contour + params.BOTTOM_F * bottom + params.BOTTOM_HULL_F * bottom_hull + params.TAR_PROJ_AREA * costs.area_projected);
-        }
-        cost += (costs.bottom < params.BOTTOM_MIN) * 100;
-
-        costs.unprintability = cost;
-
-        return cost;
-    }
-
-    Vec3d find_cooling_direction2(Vec3d euler_angles, const Eigen::VectorXf& areas_in, TriangleMesh& mesh)
+    Vec3d find_cooling_direction2(Vec3d euler_angles, const Eigen::VectorXf &areas_in, const TriangleMesh &src_mesh)
     {
         Vec3f machine_cool_dir = this->orient_mesh->cooling_direction.cast<float>();
-        const size_t num_faces = areas.rows();
-        Vec3f best_direction = { 0, 0, 0 };
+        const size_t num_faces = areas.size();
+        Vec3f best_direction = { 0.f, 0.f, 0.f };
 
-        TriangleMesh mesh_copy = TriangleMesh(mesh.its);
+        TriangleMesh mesh_copy = TriangleMesh(src_mesh.its);
         mesh_copy.rotate_x(euler_angles(0, 0));
         mesh_copy.rotate_y(euler_angles(1, 0));
         mesh_copy.rotate_z(euler_angles(2, 0));
-        auto bounding_box = mesh_copy.bounding_box();
-        Eigen::VectorXf translate_distance = bounding_box.min.array().cast<float>();
-        Vec3d mesh_center = mesh_copy.center();
-        mesh_copy.translate(-mesh_center(0), -mesh_center(1), -translate_distance(2));
 
         const size_t sample_nums = 180;
         std::vector<Vec3f> cool_dirs;
-        for (size_t i = 0; i < sample_nums; i++)
-        {
-            float angle_deg = i * (360.0 / sample_nums);
-            float angle_rad = angle_deg * (PI / 180.0);
-            cool_dirs.push_back(Vec3f{ std::cos(angle_rad), std::sin(angle_rad), 0});
+        cool_dirs.reserve(sample_nums);
+        for (size_t i = 0; i < sample_nums; i++) {
+            float angle_rad = float(i * (2.0 * PI / sample_nums));
+            cool_dirs.push_back(Vec3f{ std::cos(angle_rad), std::sin(angle_rad), 0.f });
         }
 
         std::vector<Vec3f> face_normals_copy = its_face_normals(mesh_copy.its);
         float overhang_projected_max = 0.f;
         float overhang_projected_origin = 0.f;
-        for (auto cool_dir : cool_dirs)
-        {
+        for (const Vec3f &cool_dir : cool_dirs) {
             float overhang_projected_tmp = 0.f;
-            for (size_t i = 0; i < num_faces; i++)
-            {
+            for (size_t i = 0; i < num_faces; i++) {
+                if (areas_in[i] <= 0.f)
+                    continue;
                 float cool_dir_projection = face_normals_copy[i].dot(cool_dir);
-                if (areas_in[i] > 0 && cool_dir_projection > 0)
-                {
+                if (cool_dir_projection > 0.f)
                     overhang_projected_tmp += areas_in[i] * cool_dir_projection;
-                }
             }
-            if (overhang_projected_tmp > overhang_projected_max)
-            {
+            if (overhang_projected_tmp > overhang_projected_max) {
                 overhang_projected_max = overhang_projected_tmp;
                 best_direction = cool_dir;
             }
-            if (cool_dir.dot(machine_cool_dir) > 0.999)
-            {
+            if (cool_dir.dot(machine_cool_dir) > 0.999f)
                 overhang_projected_origin = overhang_projected_tmp;
-            }
         }
 
         if (std::abs(overhang_projected_origin - overhang_projected_max) < 1.0f)
-        {
             best_direction = machine_cool_dir;
-        }
         BOOST_LOG_TRIVIAL(info) << "best cooling dir = " << best_direction.transpose() << "\n";
         return best_direction.cast<double>();
     }
@@ -593,16 +713,16 @@ static void orient_nonplanar(OrientMesh &mesh, const std::function<bool()> &stop
     mesh.nonplanar_decision = buf;
 }
 
-void _orient(OrientMeshs& meshs_,
-        const OrientParams           &params,
-        std::function<void(unsigned, std::string)> progressfn,
-        std::function<bool()>         stopfn)
+void _orient(OrientMeshs &meshs_,
+             const OrientParams &params,
+             std::function<void(unsigned, std::string)> progressfn,
+             std::function<bool()> stopfn)
 {
-    if (!params.parallel)
-    {
+    if (!params.parallel) {
         for (size_t i = 0; i != meshs_.size(); ++i) {
-            auto& mesh_ = meshs_[i];
-            progressfn(i, mesh_.name);
+            auto &mesh_ = meshs_[i];
+            if (progressfn)
+                progressfn(i, mesh_.name);
             if (mesh_.nonplanar) {
                 orient_nonplanar(mesh_, stopfn);
                 continue;
@@ -612,12 +732,12 @@ void _orient(OrientMeshs& meshs_,
             Geometry::rotation_from_two_vectors(mesh_.orientation, { 0,0,1 }, mesh_.axis, mesh_.angle, &mesh_.rotation_matrix);
             BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(3) << "v,phi: " << mesh_.axis.transpose() << ", " << mesh_.angle;
         }
-    }
-    else {
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, meshs_.size()), [&meshs_, &params, progressfn, stopfn](const tbb::blocked_range<size_t>& range) {
+    } else {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, meshs_.size()), [&meshs_, &params, progressfn, stopfn](const tbb::blocked_range<size_t> &range) {
             for (size_t i = range.begin(); i != range.end(); ++i) {
-                auto& mesh_ = meshs_[i];
-                progressfn(i, mesh_.name);
+                auto &mesh_ = meshs_[i];
+                if (progressfn)
+                    progressfn(i, mesh_.name);
                 if (mesh_.nonplanar) {
                     orient_nonplanar(mesh_, stopfn);
                     continue;
@@ -626,30 +746,27 @@ void _orient(OrientMeshs& meshs_,
                 mesh_.orientation = orienter.process();
                 Geometry::rotation_from_two_vectors(mesh_.orientation, { 0,0,1 }, mesh_.axis, mesh_.angle, &mesh_.rotation_matrix);
                 mesh_.euler_angles = Geometry::extract_euler_angles(mesh_.rotation_matrix);
-                if (mesh_.has_cooling_fan)
-                {
+                if (mesh_.has_cooling_fan) {
                     mesh_.orientation_vertical = orienter.find_cooling_direction2(mesh_.euler_angles, orienter.areas_cooling, mesh_.mesh);
                     BOOST_LOG_TRIVIAL(info) << "cooling direction: " << mesh_.orientation_vertical.transpose() << "\n";
                     Geometry::rotation_from_two_vectors(mesh_.orientation_vertical, mesh_.cooling_direction, mesh_.axis_vertical, mesh_.angle_vertical, &mesh_.rotation_matrix_vertical);
                 }
                 BOOST_LOG_TRIVIAL(debug) << "rotation_from_two_vectors: " << mesh_.orientation << "; " << mesh_.axis << "; " << mesh_.angle << "; euler: " << mesh_.euler_angles.transpose();
-            }});
+            }
+        });
     }
 }
 
-void orient(OrientMeshs &      arrangables,
-             const OrientMeshs &excludes,
-             const OrientParams &  params)
+void orient(OrientMeshs &arrangables,
+            const OrientMeshs &excludes,
+            const OrientParams &params)
 {
-
     auto &cfn = params.stopcondition;
     auto &pri = params.progressind;
-
     _orient(arrangables, params, pri, cfn);
-
 }
 
-void orient(ModelObject* obj)
+void orient(ModelObject *obj)
 {
     auto m = obj->mesh();
     AutoOrienter orienter(&m);
@@ -657,12 +774,11 @@ void orient(ModelObject* obj)
     Vec3d axis;
     double angle;
     Geometry::rotation_from_two_vectors(orientation, { 0,0,1 }, axis, angle);
-
     obj->rotate(angle, axis);
     obj->ensure_on_bed();
 }
 
-void orient(ModelInstance* instance)
+void orient(ModelInstance *instance)
 {
     auto m = instance->get_object()->mesh();
     AutoOrienter orienter(&m);
@@ -680,143 +796,81 @@ std::vector<CandidateScore> score_candidates(const TriangleMesh &mesh, double ov
     om.mesh           = mesh;
     om.overhang_angle = overhang_angle;
     AutoOrienter      orienter(&om, OrientParams{}, {}, {});
-    size_t            best;
+    size_t            best = 0;
     const auto        ranked = orienter.candidates(best);
 
-    const OrientParams          params;
-    const float                 ascent  = float(cos(PI - overhang_angle * PI / 180));
-    const indexed_triangle_set &its     = mesh.its;
-    const auto                  normals = its_face_normals(its);
-    const AABBMesh              aabb(its);
-
     std::vector<CandidateScore> out(ranked.size());
-    tbb::parallel_for(size_t(0), ranked.size(), [&](size_t c) {
-        const Vec3f    up = ranked[c].first;
+    for (size_t c = 0; c < ranked.size(); ++c) {
+        const Vec3f &up = ranked[c].first;
+        const CostItems &ci = ranked[c].second;
         CandidateScore &s = out[c];
         s.up             = up.cast<double>();
-        s.original       = (up - Vec3f(0, 0, 1)).norm() < EPSILON;
+        s.original       = (up - Vec3f(0.f, 0.f, 1.f)).norm() < 1e-4f;
         s.best           = c == best;
-        s.unprintability = ranked[c].second.unprintability;
-        s.support_area   = ranked[c].second.overhang;
-        s.bottom_area    = ranked[c].second.bottom;
-
-        Vec3d    axis;
-        double   angle;
-        Matrix3d rotation;
-        Geometry::rotation_from_two_vectors(s.up, {0, 0, 1}, axis, angle, &rotation);
-        BoundingBoxf3 box;
-        for (const stl_vertex &v : its.vertices)
-            box.merge(rotation * v.cast<double>());
-        s.size = box.size();
-
-        const double  bed  = box.min.z();
-        const Vec3d   down = -s.up;
-        for (size_t f = 0; f < its.indices.size(); ++f) {
-            const double dot = normals[f].cast<double>().dot(s.up);
-            if (dot >= ascent)
-                continue;
-            const Vec3d p[3] = {its.vertices[its.indices[f][0]].cast<double>(), its.vertices[its.indices[f][1]].cast<double>(),
-                                its.vertices[its.indices[f][2]].cast<double>()};
-            const double h[3] = {(rotation * p[0]).z() - bed, (rotation * p[1]).z() - bed, (rotation * p[2]).z() - bed};
-            if (std::max({h[0], h[1], h[2]}) < params.FIRST_LAY_H / 2.f - EPSILON)
-                continue;
-            const double area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).norm();
-            const int    n    = std::clamp(int(std::ceil(std::sqrt(area))), 1, 8);
-            int          floating = 0;
-            double       height   = 0;
-            for (int i = 0; i < n; ++i)
-                for (int j = 0; i + j < n; ++j)
-                    for (int k = 0; k < (i + j + 1 < n ? 2 : 1); ++k) {
-                        const double a = (i + (k ? 2. : 1.) / 3.) / n, b = (j + (k ? 2. : 1.) / 3.) / n;
-                        const Vec3d  q = p[0] + a * (p[1] - p[0]) + b * (p[2] - p[0]);
-                        if (!aabb.query_ray_hit(q + 1e-3 * down, down).is_hit()) {
-                            ++floating;
-                            height += (rotation * q).z() - bed;
-                        }
-                    }
-            const double share = double(floating) / double(n * n);
-            s.float_area += area * share;
-            if (floating > 0)
-                s.float_volume += area * std::abs(dot) * share * height / floating;
-        }
-    });
+        s.stable         = ci.com_stable;
+        s.unprintability = ci.unprintability;
+        s.support_area   = ci.overhang;
+        s.bottom_area    = ci.bottom;
+        s.float_area     = ci.float_area;
+        s.float_volume   = ci.float_volume;
+        s.size           = ci.size;
+    }
     return out;
 }
 
-void orient_for_cooling(TriangleMesh& mesh, const FanDirection& fan_dir)
+void orient_for_cooling(TriangleMesh &mesh, const FanDirection &fan_dir)
 {
-    Vec3f best_direction{ 0, 0, 0 };
-    Vec3f machine_cool_dir{ 0, 0, 0 };
+    Vec3f best_direction{ 0.f, 0.f, 0.f };
+    Vec3f machine_cool_dir{ 0.f, 0.f, 0.f };
 
     if (fan_dir == FanDirection::fdUndefine)
-    {
         return;
-    }
     else if (fan_dir == FanDirection::fdRight)
-    {
-        machine_cool_dir = { 1, 0, 0 };
-    }
+        machine_cool_dir = { 1.f, 0.f, 0.f };
     else
-    {
-        machine_cool_dir = { -1, 0, 0 };
-    }
+        machine_cool_dir = { -1.f, 0.f, 0.f };
 
     int nfaces = mesh.facets_count();
     auto face_normals = its_face_normals(mesh.its);
 
-    Eigen::VectorXf normal_projection(nfaces, 1);
-    for (auto i = 0; i < nfaces; i++)
-    {
-        normal_projection(i) = face_normals[i].dot(Vec3f(0, 0, 1));
-    }
     float angle_thres_high = -0.6427f;
     float angle_thres_low = -0.97f;
     Eigen::VectorXf weighted_areas = Eigen::VectorXf::Zero(nfaces);
-    for (int i = 0; i < nfaces; i++)
-    {
-        if (normal_projection(i) < angle_thres_high && normal_projection(i) > angle_thres_low)
-        {
-            weighted_areas(i) = mesh.its.facet_area(i) * (1.0f - normal_projection(i));
-        }
+    for (int i = 0; i < nfaces; i++) {
+        float np = face_normals[i].dot(Vec3f(0.f, 0.f, 1.f));
+        if (np < angle_thres_high && np > angle_thres_low)
+            weighted_areas(i) = mesh.its.facet_area(i) * (1.0f - np);
     }
 
     const size_t sample_nums = 180;
     std::vector<Vec3f> cool_dirs;
-    for (size_t i = 0; i < sample_nums; i++)
-    {
-        float angle_deg = i * (360.0 / sample_nums);
-        float angle_rad = angle_deg * (PI / 180.0);
-        cool_dirs.push_back(Vec3f{ std::cos(angle_rad), std::sin(angle_rad), 0 });
+    cool_dirs.reserve(sample_nums);
+    for (size_t i = 0; i < sample_nums; i++) {
+        float angle_rad = float(i * (2.0 * PI / sample_nums));
+        cool_dirs.push_back(Vec3f{ std::cos(angle_rad), std::sin(angle_rad), 0.f });
     }
 
     float overhang_projected_max = 0.f;
     float overhang_projected_origin = 0.f;
-    for (auto cool_dir : cool_dirs)
-    {
+    for (const Vec3f &cool_dir : cool_dirs) {
         float overhang_projected_tmp = 0.f;
-        for (size_t i = 0; i < nfaces; i++)
-        {
+        for (int i = 0; i < nfaces; i++) {
+            if (weighted_areas[i] <= 0.f)
+                continue;
             float cool_dir_projection = face_normals[i].dot(cool_dir);
-            if (weighted_areas[i] > 0 && cool_dir_projection > 0)
-            {
+            if (cool_dir_projection > 0.f)
                 overhang_projected_tmp += weighted_areas[i] * cool_dir_projection;
-            }
         }
-        if (overhang_projected_tmp > overhang_projected_max)
-        {
+        if (overhang_projected_tmp > overhang_projected_max) {
             overhang_projected_max = overhang_projected_tmp;
             best_direction = cool_dir;
         }
-        if (cool_dir.dot(machine_cool_dir) > 0.999)
-        {
+        if (cool_dir.dot(machine_cool_dir) > 0.999f)
             overhang_projected_origin = overhang_projected_tmp;
-        }
     }
 
     if (std::abs(overhang_projected_origin - overhang_projected_max) < 1.0f)
-    {
         return;
-    }
 
     Vec3d axis;
     double angle;

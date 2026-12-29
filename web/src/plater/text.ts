@@ -37,7 +37,7 @@ export function inFrame(geometry: THREE.BufferGeometry) {
   return { centred, matrix: new THREE.Matrix4().makeTranslation(d.x, d.y, d.z).elements };
 }
 
-async function textMesh(t: TextSpec) {
+export async function textMesh(t: TextSpec) {
   const { file, geometry } = await meshJob('text', fields(t), [], 'text');
   const g = volumeGeometry((geometry.attributes.position.array as Float32Array).slice(), (geometry.index?.array as Uint32Array | undefined)?.slice() ?? null, (geometry.attributes.normal?.array as Float32Array | undefined)?.slice());
   return { file, geometry, centred: g };

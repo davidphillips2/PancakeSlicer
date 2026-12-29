@@ -5,11 +5,13 @@ import type { ConfigValue, PlateJson } from '../api/types';
 import { toolValue } from '../options';
 import type { Instance, PlateObject, Volume } from '../state/store';
 import { fitProfile } from './layerProfile';
+import { Nest, nestCell, nestShape, type NestItem, type NestResult, type NestShape } from './nest';
 import { supportBvh, type Bvh } from './bvh';
 import type { MeshData, MeshIn, MeshOut } from './mesh.worker';
 import type { DisplayMesh } from './display-lod';
 import type { ProjectItem, ProjectMaterials } from './threemf';
 import { paintJson } from './paint';
+import { LOADS, readLoads, sameSize, writeLoads, type P3, type StressLoads } from './stressLoads';
 
 
 const DEG = Math.PI / 180;
@@ -270,6 +272,46 @@ export function topSlopes(o: PlateObject): { min: number; max: number } | null {
   return min <= max ? { min, max } : null;
 }
 
+export function partBox(o: PlateObject, m = new T3.Matrix4()): THREE.Box3 {
+  const box = transformedBox(o.geometry, m, `part:${m.elements.join()}`).clone();
+  for (const v of o.volumes ?? []) {
+    if (v.type !== 'part') continue;
+    const at = m.clone().multiply(new T3.Matrix4().fromArray(v.matrix));
+    box.union(transformedBox(v.geometry, at, `part:${at.elements.join()}`));
+  }
+  return box;
+}
+
+const partSize = (o: PlateObject) => partBox(o).getSize(new T3.Vector3()).toArray() as P3;
+
+function moveLoads(l: StressLoads, from: THREE.Vector3, m: THREE.Matrix4, to: THREE.Vector3): StressLoads {
+  const r3 = (v: THREE.Vector3) => v.toArray().map((x) => +x.toFixed(3)) as P3, scale = m.getMaxScaleOnAxis();
+  const move = (r: StressLoads['anchors'][number]) => {
+    const force = r.force && new T3.Vector3(...r.force), size = force?.length() ?? 0;
+    return { points: r.points.map((p) => r3(new T3.Vector3(...p).add(from).applyMatrix4(m).sub(to))), radius: +(r.radius * scale).toFixed(3),
+      ...(force ? { force: r3(force.transformDirection(m).multiplyScalar(size)) } : {}) };
+  };
+  return { anchors: l.anchors.map(move), loads: l.loads.map(move) };
+}
+
+export function objectLoads(o: PlateObject): StressLoads | null {
+  const loads = readLoads(o.settings[LOADS]);
+  return loads && (!loads.size || sameSize(loads.size, partSize(o))) ? loads : null;
+}
+
+export const storedLoads = (o: PlateObject, l: StressLoads) => writeLoads({ anchors: l.anchors, loads: l.loads, size: partSize(o).map((v) => +v.toFixed(3)) as P3, ...(l.preset ? { preset: l.preset } : {}) });
+
+export function engineSettings(o: PlateObject, m: THREE.Matrix4): PlateObject['settings'] {
+  if (o.settings[LOADS] === undefined) return o.settings;
+  const loads = objectLoads(o);
+  return { ...o.settings, [LOADS]: loads ? writeLoads(moveLoads(loads, partBox(o).min, m, partBox(o, m).min)) : '' };
+}
+
+export function importedLoads(o: PlateObject, value: ConfigValue, m: THREE.Matrix4): string {
+  const loads = readLoads(value);
+  return loads ? storedLoads(o, moveLoads(loads, partBox(o, m).min, m.clone().invert(), partBox(o).min)) : '';
+}
+
 export const earsJson = (o: PlateObject) => o.brimEars?.map(({ p, r }) => {
   const q = new T3.Vector3(...p).applyMatrix4(objectMatrix(o));
   return { x: +q.x.toFixed(4), y: +q.y.toFixed(4), z: +q.z.toFixed(4), radius: r };
@@ -282,6 +324,12 @@ export function instanceMatrix(o: PlateObject, inst: Instance): THREE.Matrix4 {
 }
 
 export const objectHeight = (o: PlateObject) => { const b = instanceBox(o, o.instances[0]); return b.max.z - b.min.z; };
+
+export function partMatrix(parent: Instance, geometry: THREE.BufferGeometry, centre: THREE.Vector3): { geometry: THREE.BufferGeometry; matrix: number[] } {
+  const [mesh, back] = centred(geometry);
+  geometry.dispose();
+  return { geometry: mesh, matrix: new T3.Matrix4().makeTranslation(centre.x - parent.x, centre.y - parent.y, centre.z - (parent.z ?? 0)).multiply(back).elements };
+}
 
 export function instanceBox(o: PlateObject, inst: Instance): THREE.Box3 {
   const m = objectMatrix(o).premultiply(new T3.Matrix4().makeRotationZ(inst.rotZ * DEG));
@@ -330,10 +378,6 @@ export function primitiveGeometry(shape: 'Cube' | 'Cylinder' | 'Sphere' | 'Cone'
   return volumeGeometry(welded.attributes.position.array as Float32Array, welded.index!.array as Uint32Array);
 }
 
-export function objectSize(o: PlateObject): THREE.Vector3 {
-  const b = transformedBox(o.geometry, tiltScale(o), `${o.rotX},${o.rotY},${o.scale}`);
-  return b.getSize(new T3.Vector3());
-}
 
 export function bakeStl(o: PlateObject, matrix = objectMatrix(o)): Promise<Blob> {
   return bake(o.geometry, matrix);
@@ -365,11 +409,14 @@ function bake(g: THREE.BufferGeometry, matrix: THREE.Matrix4): Promise<Blob> {
 
 type NativePlate = (o: PlateObject, settings: (c: PlateObject['settings']) => Record<string, string>, profile: () => number[] | undefined, prefix: string) =>
   { entry: PlateJson['objects'][number]; files: { name: string; blob: () => Blob | Promise<Blob> }[] } | null;
-let nativePlate: NativePlate | null = null;
-export const setNativePlate = (f: NativePlate) => { nativePlate = f; };
+let nativePlate: NativePlate | null = null, nativeFrame: ((o: PlateObject) => THREE.Matrix4 | null) | null = null;
+export const setNativePlate = (f: NativePlate, frame: (o: PlateObject) => THREE.Matrix4 | null) => { nativePlate = f; nativeFrame = frame; };
+export const engineFrame = (o: PlateObject) => o.native && nativeFrame?.(o) || objectMatrix(o);
 const nativeFiles = new WeakMap<PlateJson['objects'][number], { name: string; blob: () => Blob | Promise<Blob> }[]>();
 
-export function plateDescription(objects: PlateObject[], firstLayer = 0.2): PlateJson {
+const tilted = (o: PlateObject) => o.rotX !== 0 || o.rotY !== 0 || o.scale.some((v) => v !== 1);
+
+export function plateDescription(objects: PlateObject[], firstLayer = 0.2, unbaked: (o: PlateObject) => boolean = () => false): PlateJson {
   const used = new Set<string>();
   const plate: PlateJson = { objects: [] };
   for (const o of objects) {
@@ -383,18 +430,19 @@ export function plateDescription(objects: PlateObject[], firstLayer = 0.2): Plat
       plate.objects.push(native.entry);
       continue;
     }
+    const raw = tilted(o) && !o.volumes?.length && unbaked(o), paint = paintJson(o);
     const place = (i: Instance) => {
       if (!o.volumes?.some((v) => v.type === 'part')) return { x: i.x, y: i.y, z: i.z ?? 0 };
       const b = instanceBox(o, i);
       return { x: (b.min.x + b.max.x) / 2, y: (b.min.y + b.max.y) / 2, z: b.min.z };
     };
     plate.objects.push({
-      file,
+      ...(raw ? {} : { file }),
       name: o.name.replace(/\.(stl|obj)$/i, ''),
       extruder: o.extruder,
       instances: o.instances.map((i) => { const p = place(i); return { x: round(p.x), y: round(p.y), rot: round(i.rotZ), z: round(p.z), printable: i.printable !== false }; }),
-      ...(Object.keys(o.settings).length ? { settings: settings(o.settings) } : {}),
-      ...(paintJson(o) ? { paint: paintJson(o) } : {}),
+      ...(Object.keys(o.settings).length ? { settings: settings(engineSettings(o, objectMatrix(o))) } : {}),
+      ...(paint && !raw ? { paint } : {}),
       ...(o.brimEars?.length ? { brim_ears: earsJson(o) } : {}),
       ...(o.ranges?.length ? { ranges: o.ranges.map((r) => ({ z: [round(r.z[0]), round(r.z[1])], layer_height: r.layer_height, settings: settings(r.settings) })) } : {}),
       ...(o.layerProfile ? { layer_height_profile: fitProfile(o.layerProfile, objectHeight(o), firstLayer) } : {}),
@@ -407,17 +455,19 @@ export function plateDescription(objects: PlateObject[], firstLayer = 0.2): Plat
         ...(v.extruder ? { extruder: v.extruder } : {}),
         ...(Object.keys(v.settings).length ? { settings: settings(v.settings) } : {}),
       })) } : {}),
+      ...(raw ? { volumes: [{ file, type: 'part', name: file.replace(/\.stl$/, ''), transform: objectMatrix(o).transpose().toArray(), ...(paint ? { paint } : {}) }] } : {}),
     });
   }
   return plate;
 }
 
-export async function plateJson(objects: PlateObject[], firstLayer?: number): Promise<{ plate: PlateJson; files: { name: string; blob: Blob }[] }> {
-  const plate = plateDescription(objects, firstLayer);
+export async function plateJson(objects: PlateObject[], firstLayer?: number, unbaked?: (o: PlateObject) => boolean): Promise<{ plate: PlateJson; files: { name: string; blob: Blob }[] }> {
+  const plate = plateDescription(objects, firstLayer, unbaked);
   const files = new Map<string, Blob>();
   await Promise.all(plate.objects.map(async (entry, i) => {
     const own = nativeFiles.get(entry);
     if (own) return Promise.all(own.map(async (f) => files.set(f.name, await f.blob())));
+    if (!entry.file) return void files.set(entry.volumes![0].file, await bakeStl(objects[i], new T3.Matrix4()));
     files.set(entry.file, await bakeStl(objects[i]));
     const vs = await Promise.all((objects[i].volumes ?? []).map((v) => bakeVolume(objects[i], v)));
     (entry.volumes ?? []).forEach((v, k) => files.set(v.file, vs[k]));
@@ -449,13 +499,60 @@ export function bedBounds(area: THREE.Vector2[]): { min: THREE.Vector2; max: THR
   return { min, max, center: min.clone().add(max).multiplyScalar(0.5) };
 }
 
-export function arrange(objects: PlateObject[], area: THREE.Vector2[], spacing = 6): PlateObject[] {
+const shapes = new WeakMap<THREE.BufferGeometry, Map<string, NestShape>>();
+
+function shapeOf(o: PlateObject, rotZ: number, spacing: number, whole: boolean, { cell, W, H }: Nest): NestShape {
+  const parts = (o.volumes ?? []).filter((v) => v.type === 'part');
+  const key = parts.length ? '' : `${o.rotX},${o.rotY},${o.scale},${rotZ},${spacing},${cell},${Math.max(W, H)},${whole}`;
+  let known = shapes.get(o.geometry);
+  if (!known) shapes.set(o.geometry, known = new Map());
+  const found = key && known.get(key);
+  if (found) return found;
+  const m = objectMatrix(o);
+  const mesh = (g: THREE.BufferGeometry, matrix: THREE.Matrix4) => ({ position: g.attributes.position.array, index: g.index?.array ?? null, matrix: matrix.elements });
+  const shape = nestShape([mesh(o.geometry, m), ...parts.map((v) => mesh(v.geometry, m.clone().multiply(new T3.Matrix4().fromArray(v.matrix))))], rotZ * DEG, spacing, cell, Math.max(W, H), whole);
+  if (key) {
+    if (known.size > 8) known.clear();
+    known.set(key, shape);
+  }
+  return shape;
+}
+
+function nestOn(area: THREE.Vector2[], spacing: number, whole: boolean, turns: number[]) {
+  const { min, max } = bedBounds(area), width = max.x - min.x, height = max.y - min.y, cell = nestCell(width, height);
+  const square = area.length === 4 && area.every((p) => (p.x === min.x || p.x === max.x) && (p.y === min.y || p.y === max.y));
+  const nest = new Nest({ width, height, outline: square ? null : area.map((p) => [p.x - min.x, p.y - min.y]) }, cell);
+  const known = new Map<string, NestItem>();
+  const item = (o: PlateObject, i: Instance): NestItem => {
+    const key = `${o.id}:${i.rotZ}`;
+    let found = known.get(key);
+    if (!found) known.set(key, found = { id: known.size, poses: turns.map((turn) => shapeOf(o, i.rotZ + turn, spacing, whole, nest)) });
+    return found;
+  };
+  const settle = (items: { i: Instance; item: NestItem }[], { spots, missed, box }: NestResult) => {
+    const loose = !square || missed === items.length;
+    const dx = loose ? 0 : (width - (box[0] + box[2]) * cell) / 2, dy = loose ? 0 : (height - (box[1] + box[3]) * cell) / 2;
+    let x = max.x + spacing + 10, y = max.y, wide = 0;
+    return new Map(items.map(({ i, item: { poses } }, k) => {
+      const spot = spots[k], p = poses[spot?.pose ?? 0];
+      if (!spot && y - p.height < min.y && y < max.y) { x += wide + spacing; y = max.y; wide = 0; }
+      const left = spot ? Math.min(max.x - p.width, min.x + spot.x * cell + dx) : x, low = spot ? Math.min(max.y - p.height, min.y + spot.y * cell + dy) : y - p.height;
+      if (!spot) { y = low - spacing; wide = Math.max(wide, p.width); }
+      return [i.id, { x: left - p.x + p.cx, y: low - p.y + p.cy, rotZ: i.rotZ + turns[spot?.pose ?? 0] }];
+    }));
+  };
+  return { nest, item, settle };
+}
+
+const placeAt = (o: PlateObject, at: Map<number, { x: number; y: number; rotZ: number }>): PlateObject => ({ ...o, instances: o.instances.map((i) => ({ ...i, ...at.get(i.id) })) });
+
+function rowsOn(objects: PlateObject[], area: THREE.Vector2[], spacing: number): PlateObject[] {
   const { min, max, center } = bedBounds(area);
   const width = max.x - min.x;
   const items = objects.flatMap((o) =>
     o.instances.map((i) => {
-      const s = instanceBox(o, i).getSize(new T3.Vector3());
-      return { o, i, w: s.x, d: s.y };
+      const b = instanceBox(o, i), s = b.getSize(new T3.Vector3()), c = b.getCenter(new T3.Vector3());
+      return { o, i, w: s.x, d: s.y, dx: i.x - c.x, dy: i.y - c.y };
     }),
   );
   items.sort((a, b) => b.w * b.d - a.w * a.d);
@@ -474,7 +571,7 @@ export function arrange(objects: PlateObject[], area: THREE.Vector2[], spacing =
   for (const r of rows) {
     let x = center.x - r.w / 2;
     for (const it of r.items) {
-      placed.set(it.i.id, { x: x + it.w / 2, y: y - r.d / 2 });
+      placed.set(it.i.id, { x: x + it.w / 2 + it.dx, y: y - r.d / 2 + it.dy });
       x += it.w + spacing;
     }
     y -= r.d + spacing;
@@ -482,42 +579,91 @@ export function arrange(objects: PlateObject[], area: THREE.Vector2[], spacing =
   return objects.map((o) => ({ ...o, instances: o.instances.map((i) => ({ ...i, ...(placed.get(i.id) ?? {}) })) }));
 }
 
-export function nextFreeSpot(objects: PlateObject[], o: PlateObject, area: THREE.Vector2[]): { x: number; y: number } | null {
-  const { min, max } = bedBounds(area);
-  const size = objectSize(o);
-  const boxes = objects.flatMap((ob) => ob.instances.map((i) => instanceBox(ob, i)));
-  const step = Math.max(8, Math.min(size.x, size.y) / 4);
-  for (let y = max.y - size.y / 2 - 2; y >= min.y + size.y / 2; y -= step)
-    for (let x = min.x + size.x / 2 + 2; x <= max.x - size.x / 2; x += step) {
-      const cand = new T3.Box3(new T3.Vector3(x - size.x / 2 - 3, y - size.y / 2 - 3, -1), new T3.Vector3(x + size.x / 2 + 3, y + size.y / 2 + 3, 1e4));
-      if (!boxes.some((b) => b.intersectsBox(cand))) return { x, y };
-    }
-  return null;
+const outsideCount = (objects: PlateObject[], area: THREE.Vector2[]) => outsideBed(objects, area, Infinity).size;
+
+export function arrange(objects: PlateObject[], area: THREE.Vector2[], { spacing = 6, rotate = false, whole = false } = {}): PlateObject[] {
+  const rows = rowsOn(objects, area, spacing);
+  if (area.length < 3 || !outsideCount(rows, area)) return rows;
+  const { nest, item, settle } = nestOn(area, spacing, whole, rotate ? [0, 90, 180, 270] : [0]);
+  const items = objects.flatMap((o) => o.instances.map((i) => ({ i, item: item(o, i) })));
+  const at = settle(items, nest.best(items.map((x) => x.item))), nested = objects.map((o) => placeAt(o, at));
+  return outsideCount(nested, area) < outsideCount(rows, area) ? nested : rows;
 }
+
+export function fillWith(objects: PlateObject[], o: PlateObject, area: THREE.Vector2[], copy: () => Instance, { spacing = 6, whole = false, limit = 1000 } = {}): { objects: PlateObject[]; added: number } | null {
+  if (area.length < 3) return null;
+  const { nest, item, settle } = nestOn(area, spacing, whole, [0]);
+  const size = ({ poses: [p] }: NestItem) => p.area;
+  const kept = objects.flatMap((ob) => ob.instances.map((i) => ({ i, item: item(ob, i), own: ob.id === o.id }))).sort((a, b) => Number(a.own) - Number(b.own) || size(b.item) - size(a.item));
+  const room = Math.min(limit, Math.ceil(nest.W * nest.H * nest.cell ** 2 / size(kept[kept.length - 1].item)));
+  const extra = Array.from({ length: room }, copy), like = item(o, extra[0]);
+  const inRows = (n: number) => rowsOn(objects.map((ob) => (ob.id === o.id ? { ...ob, instances: [...ob.instances, ...extra.slice(0, n)] } : ob)), area, spacing);
+  let lo = -1, hi = room + 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (!outsideCount(inRows(mid), area)) lo = mid; else hi = mid;
+  }
+  const items = [...kept, ...extra.map((i) => ({ i, item: like, own: true }))], order = items.map((_, k) => k);
+  let best: NestResult | null = null, count = -1;
+  for (const mode of [0, 1]) {
+    const found = nest.pack(items.map((x) => x.item), order, mode, false), placed = found.spots.filter(Boolean).length;
+    if (placed > count) { best = { ...found, missed: 0 }; count = placed; }
+  }
+  const added = count - kept.length;
+  if (lo >= 0 && lo >= added) return { added: lo, objects: inRows(lo) };
+  if (!best || added < 0) return null;
+  const at = settle(items.slice(0, count), best);
+  return { added, objects: objects.map((ob) => placeAt(ob.id === o.id ? { ...ob, instances: [...ob.instances, ...extra.slice(0, added)] } : ob, at)) };
+}
+
+export function freeSpots(objects: PlateObject[], o: PlateObject, area: THREE.Vector2[], count: number): { x: number; y: number }[] {
+  const { min, max } = bedBounds(area);
+  const [at] = o.instances, own = instanceBox(o, at), size = own.getSize(new T3.Vector3()), c = own.getCenter(new T3.Vector3());
+  const hx = size.x / 2, hy = size.y / 2, gap = 3, step = Math.max(2, Math.min(size.x, size.y) / 8);
+  const boxes = objects.flatMap((ob) => ob.instances.map((i) => instanceBox(ob, i)));
+  const spots: { x: number; y: number }[] = [];
+  for (let y = max.y - hy - 2; y >= min.y + hy && spots.length < count; y -= step)
+    for (let x = min.x + hx + 2; x <= max.x - hx && spots.length < count;) {
+      const hit = boxes.find((b) => x + hx + gap > b.min.x && x - hx - gap < b.max.x && y + hy + gap > b.min.y && y - hy - gap < b.max.y);
+      if (hit) { x = Math.max(x + 1e-3, hit.max.x + hx + gap); continue; }
+      const box = new T3.Box3(new T3.Vector3(x - hx, y - hy, 0), new T3.Vector3(x + hx, y + hy, 0));
+      if (area.length > 2 && !boxInArea(box, area)) { x += step; continue; }
+      spots.push({ x: x + at.x - c.x, y: y + at.y - c.y });
+      boxes.push(box);
+    }
+  return spots;
+}
+
+export const nextFreeSpot = (objects: PlateObject[], o: PlateObject, area: THREE.Vector2[]): { x: number; y: number } | null => freeSpots(objects, o, area, 1)[0] ?? null;
 
 export function nearestFreeSpot(objects: PlateObject[], size: THREE.Vector2, from: THREE.Vector2, area: THREE.Vector2[]): THREE.Vector2 | null {
   const { min, max } = bedBounds(area);
   const boxes = objects.flatMap((ob) => ob.instances.map((i) => instanceBox(ob, i)));
   const step = Math.max(2, Math.min(size.x, size.y) / 4);
   const hx = size.x / 2 + 1, hy = size.y / 2 + 1;
-  let best: THREE.Vector2 | null = null;
+  let best: THREE.Vector2 | null = null, far = Infinity;
   for (let y = min.y + hy; y <= max.y - hy; y += step)
     for (let x = min.x + hx; x <= max.x - hx; x += step) {
-      const p = new T3.Vector2(x, y);
-      if (best && p.distanceTo(from) >= best.distanceTo(from)) continue;
-      const cand = new T3.Box3(new T3.Vector3(x - hx, y - hy, -1), new T3.Vector3(x + hx, y + hy, 1e4));
-      if (!boxes.some((b) => b.intersectsBox(cand))) best = p;
+      const d = Math.hypot(x - from.x, y - from.y);
+      if (d >= far || boxes.some((b) => x + hx >= b.min.x && x - hx <= b.max.x && y + hy >= b.min.y && y - hy <= b.max.y)) continue;
+      if (area.length > 2 && !boxInArea(new T3.Box3(new T3.Vector3(x - hx + 1, y - hy + 1, 0), new T3.Vector3(x + hx - 1, y + hy - 1, 0)), area)) continue;
+      best = new T3.Vector2(x, y);
+      far = d;
     }
   return best;
+}
+
+function edgeDistance(a: THREE.Vector2, b: THREE.Vector2, x: number, y: number): number {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot(x - a.x - t * dx, y - a.y - t * dy);
 }
 
 function inPolygon(poly: THREE.Vector2[], x: number, y: number): boolean {
   let c = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const a = poly[i], b = poly[j];
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / (dx * dx + dy * dy)));
-    if (Math.hypot(x - a.x - t * dx, y - a.y - t * dy) <= 1e-3) return true;
+    if (edgeDistance(a, b, x, y) <= 1e-3) return true;
     if (a.y > y !== b.y > y && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) c = !c;
   }
   return c;
@@ -527,13 +673,28 @@ export function boxInArea(b: THREE.Box3, area: THREE.Vector2[]): boolean {
   return [[b.min.x, b.min.y], [b.max.x, b.min.y], [b.max.x, b.max.y], [b.min.x, b.max.y]].every(([x, y]) => inPolygon(area, x, y));
 }
 
+function hullInArea(o: PlateObject, inst: Instance, area: THREE.Vector2[]): boolean {
+  const pieces = [{ geometry: o.geometry, at: instanceMatrix(o, inst) }, ...(o.volumes ?? []).filter((v) => v.type === 'part').map((v) => ({ geometry: v.geometry, at: volumeWorld(o, inst, v) }))];
+  const p = new T3.Vector3();
+  return pieces.every(({ geometry, at }) => {
+    const all = geometry.attributes.position, points = (geometry.userData.hull as Float32Array | undefined) ?? (all.count <= 200_000 ? all.array : []);
+    for (let i = 0; i < points.length; i += 3) if (p.fromArray(points, i).applyMatrix4(at) && !inPolygon(area, p.x, p.y)) return false;
+    return true;
+  });
+}
+
+const convex = (area: THREE.Vector2[]) => {
+  const turns = area.map((a, i) => { const b = area[(i + 1) % area.length], c = area[(i + 2) % area.length]; return (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x); });
+  return turns.every((t) => t >= -1e-6) || turns.every((t) => t <= 1e-6);
+};
+
 export function outsideBed(objects: PlateObject[], area: THREE.Vector2[], height: number): Set<number> {
   const out = new Set<number>();
   for (const o of objects)
     for (const i of o.instances) {
       if (i.printable === false) continue;
       const b = instanceBox(o, i);
-      if (b.max.z > height + 1e-3 || !boxInArea(b, area)) out.add(i.id);
+      if (b.max.z > height + 1e-3 || (!boxInArea(b, area) && !(area.length > 4 && convex(area) && hullInArea(o, i, area)))) out.add(i.id);
     }
   return out;
 }

@@ -9,11 +9,12 @@
 
 #include "../libslic3r.h"
 #include "FillBase.hpp"
+#include "FillData.hpp"
 #include "../BoundingBox.hpp"
 #include "../ExPolygon.hpp"
 #include "../Point.hpp"
 #include "../Polyline.hpp"
-#include "../PrintConfig.hpp"
+#include "../DynamicPrintConfig.hpp"
 
 namespace Slic3r {
 
@@ -84,9 +85,6 @@ private:
     std::vector<int>  m_section;
     std::vector<float> m_depth;
 };
-
-using TpmsRadialFieldPtr = std::unique_ptr<TpmsRadialField>;
-using TpmsRadialFields = std::array<TpmsRadialFieldPtr, size_t(TpmsAdaptiveMode::Count)>;
 
 struct AdaptiveTpms
 {

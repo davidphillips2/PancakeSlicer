@@ -8,7 +8,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 
 namespace Slic3r {
 struct FilamentInfo;

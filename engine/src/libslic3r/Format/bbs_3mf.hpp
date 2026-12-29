@@ -2,6 +2,7 @@
 #define BBS_3MF_hpp_
 
 #include "../GCode/ThumbnailData.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/ProjectTask.hpp"
@@ -19,8 +20,6 @@
 #include <istream>
 
 namespace Slic3r {
-class Model;
-class ModelObject;
 struct ConfigSubstitutionContext;
 class DynamicPrintConfig;
 class Preset;
@@ -183,32 +182,6 @@ enum {
     brim_points_format_version = 0
 };
 
-enum class LoadStrategy
-{
-    Default = 0,
-    AddDefaultInstances = 1,
-    CheckVersion = 2,
-    LoadModel = 4,
-    LoadConfig = 8,
-    LoadAuxiliary = 16,
-    Silence = 32,
-    ImperialUnits = 64,
-
-    Restore = 0x10000 | LoadModel | LoadConfig | LoadAuxiliary | Silence,
-};
-
-inline LoadStrategy operator | (LoadStrategy lhs, LoadStrategy rhs)
-{
-    using T = std::underlying_type_t <LoadStrategy>;
-    return static_cast<LoadStrategy>(static_cast<T>(lhs) | static_cast<T>(rhs));
-}
-
-inline bool operator & (LoadStrategy & lhs, LoadStrategy rhs)
-{
-    using T = std::underlying_type_t <LoadStrategy>;
-    return (static_cast<T>(lhs) & static_cast<T>(rhs)) == static_cast<T>(rhs);
-}
-
 const int EXPORT_STAGE_OPEN_3MF         = 0;
 const int EXPORT_STAGE_CONTENT_TYPES    = 1;
 const int EXPORT_STAGE_ADD_THUMBNAILS   = 2;
@@ -241,9 +214,6 @@ const int IMPORT_LOAD_MODEL_OBJECTS     = 12;
 const int IMPORT_STAGE_MAX              = 13;
 
 typedef std::function<void(int export_stage, int current, int total, bool& cancel)> Export3mfProgressFn;
-typedef std::function<void(int import_stage, int current, int total, bool& cancel)> Import3mfProgressFn;
-
-typedef std::vector<PlateData*> PlateDataPtrs;
 
 typedef std::map<int, PlateData*> PlateDataMaps;
 
@@ -264,14 +234,13 @@ struct StoreParams
     Export3mfProgressFn proFn = nullptr;
     std::vector<PlateBBoxData*> id_bboxes;
     BBLProject* project = nullptr;
-    BBLProfile* profile = nullptr;
 
     StoreParams() {}
 };
 
 
 extern bool load_bbs_3mf(const char* path, DynamicPrintConfig* config, ConfigSubstitutionContext* config_substitutions, Model* model, PlateDataPtrs* plate_data_list, std::vector<Preset*>* project_presets,
-        bool* is_bbl_3mf, bool* is_orca_3mf, Semver* file_version, Import3mfProgressFn proFn = nullptr, LoadStrategy strategy = LoadStrategy::Default, BBLProject *project = nullptr, int plate_id = 0);
+        bool* is_bbl_3mf, bool* is_orca_3mf, Semver* file_version, Import3mfProgressFn proFn = nullptr, LoadStrategy strategy = LoadStrategy::Default, BBLProject *project = nullptr, int plate_id = 0, std::string model_text = {});
 
 extern std::string bbs_3mf_get_thumbnail(const char * path);
 
@@ -284,8 +253,6 @@ extern bool load_gcode_3mf_from_stream(std::istream & data, DynamicPrintConfig* 
 extern bool store_bbs_3mf(StoreParams& store_params);
 
 extern void release_PlateData_list(PlateDataPtrs& plate_data_list);
-
-extern void save_object_mesh(ModelObject& object);
 
 extern void delete_object_mesh(ModelObject& object);
 
@@ -306,12 +273,6 @@ extern void put_other_changes();
 extern void clear_other_changes(bool backup);
 
 extern bool has_other_changes(bool backup);
-
-class SaveObjectGaurd {
-public:
-    SaveObjectGaurd(ModelObject& object);
-    ~SaveObjectGaurd();
-};
 
 }
 

@@ -2,304 +2,161 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '!v*-dev*']
   workflow_dispatch:
     inputs:
-      tag:
-        description: Release tag to build and attach to
-        type: string
-        required: true
-      publish:
-        description: Attach installers to the release and push Docker images
-        type: boolean
-        default: false
-      targets:
-        description: Space-separated targets (mac-arm64 mac-x64 win-x64 linux-x64 linux-arm64); empty builds all
-        type: string
-        default: ''
-      deps_from_run:
-        description: Run ID whose saved dependency prefix to resume from instead of a cold dependency build
-        type: string
-        default: ''
-      deps_targets:
-        description: Space-separated deps targets to build on top of the resumed prefix
-        type: string
-        default: ''
+      tag: {description: Release tag to build and attach to, type: string, required: true}
+      publish: {description: Attach installers to the release and push Docker images, type: boolean, default: false}
+      targets: {description: Space-separated targets (mac-arm64 mac-x64 win-x64 linux-x64 linux-arm64); empty builds all, type: string, default: ''}
+      deps_from_run: {description: Run ID whose saved dependency prefix to resume from, type: string, default: ''}
+      deps_targets: {description: Space-separated deps targets to build on top of the resumed prefix, type: string, default: ''}
   workflow_call:
     inputs:
-      targets:
-        type: string
-        default: ''
+      targets: {type: string, default: ''}
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.publish && inputs.tag || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag || 'v0.0.0-main' }}
   PUBLISH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true }}
   PREBUILT_FALLBACK_REPO: ZimengXiong/PancakeSlicer
   CMAKE_POLICY_VERSION_MINIMUM: '3.10'
-  CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONUTF8: '1'
 
 jobs:
   prepare:
     name: Prepare
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    permissions: {contents: write}
     outputs:
       targets: ${{ steps.select.outputs.targets }}
       tag: ${{ steps.select.outputs.tag }}
       publish: ${{ steps.select.outputs.publish }}
+      single: ${{ steps.select.outputs.single }}
+      engine-matrix: ${{ steps.select.outputs.engine-matrix }}
     steps:
       - uses: actions/checkout@v7
         if: env.PUBLISH == 'true'
       - name: Select targets
         id: select
-        env:
-          TARGETS: ${{ inputs.targets }}
+        env: {TARGETS: '${{ inputs.targets }}'}
         run: |
+          catalog='[{"target":"mac-arm64","os":"mac","arch":"arm64","runner":"macos-15"},{"target":"mac-x64","os":"mac","arch":"x64","runner":"macos-15"},{"target":"win-x64","os":"win","arch":"x64","runner":"windows-2025"},{"target":"linux-x64","os":"linux","arch":"x64","runner":"ubuntu-24.04"},{"target":"linux-arm64","os":"linux","arch":"arm64","runner":"ubuntu-24.04-arm"}]'
           all="mac-arm64 mac-x64 win-x64 linux-x64 linux-arm64"
           chosen=" "
           for t in ${TARGETS:-$all}; do
             case " $all " in *" $t "*) chosen="$chosen$t " ;; *) echo "::error::unknown target $t"; exit 1 ;; esac
           done
-          { echo "targets=$chosen"; echo "tag=$TAG"; echo "publish=$PUBLISH"; } >> "$GITHUB_OUTPUT"
+          [ "$chosen" != " " ] || { echo "::error::no targets selected"; exit 1; }
+          engine_json=$(jq -c --arg c "$chosen" '[.[] | select(.target != "linux-x64") | select(.target as $t | $c | contains(" " + $t + " "))]' <<<"$catalog")
+          {
+            echo "targets=$chosen"
+            echo "tag=$TAG"
+            echo "publish=$PUBLISH"
+            [ "$chosen" = " linux-x64 " ] && [ "$PUBLISH" != true ] && echo "single=true" || echo "single=false"
+            echo "engine-matrix=$engine_json"
+          } >> "$GITHUB_OUTPUT"
           echo "Targets:$chosen"
-      - name: Create the draft release
+      - name: Create draft release
         if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+        env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "PancakeSlicer ${TAG#v}" --notes ""
-          fi
           source="PancakeSlicer-${TAG#v}-source.tar.gz"
-          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qxF "$source"; then
-            git archive --format=tar.gz --prefix="PancakeSlicer-${TAG#v}/" -o "$source" HEAD
-            gh release upload "$TAG" "$source"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "PancakeSlicer ${TAG#v}" --notes ""
+          gh release view "$TAG" --json isDraft,assets > release.json
+          built=''
+          if jq -e --arg n "$source" 'any(.assets[]; .name == $n and .state == "uploaded")' release.json >/dev/null; then
+            gh release download "$TAG" --pattern "$source" --dir previous
+            built=$(gzip -dc "previous/$source" | git get-tar-commit-id || true)
+            if [ "$built" = "$GITHUB_SHA" ]; then exit 0; fi
           fi
+          if [ "$(jq .isDraft release.json)" = true ]; then
+            stale=$(jq -r --arg n "$source" '[.assets[].name | select(startswith("PancakeSlicer-"))] | sort_by(. == $n)[]' release.json)
+            if [ -n "$stale" ] && [ "$stale" != "$source" ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+              echo "::error::the $TAG draft was built from ${built:-another commit}, start this run from the $TAG tag"; exit 1
+            fi
+            for name in $stale; do gh release delete-asset "$TAG" "$name" --yes; done
+          elif [ -n "$built" ]; then
+            echo "::error::$TAG is already published from $built"; exit 1
+          fi
+          git archive --format=tar.gz --prefix="PancakeSlicer-${TAG#v}/" -o "$source" HEAD
+          gh release upload "$TAG" "$source" --clobber
 
-  engine-mac-arm64:
+  cli:
+    name: Command line tool
     needs: prepare
-    if: contains(needs.prepare.outputs.targets, ' mac-arm64 ')
-    uses: ./.github/workflows/release-engine.yml
-    permissions:
-      contents: write
-    with:
-      target: mac-arm64
-      os: mac
-      arch: arm64
-      runner: macos-15
-      deps_from_run: '${{ inputs.deps_from_run }}'
-      deps_targets: '${{ inputs.deps_targets }}'
-
-  engine-mac-x64:
-    needs: prepare
-    if: contains(needs.prepare.outputs.targets, ' mac-x64 ')
-    uses: ./.github/workflows/release-engine.yml
-    permissions:
-      contents: write
-    with:
-      target: mac-x64
-      os: mac
-      arch: x64
-      runner: macos-15
-      deps_from_run: '${{ inputs.deps_from_run }}'
-      deps_targets: '${{ inputs.deps_targets }}'
-
-  engine-win-x64:
-    needs: prepare
-    if: contains(needs.prepare.outputs.targets, ' win-x64 ')
-    uses: ./.github/workflows/release-engine.yml
-    permissions:
-      contents: write
-    with:
-      target: win-x64
-      os: win
-      arch: x64
-      runner: windows-2025
-      deps_from_run: '${{ inputs.deps_from_run }}'
-      deps_targets: '${{ inputs.deps_targets }}'
-
-  engine-linux-x64:
-    needs: prepare
-    if: contains(needs.prepare.outputs.targets, ' linux-x64 ')
-    uses: ./.github/workflows/release-engine.yml
-    permissions:
-      contents: write
-    with:
-      target: linux-x64
-      os: linux
-      arch: x64
-      runner: ubuntu-24.04
-      deps_from_run: '${{ inputs.deps_from_run }}'
-      deps_targets: '${{ inputs.deps_targets }}'
-
-  engine-linux-arm64:
-    needs: prepare
-    if: contains(needs.prepare.outputs.targets, ' linux-arm64 ')
-    uses: ./.github/workflows/release-engine.yml
-    permissions:
-      contents: write
-    with:
-      target: linux-arm64
-      os: linux
-      arch: arm64
-      runner: ubuntu-24.04-arm
-      deps_from_run: '${{ inputs.deps_from_run }}'
-      deps_targets: '${{ inputs.deps_targets }}'
-
-  # The Linux x64 qualification every platform is checked against. It is keyed by the engine source, resources and
-  # qualifier only, so a packaging change reuses the published one; it is generated only on a miss.
-  reference:
-    name: Engine reference
-    needs: [prepare, engine-linux-x64]
-    if: always() && needs.prepare.result == 'success' && needs.engine-linux-x64.result != 'failure' && needs.engine-linux-x64.result != 'cancelled'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    outputs:
-      prebuilt-artifact: ${{ steps.upload-reference.outputs.artifact-id }}
-    env:
-      PREBUILT_ARTIFACT_DIR: build-native/prebuilt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {contents: write}
     steps:
       - uses: actions/checkout@v7
-      - name: Name the prebuilt assets
-        id: keys
-        run: .github/scripts/build/keys.sh linux-x64 linux
-      - name: Fetch the reference
-        id: fetch
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          rc=0; .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.reference }}" desktop/build/reference || rc=$?
-          case $rc in 0) echo "hit=true" >> "$GITHUB_OUTPUT" ;; 3) echo "hit=false" >> "$GITHUB_OUTPUT" ;; *) exit $rc ;; esac
-      - name: Download new engine prebuilts
-        if: steps.fetch.outputs.hit == 'false' && needs.engine-linux-x64.outputs.prebuilt-artifact != ''
-        uses: actions/download-artifact@v8
-        with:
-          artifact-ids: ${{ needs.engine-linux-x64.outputs.prebuilt-artifact }}
-          path: ${{ env.PREBUILT_ARTIFACT_DIR }}
-      - uses: actions/setup-node@v6
-        if: steps.fetch.outputs.hit == 'false'
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
       - uses: actions/setup-go@v6
-        if: steps.fetch.outputs.hit == 'false'
-        with:
-          go-version: '1.27.2'
-          cache-dependency-path: server/go.sum
-      - uses: actions/setup-python@v6
-        if: steps.fetch.outputs.hit == 'false'
-        with:
-          python-version: '3.13'
-          cache: pip
-          cache-dependency-path: engine/scripts/qualification/requirements.txt
-      - name: Generate the reference
-        if: steps.fetch.outputs.hit == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python -m pip install -r engine/scripts/qualification/requirements.txt
-          .github/scripts/build/apt-install.sh patchelf libcurl4-openssl-dev libssl-dev libgl-dev libdbus-1-dev libfontconfig1-dev \
-            libfreetype-dev libx11-dev libudev-dev libva-dev libjpeg-turbo8-dev liblzma-dev libxkbcommon-dev libwayland-dev libegl-dev
-          .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.engine }}" build-native/tool
-          .github/scripts/build/prebuilt.sh fetch "${{ steps.keys.outputs.deps }}" engine/deps/build
+        with: {go-version: '1.27.5', cache-dependency-path: server/go.sum}
+      - name: Build it for every platform
+        run: .github/scripts/build/cli.sh "${TAG#v}" dist
+      - uses: actions/upload-artifact@v7
+        with: {name: pancake-cli, path: dist, if-no-files-found: error, retention-days: 14}
+      - name: Attach it to the draft release
+        if: env.PUBLISH == 'true'
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: .github/scripts/build/attach.sh dist/*
+
+  build-web:
+    name: Web bundle
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with: {node-version: '26', cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: |
           npm ci --prefix web --no-audit --no-fund
+          if [ "${{ needs.prepare.outputs.publish }}" = true ]; then npm pkg set version="${TAG#v}" --prefix web; fi
           npm run build --prefix web
-          mkdir -p build-native/tool/lib
-          ldd build-native/tool/nonplanar_slice_tool | awk '/=> \// {print $3}' | while read l; do
-            case "$(basename "$l")" in libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*) ;; *) cp -L "$l" build-native/tool/lib/ ;; esac
-          done
-          for l in build-native/tool/lib/*; do patchelf --set-rpath '$ORIGIN' "$l"; done
-          patchelf --set-rpath '$ORIGIN/lib' build-native/tool/nonplanar_slice_tool
-          python desktop/scripts/stage-ci.py --os linux --arch x64 --tool build-native/tool/nonplanar_slice_tool \
-            --reference desktop/build/reference --engine-source "${{ steps.keys.outputs.source }}" \
-            --image "pancakeslicer-check:${GITHUB_SHA::10}" --reference-only
-          .github/scripts/build/prebuilt.sh publish "${{ steps.keys.outputs.reference }}" desktop/build/reference .
-      - name: Upload the new reference for packaging
-        id: upload-reference
-        if: github.event_name == 'pull_request' && steps.fetch.outputs.hit == 'false'
+      - id: upload
         uses: actions/upload-artifact@v7
-        with:
-          name: prebuilt-reference-${{ github.run_attempt }}
-          path: ${{ env.PREBUILT_ARTIFACT_DIR }}/${{ steps.keys.outputs.reference }}
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 14
-      - name: Compare the engine reference with the base
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: .github/scripts/build/compare-reference.sh "$BASE" desktop/build/reference "${{ steps.keys.outputs.reference }}"
+        with: {name: 'web-dist-${{ github.run_attempt }}', path: web/dist, compression-level: 1, if-no-files-found: error, retention-days: 14}
 
-  platform-mac-arm64:
-    needs: [prepare, engine-mac-arm64, reference]
-    if: always() && needs.engine-mac-arm64.result == 'success' && needs.reference.result == 'success'
-    uses: ./.github/workflows/release-platform.yml
-    permissions:
-      contents: write
-      packages: write
-    secrets: inherit
-    with:
-      target: mac-arm64
-      os: mac
-      arch: arm64
-      runner: macos-15
-      tag: '${{ needs.prepare.outputs.tag }}'
-      publish: ${{ needs.prepare.outputs.publish == 'true' }}
-      engine-artifact: ${{ needs.engine-mac-arm64.outputs.prebuilt-artifact }}
-      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+  engine-linux:
+    name: Engine (linux-x64)
+    needs: prepare
+    uses: ./.github/workflows/release-engine.yml
+    permissions: {contents: write}
+    with: {target: linux-x64, os: linux, arch: x64, runner: ubuntu-24.04, deps_from_run: '${{ inputs.deps_from_run }}', deps_targets: '${{ inputs.deps_targets }}'}
 
-  platform-mac-x64:
-    needs: [prepare, engine-mac-x64, reference]
-    if: always() && needs.engine-mac-x64.result == 'success' && needs.reference.result == 'success'
-    uses: ./.github/workflows/release-platform.yml
-    permissions:
-      contents: write
-      packages: write
-    secrets: inherit
-    with:
-      target: mac-x64
-      os: mac
-      arch: x64
-      runner: macos-15
-      tag: '${{ needs.prepare.outputs.tag }}'
-      publish: ${{ needs.prepare.outputs.publish == 'true' }}
-      engine-artifact: ${{ needs.engine-mac-x64.outputs.prebuilt-artifact }}
-      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+  engine:
+    name: Engine (${{ matrix.target }})
+    needs: prepare
+    if: needs.prepare.outputs.engine-matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.engine-matrix) }}
+    uses: ./.github/workflows/release-engine.yml
+    permissions: {contents: write}
+    with: {target: '${{ matrix.target }}', os: '${{ matrix.os }}', arch: '${{ matrix.arch }}', runner: '${{ matrix.runner }}', deps_from_run: '${{ inputs.deps_from_run }}', deps_targets: '${{ inputs.deps_targets }}'}
 
-  platform-win-x64:
-    needs: [prepare, engine-win-x64, reference]
-    if: always() && needs.engine-win-x64.result == 'success' && needs.reference.result == 'success'
+  reference:
+    name: Engine reference
+    needs: [prepare, build-web, engine-linux]
+    if: needs.prepare.outputs.single != 'true'
     uses: ./.github/workflows/release-platform.yml
-    permissions:
-      contents: write
-      packages: write
-    secrets: inherit
-    with:
-      target: win-x64
-      os: win
-      arch: x64
-      runner: windows-2025
-      tag: '${{ needs.prepare.outputs.tag }}'
-      publish: ${{ needs.prepare.outputs.publish == 'true' }}
-      engine-artifact: ${{ needs.engine-win-x64.outputs.prebuilt-artifact }}
-      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+    permissions: {contents: write, packages: write, actions: read}
+    with: {target: linux-x64, os: linux, arch: x64, runner: ubuntu-24.04, engine-artifact: '${{ needs.engine-linux.outputs.prebuilt-artifact }}', web-artifact: '${{ needs.build-web.outputs.artifact-id }}', reference-only: true}
 
-  platform-linux-x64:
-    needs: [prepare, engine-linux-x64, reference]
-    if: always() && needs.engine-linux-x64.result == 'success' && needs.reference.result == 'success'
+  platform-linux:
+    name: Platform (linux-x64)
+    needs: [prepare, build-web, engine-linux]
+    if: contains(needs.prepare.outputs.targets, ' linux-x64 ')
     uses: ./.github/workflows/release-platform.yml
-    permissions:
-      contents: write
-      packages: write
+    permissions: {contents: write, packages: write, actions: read}
     secrets: inherit
     with:
       target: linux-x64
@@ -308,61 +165,50 @@ jobs:
       runner: ubuntu-24.04
       tag: '${{ needs.prepare.outputs.tag }}'
       publish: ${{ needs.prepare.outputs.publish == 'true' }}
-      engine-artifact: ${{ needs.engine-linux-x64.outputs.prebuilt-artifact }}
-      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+      engine-artifact: ${{ needs.engine-linux.outputs.prebuilt-artifact }}
+      web-artifact: ${{ needs.build-web.outputs.artifact-id }}
+      build-reference: ${{ needs.prepare.outputs.single == 'true' }}
 
-  platform-linux-arm64:
-    needs: [prepare, engine-linux-arm64, reference]
-    if: always() && needs.engine-linux-arm64.result == 'success' && needs.reference.result == 'success'
+  platform:
+    name: Platform (${{ matrix.target }})
+    needs: [prepare, build-web, engine-linux, engine]
+    if: needs.prepare.outputs.engine-matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.engine-matrix) }}
     uses: ./.github/workflows/release-platform.yml
-    permissions:
-      contents: write
-      packages: write
+    permissions: {contents: write, packages: write, actions: read}
     secrets: inherit
     with:
-      target: linux-arm64
-      os: linux
-      arch: arm64
-      runner: ubuntu-24.04-arm
+      target: ${{ matrix.target }}
+      os: ${{ matrix.os }}
+      arch: ${{ matrix.arch }}
+      runner: ${{ matrix.runner }}
       tag: '${{ needs.prepare.outputs.tag }}'
       publish: ${{ needs.prepare.outputs.publish == 'true' }}
-      engine-artifact: ${{ needs.engine-linux-arm64.outputs.prebuilt-artifact }}
-      reference-artifact: ${{ needs.reference.outputs.prebuilt-artifact }}
+      web-artifact: ${{ needs.build-web.outputs.artifact-id }}
 
-  # The only job that makes anything public. It runs after every platform and publishes only when every selected
-  # target qualified: then the per-commit images get the version, per-architecture and latest tags and the draft
-  # release is published. On any failure it stops before the first tag, so the draft stays a draft.
   gate:
     name: Gate and publish
-    needs: [prepare, reference, engine-mac-arm64, engine-mac-x64, engine-win-x64, engine-linux-x64, engine-linux-arm64, platform-mac-arm64, platform-mac-x64, platform-win-x64, platform-linux-x64, platform-linux-arm64]
-    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true'
+    needs: [prepare, cli, reference, engine-linux, engine, platform-linux, platform]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
+    permissions: {contents: write, packages: write}
     steps:
       - name: Check every selected target finished
-        env:
-          TARGETS: ${{ needs.prepare.outputs.targets }}
-          RESULTS: ${{ toJSON(needs) }}
+        env: {TARGETS: '${{ needs.prepare.outputs.targets }}', HAS_OTHER_ENGINES: "${{ needs.prepare.outputs.engine-matrix != '[]' }}", RESULTS: '${{ toJSON(needs) }}'}
         run: |
           ok=true
-          [ "$(jq -r '.reference.result' <<<"$RESULTS")" = success ] || { echo "::error::reference: $(jq -r '.reference.result' <<<"$RESULTS")"; ok=false; }
-          for t in $TARGETS; do
-            for job in engine-$t platform-$t; do
-              r=$(jq -r --arg j "$job" '.[$j].result' <<<"$RESULTS")
-              [ "$r" = success ] || { echo "::error::$job: $r"; ok=false; }
-            done
-          done
+          check() { local r; r=$(jq -r --arg j "$1" '.[$j].result' <<<"$RESULTS"); [ "$r" = success ] || { echo "::error::$1: $r"; ok=false; }; }
+          check cli; check engine-linux; check reference
+          case "$TARGETS" in *" linux-x64 "*) check platform-linux ;; esac
+          if [ "$HAS_OTHER_ENGINES" = true ]; then check engine; check platform; fi
           $ok
-      - name: Download the qualification evidence attached to the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'PancakeSlicer-*-qualification.zip' --dir evidence
-      - name: Check every selected target's qualification
-        env:
-          TARGETS: ${{ needs.prepare.outputs.targets }}
+      - name: Check qualification evidence
+        env: {GH_TOKEN: '${{ github.token }}', TARGETS: '${{ needs.prepare.outputs.targets }}'}
         run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'PancakeSlicer-*-qualification.zip' --dir evidence
           ok=true
           for t in $TARGETS; do
             zip=evidence/PancakeSlicer-$t-qualification.zip
@@ -372,11 +218,8 @@ jobs:
             [ "$(jq -r .ready <<<"$q")" = true ] && [ "$(jq -r .publication_main_sha <<<"$q")" = "$GITHUB_SHA" ] || { echo "::error::$t is not qualified for $GITHUB_SHA"; ok=false; }
           done
           $ok
-      - name: Tag the Docker images
-        env:
-          TARGETS: ${{ needs.prepare.outputs.targets }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Tag Docker images
+        env: {TARGETS: '${{ needs.prepare.outputs.targets }}', DOCKERHUB_USERNAME: '${{ secrets.DOCKERHUB_USERNAME }}', DOCKERHUB_TOKEN: '${{ secrets.DOCKERHUB_TOKEN }}'}
         run: |
           version="${TAG#v}" commit="sha-${GITHUB_SHA::10}"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
@@ -398,9 +241,8 @@ jobs:
             docker buildx imagetools create --tag "$repo:$version" --tag "$repo:latest" "${images[@]}"
           done
           docker buildx imagetools inspect "ghcr.io/$owner/pancakeslicer:$version"
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Publish release
+        env: {GH_TOKEN: '${{ github.token }}'}
         run: |
           id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .id")
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f body= -F draft=false -f make_latest=true --jq '.html_url'

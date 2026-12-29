@@ -6,6 +6,7 @@
 #include <array>
 #include <limits>
 #include <cmath>
+#include <cstring>
 #include <cassert>
 #include <cstdlib>
 #include <iterator>
@@ -55,7 +56,13 @@ namespace QuadricEdgeCollapse {
         {
             for (size_t i = 0; i < N; ++i) m[i] += n[i];
             return *this;
-        }    
+        }
+        SymMat operator+(const SymMat &n) const
+        {
+            SymMat r;
+            for (size_t i = 0; i < N; ++i) r.m[i] = m[i] + n.m[i];
+            return r;
+        }
     };
 
     using Vertices = std::vector<stl_vertex>;
@@ -193,6 +200,8 @@ void Slic3r::its_quadric_edge_collapse(
     e_infos_swap.reserve(max_triangle_count_for_one_vertex);
     std::vector<uint32_t> changed_triangle_indices;
     changed_triangle_indices.reserve(2 * max_triangle_count_for_one_vertex);
+    std::vector<std::pair<uint32_t, double>> spoke_errors;
+    spoke_errors.reserve(2 * max_triangle_count_for_one_vertex);
 
     uint32_t actual_triangle_count = its.indices.size();
     uint32_t count_triangle_to_reduce = actual_triangle_count - triangle_count;
@@ -299,12 +308,34 @@ void Slic3r::its_quadric_edge_collapse(
         its.vertices[vi0] = new_vertex0;
 
         mpq.remove(ti_2_mpqi[ti1]);
+        spoke_errors.clear();
+        auto edge_err_cached = [&](uint32_t a, uint32_t b) -> double {
+            if (a == vi0 || b == vi0) {
+                uint32_t other = (a == vi0) ? b : a;
+                for (const auto &kv : spoke_errors)
+                    if (kv.first == other)
+                        return kv.second;
+                SymMat qe = v_info0.q + v_infos[other].q;
+                double err = calculate_error(vi0, other, qe, its.vertices);
+                spoke_errors.emplace_back(other, err);
+                return err;
+            }
+            SymMat qe = v_infos[a].q + v_infos[b].q;
+            return calculate_error(a, b, qe, its.vertices);
+        };
         for (uint32_t ti : changed_triangle_indices) {
             size_t priority_queue_index = ti_2_mpqi[ti];
             TriangleInfo& t_info = t_infos[ti];
-            t_info.n = create_normal(its.indices[ti], its.vertices).cast<float>();
-            mpq[priority_queue_index] = calculate_error(ti, its.indices[ti], its.vertices, v_infos, t_info.min_index);
-            mpq.update(priority_queue_index);
+            const Triangle &t = its.indices[ti];
+            t_info.n = create_normal(t, its.vertices).cast<float>();
+            double e0 = edge_err_cached(t[0], t[1]);
+            double e1 = edge_err_cached(t[1], t[2]);
+            double e2 = edge_err_cached(t[2], t[0]);
+            unsigned char mi = (e0 < e1) ? ((e0 < e2) ? 0 : 2) : ((e1 < e2) ? 1 : 2);
+            double emin = (mi == 0) ? e0 : (mi == 1 ? e1 : e2);
+            t_info.min_index = mi;
+            mpq[priority_queue_index] = Error(static_cast<float>(emin), ti);
+            mpq.reposition(priority_queue_index);
         }
 
         TriangleInfo &t_info1 = t_infos[ti1];
@@ -333,22 +364,31 @@ Vec3d QuadricEdgeCollapse::create_normal(const Triangle &triangle,
 
 double QuadricEdgeCollapse::calculate_determinant(const SymMat &q)
 {
-    return q.det(0, 1, 2, 1, 4, 5, 2, 5, 7);
+    double c00 = q[4] * q[7] - q[5] * q[5];
+    double c01 = q[2] * q[5] - q[1] * q[7];
+    double c02 = q[1] * q[5] - q[2] * q[4];
+    return q[0] * c00 + q[1] * c01 + q[2] * c02;
 }
 
 Vec3d QuadricEdgeCollapse::calculate_vertex(double det, const SymMat &q) {
-    double det_1 = -1 / det;
-    double det_x = q.det(1, 2, 3, 4, 5, 6, 5, 7, 8);
-    double det_y = q.det(0, 2, 3, 1, 5, 6, 2, 7, 8);
-    double det_z = q.det(0, 1, 3, 1, 4, 6, 2, 5, 8);
-    return Vec3d(det_1 * det_x, -det_1 * det_y, det_1 * det_z);
+    double inv_det = -1.0 / det;
+    double c00 = q[4] * q[7] - q[5] * q[5];
+    double c01 = q[2] * q[5] - q[1] * q[7];
+    double c02 = q[1] * q[5] - q[2] * q[4];
+    double c11 = q[0] * q[7] - q[2] * q[2];
+    double c12 = q[1] * q[2] - q[0] * q[5];
+    double c22 = q[0] * q[4] - q[1] * q[1];
+    return Vec3d(
+        inv_det * (c00 * q[3] + c01 * q[6] + c02 * q[8]),
+        inv_det * (c01 * q[3] + c11 * q[6] + c12 * q[8]),
+        inv_det * (c02 * q[3] + c12 * q[6] + c22 * q[8]));
 }
 
 std::array<Vec3d,3> QuadricEdgeCollapse::create_vertices(uint32_t id_v1, uint32_t id_v2, const Vertices &vertices)
 {
     Vec3d v0 = vertices[id_v1].cast<double>();
     Vec3d v1 = vertices[id_v2].cast<double>();
-    Vec3d vm = (v0 + v1) / 2.;
+    Vec3d vm = (v0 + v1) * 0.5;
     return {v0, v1, vm};
 }
 
@@ -366,13 +406,24 @@ double QuadricEdgeCollapse::calculate_error(uint32_t        id_v1,
                                             const SymMat &  q,
                                             const Vertices &vertices)
 {
-    double det = calculate_determinant(q);
+    double c00 = q[4] * q[7] - q[5] * q[5];
+    double c01 = q[2] * q[5] - q[1] * q[7];
+    double c02 = q[1] * q[5] - q[2] * q[4];
+    double det = q[0] * c00 + q[1] * c01 + q[2] * c02;
     if (std::abs(det) < std::numeric_limits<double>::epsilon()) {
-        auto verts  = create_vertices(id_v1, id_v2, vertices);
-        auto errors = vertices_error(q, verts);
-        return *std::min_element(std::begin(errors), std::end(errors));
+        Vec3d v0 = vertices[id_v1].cast<double>();
+        Vec3d v1 = vertices[id_v2].cast<double>();
+        Vec3d vm = (v0 + v1) * 0.5;
+        return std::min({vertex_error(q, v0), vertex_error(q, v1), vertex_error(q, vm)});
     }
-    Vec3d vertex = calculate_vertex(det, q);
+    double inv_det = -1.0 / det;
+    double c11 = q[0] * q[7] - q[2] * q[2];
+    double c12 = q[1] * q[2] - q[0] * q[5];
+    double c22 = q[0] * q[4] - q[1] * q[1];
+    Vec3d vertex(
+        inv_det * (c00 * q[3] + c01 * q[6] + c02 * q[8]),
+        inv_det * (c01 * q[3] + c11 * q[6] + c12 * q[8]),
+        inv_det * (c02 * q[3] + c12 * q[6] + c22 * q[8]));
     return vertex_error(q, vertex);
 }
 
@@ -381,22 +432,37 @@ Vec3f QuadricEdgeCollapse::calculate_vertex(uint32_t          id_v1,
                                             const SymMat &        q,
                                             const Vertices &vertices)
 {
-    double det = calculate_determinant(q);
+    double c00 = q[4] * q[7] - q[5] * q[5];
+    double c01 = q[2] * q[5] - q[1] * q[7];
+    double c02 = q[1] * q[5] - q[2] * q[4];
+    double det = q[0] * c00 + q[1] * c01 + q[2] * c02;
     if (std::abs(det) < std::numeric_limits<double>::epsilon()) {
-        auto verts  = create_vertices(id_v1, id_v2, vertices);
-        auto errors = vertices_error(q, verts);
-        auto mit    = std::min_element(std::begin(errors), std::end(errors));
-        return verts[mit - std::begin(errors)].cast<float>();
+        Vec3d v0 = vertices[id_v1].cast<double>();
+        Vec3d v1 = vertices[id_v2].cast<double>();
+        Vec3d vm = (v0 + v1) * 0.5;
+        double e0 = vertex_error(q, v0);
+        double e1 = vertex_error(q, v1);
+        double em = vertex_error(q, vm);
+        if (e0 <= e1 && e0 <= em) return v0.cast<float>();
+        if (e1 <= em) return v1.cast<float>();
+        return vm.cast<float>();
     }
-    return calculate_vertex(det, q).cast<float>();
+    double inv_det = -1.0 / det;
+    double c11 = q[0] * q[7] - q[2] * q[2];
+    double c12 = q[1] * q[2] - q[0] * q[5];
+    double c22 = q[0] * q[4] - q[1] * q[1];
+    return Vec3d(
+        inv_det * (c00 * q[3] + c01 * q[6] + c02 * q[8]),
+        inv_det * (c01 * q[3] + c11 * q[6] + c12 * q[8]),
+        inv_det * (c02 * q[3] + c12 * q[6] + c22 * q[8])).cast<float>();
 }
 
 double QuadricEdgeCollapse::vertex_error(const SymMat &q, const Vec3d &vertex)
 {
-    const double &x = vertex.x(), &y = vertex.y(), &z = vertex.z();
-    return q[0] * x * x + 2 * q[1] * x * y + 2 * q[2] * x * z +
-           2 * q[3] * x + q[4] * y * y + 2 * q[5] * y * z +
-           2 * q[6] * y + q[7] * z * z + 2 * q[8] * z + q[9];
+    const double x = vertex.x(), y = vertex.y(), z = vertex.z();
+    return (q[0] * x + 2.0 * (q[1] * y + q[2] * z + q[3])) * x +
+           (q[4] * y + 2.0 * (q[5] * z + q[6])) * y +
+           (q[7] * z + 2.0 * q[8]) * z + q[9];
 }
 
 SymMat QuadricEdgeCollapse::create_quadric(const Triangle &t,
@@ -449,10 +515,9 @@ QuadricEdgeCollapse::init(const indexed_triangle_set &its, ThrowOnCancel& throw_
     uint32_t triangle_start = 0;
     for (VertexInfo &v_info : v_infos) {
         v_info.start = triangle_start;
-        triangle_start += v_info.count;
+        triangle_start += v_info.count > 0 ? v_info.count + 4 : 0;
         v_info.count = 0;
     }
-    assert(its.indices.size() * 3 == triangle_start);
 
     status_offset += status_set_offsets;
     throw_on_cancel();
@@ -469,13 +534,12 @@ QuadricEdgeCollapse::init(const indexed_triangle_set &its, ThrowOnCancel& throw_
                 throw_on_cancel();
                 status_fn(status_offset + (i * status_calc_errors) / its.indices.size());
             }
-            if (i % 1000000 == 0) throw_on_cancel();
         }
     });
 
     status_offset += status_calc_errors;
     
-    EdgeInfos e_infos(its.indices.size() * 3);
+    EdgeInfos e_infos(triangle_start);
     for (size_t i = 0; i < its.indices.size(); i++) {
         const Triangle &t = its.indices[i];       
         for (size_t j = 0; j < 3; ++j) {
@@ -556,28 +620,28 @@ bool QuadricEdgeCollapse::is_flipped(const Vec3f &               new_vertex,
                                      const EdgeInfos &           e_infos,
                                      const indexed_triangle_set &its)
 {
-    static const float thr_pos = 1.0f - std::numeric_limits<float>::epsilon();
-    static const float thr_neg = -thr_pos;
-    static const float dot_thr = 0.2f;
-    size_t v_info_end = v_info.start + v_info.count-2;
+    static constexpr float thr_sq = (1.0f - std::numeric_limits<float>::epsilon()) * (1.0f - std::numeric_limits<float>::epsilon());
+    static constexpr float dot_thr_sq = 0.2f * 0.2f;
+    size_t v_info_end = v_info.start + v_info.count - 2;
     for (size_t ei = v_info.start; ei < v_info_end; ++ei) {
         assert(ei < e_infos.size());
         const EdgeInfo &e_info = e_infos[ei];
         const Triangle &t      = its.indices[e_info.t_index];
         const Vec3f &normal = t_infos[e_info.t_index].n;
-        const Vec3f &vf     = its.vertices[t[(e_info.edge + 1) % 3]];
-        const Vec3f &vs     = its.vertices[t[(e_info.edge + 2) % 3]];
-
-        Vec3f d1 = vf - new_vertex;
-        d1.normalize();
-        Vec3f d2 = vs - new_vertex;
-        d2.normalize();
-
+        unsigned char e1 = e_info.edge == 2 ? 0 : e_info.edge + 1;
+        unsigned char e2 = e1 == 2 ? 0 : e1 + 1;
+        const Vec3f d1 = its.vertices[t[e1]] - new_vertex;
+        const Vec3f d2 = its.vertices[t[e2]] - new_vertex;
+        float l1_sq = d1.squaredNorm();
+        float l2_sq = d2.squaredNorm();
+        float prod_sq = l1_sq * l2_sq;
+        if (prod_sq <= 0.f) return true;
         float dot = d1.dot(d2);
-        if (dot > thr_pos || dot < thr_neg) return true;
+        if (dot * dot > thr_sq * prod_sq) return true;
         Vec3f n = d1.cross(d2);
-        n.normalize(); 
-        if(n.dot(normal) < dot_thr) return true;
+        float ndot = n.dot(normal);
+        if (ndot <= 0.f) return true;
+        if (ndot * ndot < dot_thr_sq * n.squaredNorm()) return true;
     }
     return false;
 }
@@ -594,8 +658,9 @@ bool QuadricEdgeCollapse::degenerate(uint32_t          vi,
         assert(ei < e_infos.size());
         const EdgeInfo &e_info = e_infos[ei];
         const Triangle &t = indices[e_info.t_index];
-        for (size_t i = 0; i < 3; ++i)
-            if (static_cast<uint32_t>(t[i]) == vi) return true;
+        unsigned char e1 = e_info.edge == 2 ? 0 : e_info.edge + 1;
+        unsigned char e2 = e1 == 2 ? 0 : e1 + 1;
+        if (static_cast<uint32_t>(t[e1]) == vi || static_cast<uint32_t>(t[e2]) == vi) return true;
     }
     return false;
 }
@@ -611,31 +676,18 @@ bool QuadricEdgeCollapse::create_no_volume(
     for (size_t ei0 = v_info0.start; ei0 < v_info0_end; ++ei0) {
         const EdgeInfo &e_info0 = e_infos[ei0];
         const Triangle &t0 = indices[e_info0.t_index];
-        size_t t0i = 0;
-        uint32_t t0vi0 = static_cast<uint32_t>(t0[t0i]);
-        if (t0vi0 == vi0) { 
-            ++t0i; 
-            t0vi0 = static_cast<uint32_t>(t0[t0i]);
-        }
-        ++t0i;
-        uint32_t t0vi1 = static_cast<uint32_t>(t0[t0i]);
-        if (t0vi1 == vi0) { 
-            ++t0i;
-            t0vi1 = static_cast<uint32_t>(t0[t0i]);
-        }
+        unsigned char a1 = e_info0.edge == 2 ? 0 : e_info0.edge + 1;
+        unsigned char a2 = a1 == 2 ? 0 : a1 + 1;
+        uint32_t t0vi0 = static_cast<uint32_t>(t0[a1]);
+        uint32_t t0vi1 = static_cast<uint32_t>(t0[a2]);
         for (size_t ei1 = v_info1.start; ei1 < v_info1_end; ++ei1) {
             const EdgeInfo &e_info1 = e_infos[ei1];
             const Triangle &t1 = indices[e_info1.t_index];
-            size_t t1i = 0;
-            for (; t1i < 3; ++t1i) if (static_cast<uint32_t>(t1[t1i]) == t0vi1) break;            
-            if (t1i >= 3) continue;
-            ++t1i;
-            if (t1i == 3) t1i = 0;
-            if (static_cast<uint32_t>(t1[t1i]) == vi1) { 
-                ++t1i; 
-                if (t1i == 3) t1i = 0;
-            }
-            if (static_cast<uint32_t>(t1[t1i]) == t0vi0) return true;
+            unsigned char b1 = e_info1.edge == 2 ? 0 : e_info1.edge + 1;
+            unsigned char b2 = b1 == 2 ? 0 : b1 + 1;
+            const uint32_t t1vi0 = static_cast<uint32_t>(t1[b1]), t1vi1 = static_cast<uint32_t>(t1[b2]);
+            if ((t1vi0 == t0vi1 && t1vi1 == t0vi0) || (t1vi0 == t0vi0 && t1vi1 == t0vi1))
+                return true;
         }
     }
     return false;
@@ -758,8 +810,8 @@ void QuadricEdgeCollapse::change_neighbors(EdgeInfos &     e_infos,
 
     for (uint32_t i = infos.size(); i > 0; --i) {
         const CopyEdgeInfo &c_info = infos[i - 1];
-        for (uint32_t ei = c_info.start + c_info.count - 1; ei >= c_info.start; --ei)
-            e_infos[ei + c_info.move] = e_infos[ei];
+        if (c_info.count > 0)
+            std::memmove(&e_infos[c_info.start + c_info.move], &e_infos[c_info.start], c_info.count * sizeof(EdgeInfo));
     }
 
     for (uint32_t ei_s = 0; ei_s < e_infos1.size(); ++ei_s) {

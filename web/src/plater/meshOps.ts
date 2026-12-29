@@ -1,7 +1,8 @@
 import { beginBusy } from '../state/busy';
 import * as THREE from 'three';
 import { responseError } from '../api/access';
-import { getState, logNotice, markStale, setState, toast, type PlateObject } from '../state/store';
+import { getState, logNotice, setState, toast, type PlateObject } from '../state/store';
+import { carryPaint } from './paint';
 import { undoable } from '../state/history';
 import { bakeStl, instanceBox, instanceMatrix, loadMesh } from './geometry';
 import { appendLibrary } from '../slice-input';
@@ -47,17 +48,19 @@ export async function meshJob(operation: string, fields: Record<string, string>,
 const run = async (o: PlateObject, operation: 'repair' | 'simplify', fields: Record<string, string> = {}) =>
   meshJob(operation, fields, [[await bakeStl({ ...o, rotX: 0, rotY: 0, scale: [1, 1, 1] }, new THREE.Matrix4()), 'mesh.stl']], o.name);
 
-function replace(o: PlateObject, file: File, geometry: THREE.BufferGeometry, name: string) {
+function replace(before: PlateObject, file: File, geometry: THREE.BufferGeometry, name: string) {
+  const o = getState().objects.find((x) => x.id === before.id);
+  if (!o || o.geometry !== before.geometry) throw new Error('The model changed while processing. Try again.');
   const c = new THREE.Vector3(...(geometry.userData.sourceCentre as [number, number, number] ?? [0, 0, 0]));
   geometry.computeBoundingBox();
-  const next = { ...o, geometry, source: file, simplification: undefined, paint: undefined };
+  const next = { ...o, geometry, source: file, simplification: undefined, paint: carryPaint(o, geometry, new THREE.Matrix4().makeTranslation(c.x, c.y, c.z)) };
   next.instances = o.instances.map((i) => {
     const was = geometry.boundingBox!.clone().applyMatrix4(instanceMatrix(o, i).multiply(new THREE.Matrix4().makeTranslation(c.x, c.y, c.z)));
     const now = instanceBox({ ...next, instances: [i] }, i);
     const d = was.getCenter(new THREE.Vector3()).sub(now.getCenter(new THREE.Vector3()));
     return { ...i, x: i.x + d.x, y: i.y + d.y };
   });
-  undoable(name, () => setState((st) => ({ objects: st.objects.map((x) => (x.id === o.id ? next : x)), job: markStale(st.job) })));
+  undoable(name, () => setState((st) => ({ objects: st.objects.map((x) => (x.id === o.id ? next : x)) })));
 }
 
 export async function fixModel(objectId: number) {

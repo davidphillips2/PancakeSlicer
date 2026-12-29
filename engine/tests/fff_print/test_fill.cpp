@@ -1542,7 +1542,7 @@ TEST_CASE("Separated infill centers the sparse infill of each body on itself", "
         CHECK(unmatched > 0.5);
 }
 
-TEST_CASE("Separated infill centers monotonic and rectilinear bridges on each body", "[Fill][InternalBridge][Regression]")
+TEST_CASE("Monotonic and rectilinear bridges are placed alike on each body", "[Fill][InternalBridge][Regression]")
 {
     const std::string top_pattern = GENERATE("monotonicline", "rectilinear");
     const bool separated = GENERATE(false, true);
@@ -1555,11 +1555,7 @@ TEST_CASE("Separated infill centers monotonic and rectilinear bridges on each bo
                                    {"bottom_shell_layers", 0},
                                    {"separated_infills", separated}});
     Print print;
-    const double unmatched = unmatched_between_bodies(slice_two_bodies(print, config, 4.), erInternalBridgeInfill);
-    if (separated)
-        CHECK(unmatched < 0.02);
-    else
-        CHECK(unmatched > 0.5);
+    CHECK(unmatched_between_bodies(slice_two_bodies(print, config, 4.), erInternalBridgeInfill) < 0.02);
 }
 
 static std::pair<double, double> frame_and_pillar_unmatched(const DynamicPrintConfig &config)

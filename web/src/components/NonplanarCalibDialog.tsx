@@ -1,6 +1,6 @@
 import { Dropdown } from './Dropdown';
 import { Fragment, useEffect, useState } from 'react';
-import { effectiveConfig, getState, markStale, presetEdits, setOption, setState, toast, useStore } from '../state/store';
+import { effectiveConfig, getState, presetEdits, setOption, setState, toast, useStore } from '../state/store';
 import type { ConfigValue } from '../api/types';
 import { undoable } from '../state/history';
 import { headLabel, loadHead, loadHeadIndex, loadHeadJson, saveUserHead, slopeMap, type Head, type HeadBox } from '../heads';
@@ -91,7 +91,7 @@ const list = (v: ConfigValue | undefined) => (Array.isArray(v) ? v : String(v ??
 const fmt = (x: number) => String(Math.round(x * 1000) / 1000);
 
 function writeProcess(name: string, keys: Record<string, ConfigValue>) {
-  undoable(name, () => setState((s) => ({ dirty: { ...s.dirty, process: { ...presetEdits(s, 'process'), ...keys } }, job: markStale(s.job) })));
+  undoable(name, () => setState((s) => ({ dirty: { ...s.dirty, process: { ...presetEdits(s, 'process'), ...keys } } })));
 }
 
 const memo = { page: 0, lastClean: Math.floor(STEPS.length / 2), tilt: TILT_SLOPES.map(() => Math.floor(TILT_MULTIPLIERS.length / 2)), speed: TOP_SPEEDS.length - 1, fan: 0, verifyHead: '', tiltCurve: null as number[] | null };

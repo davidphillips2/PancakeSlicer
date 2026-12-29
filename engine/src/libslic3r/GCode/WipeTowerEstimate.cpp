@@ -4,7 +4,7 @@
 #include "WipeTower.hpp"
 #include "WipeTower2.hpp"
 #include "../Config.hpp"
-#include "../PrintConfig.hpp"
+#include "../DynamicPrintConfig.hpp"
 #include "../libslic3r.h"
 
 #include <algorithm>

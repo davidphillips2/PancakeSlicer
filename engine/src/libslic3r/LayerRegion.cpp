@@ -1,3 +1,4 @@
+#include "Format/NativeStep.hpp"
 #include "Flow.hpp"
 #include "Config.hpp"
 #include "ExPolygon.hpp"
@@ -9,7 +10,7 @@
 #include "Geometry.hpp"
 #include "Line.hpp"
 #include "PerimeterGenerator.hpp"
-#include "Nonplanar/OneShotField.hpp"
+#include "Nonplanar/OneShotState.hpp"
 #include "GCode/ClearanceRepair.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
@@ -48,6 +49,8 @@
 #include "MultiMaterialSegmentation.hpp"
 #include "SurfaceCollection.hpp"
 #include "WaveOverhangs/WaveOverhangs.hpp"
+#include <exception>
+#include <oneapi/tbb/parallel_for.h>
 
 namespace Slic3r {
 
@@ -58,7 +61,6 @@ public:
         int                   facet_id;
         const NonplanarFacet *facet;
         bool operator<(const Ref &rhs) const { return si < rhs.si || (si == rhs.si && facet_id < rhs.facet_id); }
-        bool operator==(const Ref &rhs) const { return si == rhs.si && facet_id == rhs.facet_id; }
     };
     explicit NonplanarProjectionIndex(const NonplanarSurfaces &surfaces)
     {
@@ -75,18 +77,17 @@ public:
             }
     }
 
-    std::vector<Ref> query(double xmin, double ymin, double xmax, double ymax) const
+    template<class Fn> void visit_near(double xmin, double ymin, double xmax, double ymax, Fn &&fn) const
     {
-        std::vector<Ref> refs;
         for (int ix = cell(xmin); ix <= cell(xmax); ++ix)
-            for (int iy = cell(ymin); iy <= cell(ymax); ++iy) {
-                const auto it = m_cells.find(key(ix, iy));
-                if (it != m_cells.end())
-                    refs.insert(refs.end(), it->second.begin(), it->second.end());
-            }
-        std::sort(refs.begin(), refs.end());
-        refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
-        return refs;
+            for (int iy = cell(ymin); iy <= cell(ymax); ++iy)
+                if (const auto it = m_cells.find(key(ix, iy)); it != m_cells.end())
+                    for (const Ref &ref : it->second) {
+                        const auto &v = ref.facet->vertex;
+                        if (std::min({ v[0].x, v[1].x, v[2].x }) <= xmax && std::max({ v[0].x, v[1].x, v[2].x }) >= xmin &&
+                            std::min({ v[0].y, v[1].y, v[2].y }) <= ymax && std::max({ v[0].y, v[1].y, v[2].y }) >= ymin)
+                            fn(ref);
+                    }
     }
 
 private:
@@ -216,6 +217,17 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         mark_nonplanar_provenance(entity, planar_template, this->layer()->id());
 }
 
+static bool has_fine_details(const ExPolygon &island, float line)
+{
+    const ExPolygons thin = opening_ex(diff_ex(ExPolygons{ island }, opening_ex(ExPolygons{ island }, line)), 0.13f * line);
+    return std::any_of(thin.begin(), thin.end(), [line](const ExPolygon &piece) { return piece.contour.length() > 8. * line; });
+}
+
+static bool is_enclosed(const ExPolygon &island, const ExPolygons &layer_outline)
+{
+    return diff_ex(offset_ex(island, float(scale_(0.05))), layer_outline).empty();
+}
+
 void LayerRegion::make_perimeters_generator(const SurfaceCollection &slices, const LayerRegionPtrs &compatible_regions, SurfaceCollection* fill_surfaces, ExPolygons* fill_no_overlap,
                                             const PrintRegionConfig *config_override, bool planar_neighbours)
 {
@@ -272,6 +284,8 @@ void LayerRegion::make_perimeters_generator(const SurfaceCollection &slices, con
         object_config.layer_height.value > 0.)
         g.top_width_scale = std::min(1., this->layer()->height / object_config.layer_height.value);
     g.ext_perimeter_flow    = this->flow(frExternalPerimeter);
+    if (g.layer_id == 0 && g.upper_slices != nullptr)
+        g.upper_ext_perimeter_flow = this->layer()->upper_layer->get_region(region_id)->flow(frExternalPerimeter);
     g.overhang_flow         = this->bridging_flow(frPerimeter, object_config.thick_bridges);
     g.solid_infill_flow     = this->flow(frSolidInfill);
 
@@ -281,9 +295,20 @@ void LayerRegion::make_perimeters_generator(const SurfaceCollection &slices, con
         g.lower_slices = &lower_slices;
     }
 
-    if (this->layer()->object()->config().wall_generator.value == PerimeterGeneratorType::Arachne && !spiral_mode)
+    const bool arachne = this->layer()->object()->config().wall_generator.value == PerimeterGeneratorType::Arachne && !spiral_mode;
+    SurfaceCollection bulk, details;
+    if (!arachne && !spiral_mode && planar_neighbours && (region_config.fine_detail_walls.value || this->layer()->regions().size() > 1))
+        for (const Surface &surface : slices.surfaces)
+            (has_fine_details(surface.expolygon, float(g.ext_perimeter_flow.scaled_spacing())) &&
+                     (region_config.fine_detail_walls.value || is_enclosed(surface.expolygon, this->layer()->lslices)) ? details : bulk).surfaces.push_back(surface);
+    if (arachne)
         g.process_arachne();
-    else
+    else if (!details.empty()) {
+        g.slices = &bulk;
+        g.process_classic();
+        g.slices = &details;
+        g.process_arachne();
+    } else
         g.process_classic();
 
     if (! g.out_wave_overhang_floor_polygons.empty())
@@ -1109,6 +1134,170 @@ void LayerRegion::simplify_entity_collection(ExtrusionEntityCollection* entity_c
     }
 }
 
+static void round_inner_wall_pass(ExtrusionPath &path, double min_turn, double max_turn, double max_shift, double min_edge,
+                                  const Point *prev_pt, const Point *next_pt)
+{
+    const Points3 &points = path.polyline.points;
+    const size_t   n      = points.size();
+    if (n < 2)
+        return;
+    const bool closed = n >= 4 && points.front() == points.back();
+    if (!closed && n < 3 && (prev_pt == nullptr || next_pt == nullptr))
+        return;
+
+    std::vector<double> turns(n, 0.);
+    auto turn_angle = [](const Point &p0, const Point &p1, const Point &p2) {
+        const Vec2d in  = (p1 - p0).cast<double>();
+        const Vec2d out = (p2 - p1).cast<double>();
+        if (in.squaredNorm() < 1. || out.squaredNorm() < 1.)
+            return 0.;
+        return std::atan2(cross2(in, out), in.dot(out));
+    };
+    for (size_t i = 1; i + 1 < n; ++i)
+        turns[i] = turn_angle(points[i - 1].to_point(), points[i].to_point(), points[i + 1].to_point());
+    if (closed) {
+        turns[0] = turn_angle(points[n - 2].to_point(), points[0].to_point(), points[1].to_point());
+        turns[n - 1] = turns[0];
+    } else {
+        if (prev_pt != nullptr)
+            turns[0] = turn_angle(*prev_pt, points[0].to_point(), points[1].to_point());
+        if (next_pt != nullptr)
+            turns[n - 1] = turn_angle(points[n - 2].to_point(), points[n - 1].to_point(), *next_pt);
+    }
+
+    Points3 rounded;
+    rounded.reserve(n * 2);
+    rounded.emplace_back(points.front());
+    bool changed = false;
+    for (size_t i = 1; i < n; ++i) {
+        const double before = turns[i - 1];
+        const double after  = turns[i];
+        const double ab     = std::abs(before);
+        const double aa     = std::abs(after);
+        const double lo     = std::min(ab, aa);
+        const double hi     = std::max(ab, aa);
+        if (before * after > 0. && lo > min_turn && hi < max_turn && hi <= 2.5 * lo) {
+            const Vec2d  a     = points[i - 1].to_point().cast<double>();
+            const Vec2d  edge  = points[i].to_point().cast<double>() - a;
+            const double len   = edge.norm();
+            const double bulge = 0.25 * (std::tan(0.25 * before) + std::tan(0.25 * after));
+            if (len > min_edge && std::abs(bulge) * len < max_shift) {
+                const Vec2d middle = a + 0.5 * edge + bulge * Vec2d(edge.y(), -edge.x());
+                rounded.emplace_back(coord_t(std::llround(middle.x())), coord_t(std::llround(middle.y())), (points[i - 1].z() + points[i].z()) / 2);
+                changed = true;
+            }
+        }
+        rounded.emplace_back(points[i]);
+    }
+    if (changed)
+        path.polyline.points = std::move(rounded);
+}
+
+static bool can_round_inner_wall(const ExtrusionPath &path)
+{
+    return path.role() == erPerimeter && !path.z_contoured && !path.nonplanar_source && !path.wave_overhang && !path.wave_overhang_perimeter;
+}
+
+static void round_inner_wall_path(ExtrusionPath &path, int inset_idx, const Point *prev_pt = nullptr, const Point *next_pt = nullptr)
+{
+    if (!can_round_inner_wall(path))
+        return;
+    constexpr double deg = PI / 180.;
+    if (inset_idx >= 2) {
+        round_inner_wall_pass(path, 5.5 * deg, 36. * deg, scale_(0.025), scale_(0.12), prev_pt, next_pt);
+        round_inner_wall_pass(path, 9.0 * deg, 24. * deg, scale_(0.015), scale_(0.12), prev_pt, next_pt);
+    } else {
+        round_inner_wall_pass(path, 5.5 * deg, 30. * deg, scale_(0.015), scale_(0.14), prev_pt, next_pt);
+    }
+}
+
+static void round_inner_wall_paths(ExtrusionPaths &paths, int inset_idx, bool is_loop)
+{
+    const size_t m = paths.size();
+    if (m == 0)
+        return;
+    if (m == 1) {
+        round_inner_wall_path(paths[0], inset_idx);
+        return;
+    }
+    std::vector<Point> prev_pts(m), next_pts(m);
+    std::vector<bool>  has_prev(m, false), has_next(m, false);
+    for (size_t i = 0; i < m; ++i) {
+        if (!can_round_inner_wall(paths[i]) || paths[i].polyline.points.size() < 2)
+            continue;
+        if (i > 0 || is_loop) {
+            const ExtrusionPath &prev = paths[i > 0 ? i - 1 : m - 1];
+            if (can_round_inner_wall(prev) && prev.polyline.points.size() >= 2 &&
+                prev.polyline.points.back().to_point() == paths[i].polyline.points.front().to_point()) {
+                prev_pts[i] = prev.polyline.points[prev.polyline.points.size() - 2].to_point();
+                has_prev[i] = true;
+            }
+        }
+        if (i + 1 < m || is_loop) {
+            const ExtrusionPath &next = paths[i + 1 < m ? i + 1 : 0];
+            if (can_round_inner_wall(next) && next.polyline.points.size() >= 2 &&
+                next.polyline.points.front().to_point() == paths[i].polyline.points.back().to_point()) {
+                next_pts[i] = next.polyline.points[1].to_point();
+                has_next[i] = true;
+            }
+        }
+    }
+    for (size_t i = 0; i < m; ++i)
+        round_inner_wall_path(paths[i], inset_idx, has_prev[i] ? &prev_pts[i] : nullptr, has_next[i] ? &next_pts[i] : nullptr);
+}
+
+static void fit_step_spans(Polyline3 &polyline, double tolerance)
+{
+    constexpr size_t max_segments = 48;
+    const Points3 &points = polyline.points;
+    if (points.size() <= max_segments + 1) {
+        polyline.simplify_by_fitting_arc(tolerance);
+        return;
+    }
+    Polyline3 fitted;
+    const size_t segments = points.size() - 1;
+    const size_t chunks = (segments + max_segments - 1) / max_segments;
+    for (size_t i = 0; i < chunks; ++i) {
+        Polyline3 span;
+        span.points.assign(points.begin() + i * segments / chunks, points.begin() + (i + 1) * segments / chunks + 1);
+        span.simplify_by_fitting_arc(tolerance);
+        fitted.append(span);
+    }
+    polyline = std::move(fitted);
+}
+
+static void fit_layer_path(ExtrusionPath &path, double resolution, const PrintObject *object)
+{
+    const size_t count = path.polyline.points.size();
+    if (count < 16 || path.z_contoured || path.nonplanar_source ||
+        (path.role() != erPerimeter && path.role() != erSolidInfill) || !NativeStep::find(object)) {
+        path.simplify_by_fitting_arc(path.role() == erInternalInfill ? SCALED_SPARSE_INFILL_RESOLUTION : resolution);
+        return;
+    }
+    if (path.role() != erPerimeter || count > 1024) {
+        fit_step_spans(path.polyline, resolution);
+        return;
+    }
+
+    struct Fit {
+        double tolerance;
+        Points3 input;
+        Polyline3 output;
+    };
+    static thread_local std::array<Fit, 8> cache{};
+    static thread_local size_t next = 0;
+    for (const auto &fit : cache) {
+        if (fit.tolerance == resolution && fit.input == path.polyline.points) {
+            path.polyline = fit.output;
+            return;
+        }
+    }
+    Points3 input = path.polyline.points;
+    fit_step_spans(path.polyline, resolution);
+    cache[next] = {resolution, std::move(input), path.polyline};
+    next = (next + 1) % cache.size();
+}
+
 void LayerRegion::simplify_path(ExtrusionPath* path)
 {
     const auto &print_config = this->layer()->object()->print()->config();
@@ -1118,12 +1307,11 @@ void LayerRegion::simplify_path(ExtrusionPath* path)
 
     if (enable_arc_fitting &&
         !spiral_mode) {
-        if (path->role() == erInternalInfill)
-            path->simplify_by_fitting_arc(SCALED_SPARSE_INFILL_RESOLUTION);
-        else
-            path->simplify_by_fitting_arc(scaled_resolution);
+        fit_layer_path(*path, scaled_resolution, this->layer()->object());
     } else {
         path->simplify(scaled_resolution);
+        if (!spiral_mode)
+            round_inner_wall_path(*path, path->inset_idx);
     }
 }
 
@@ -1137,14 +1325,13 @@ void LayerRegion::simplify_multi_path(ExtrusionMultiPath* multipath)
     for (size_t i = 0; i < multipath->paths.size(); ++i) {
         if (enable_arc_fitting &&
             !spiral_mode) {
-            if (multipath->paths[i].role() == erInternalInfill)
-                multipath->paths[i].simplify_by_fitting_arc(SCALED_SPARSE_INFILL_RESOLUTION);
-            else
-                multipath->paths[i].simplify_by_fitting_arc(scaled_resolution);
+            fit_layer_path(multipath->paths[i], scaled_resolution, this->layer()->object());
         } else {
             multipath->paths[i].simplify(scaled_resolution);
         }
     }
+    if (!enable_arc_fitting && !spiral_mode)
+        round_inner_wall_paths(multipath->paths, multipath->inset_idx, false);
 }
 
 void LayerRegion::simplify_loop(ExtrusionLoop* loop)
@@ -1154,17 +1341,21 @@ void LayerRegion::simplify_loop(ExtrusionLoop* loop)
     const bool enable_arc_fitting = print_config.enable_arc_fitting;
     const auto scaled_resolution = scaled<double>(print_config.resolution.value);
 
+    if (loop->role() == erExternalPerimeter && NativeStep::find(this->layer()->object())) {
+        for (ExtrusionPath &path : loop->paths)
+            path.simplify(std::min(scaled_resolution, scale_(0.0005)));
+        return;
+    }
     for (size_t i = 0; i < loop->paths.size(); ++i) {
         if (enable_arc_fitting &&
             !spiral_mode) {
-            if (loop->paths[i].role() == erInternalInfill)
-                loop->paths[i].simplify_by_fitting_arc(SCALED_SPARSE_INFILL_RESOLUTION);
-            else
-                loop->paths[i].simplify_by_fitting_arc(scaled_resolution);
+            fit_layer_path(loop->paths[i], scaled_resolution, this->layer()->object());
         } else {
             loop->paths[i].simplify(scaled_resolution);
         }
     }
+    if (!enable_arc_fitting && !spiral_mode)
+        round_inner_wall_paths(loop->paths, loop->inset_idx, true);
 }
 
 
@@ -1188,10 +1379,35 @@ void LayerRegion::project_nonplanar_extrusion(ExtrusionEntityCollection *collect
         output.entities.push_back(entity.get());
         entity.release();
     };
+    struct Projected { std::vector<ExtrusionPath> pieces; std::exception_ptr error; };
+    std::vector<const ExtrusionPath*> sources;
+    for (const ExtrusionEntity *entity : input.entities) {
+        if (auto *path = dynamic_cast<const ExtrusionPath*>(entity))
+            sources.push_back(path);
+        else if (auto *loop = dynamic_cast<const ExtrusionLoop*>(entity))
+            for (const ExtrusionPath &path : loop->paths) sources.push_back(&path);
+        else if (auto *multi = dynamic_cast<const ExtrusionMultiPath*>(entity))
+            for (const ExtrusionPath &path : multi->paths) sources.push_back(&path);
+    }
+    std::vector<Projected> projections(sources.size());
+    tbb::parallel_for(size_t(0), sources.size(), [&](size_t i) {
+        try {
+            projections[i].pieces = project_nonplanar_path(*sources[i], index);
+        } catch (...) {
+            projections[i].error = std::current_exception();
+        }
+    });
+    size_t next_projection = 0;
+    auto take_projection = [&projections, &next_projection]() {
+        Projected &projected = projections[next_projection ++];
+        if (projected.error)
+            std::rethrow_exception(projected.error);
+        return std::move(projected.pieces);
+    };
     for (ExtrusionEntity *&slot : input.entities) {
         std::unique_ptr<ExtrusionEntity> entity(std::exchange(slot, nullptr));
         if (auto *path = dynamic_cast<ExtrusionPath*>(entity.get())) {
-            auto pieces = project_nonplanar_path(*path, index);
+            auto pieces = take_projection();
             if (pieces.size() == 1) {
                 *path = std::move(pieces.front());
                 append(std::move(entity));
@@ -1201,8 +1417,8 @@ void LayerRegion::project_nonplanar_extrusion(ExtrusionEntityCollection *collect
         } else if (auto *loop = dynamic_cast<ExtrusionLoop*>(entity.get())) {
             ExtrusionPaths projected;
             bool split = false;
-            for (const ExtrusionPath &path : loop->paths) {
-                auto pieces = project_nonplanar_path(path, index);
+            for (size_t i = 0; i < loop->paths.size(); ++i) {
+                auto pieces = take_projection();
                 split |= pieces.size() != 1;
                 for (auto &piece : pieces) projected.emplace_back(std::move(piece));
             }
@@ -1215,8 +1431,8 @@ void LayerRegion::project_nonplanar_extrusion(ExtrusionEntityCollection *collect
         } else if (auto *multi = dynamic_cast<ExtrusionMultiPath*>(entity.get())) {
             ExtrusionPaths projected;
             bool split = false;
-            for (const ExtrusionPath &path : multi->paths) {
-                auto pieces = project_nonplanar_path(path, index);
+            for (size_t i = 0; i < multi->paths.size(); ++i) {
+                auto pieces = take_projection();
                 split |= pieces.size() != 1;
                 for (auto &piece : pieces) projected.emplace_back(std::move(piece));
             }
@@ -1280,6 +1496,9 @@ void LayerRegion::project_nonplanar_surfaces()
 static bool nonplanar_triangle_height(const NonplanarFacet &facet, double x, double y,
                                       double margin, double &z, double &distance2)
 {
+    if (x < double(facet.stats.min.x) - margin - 1e-6 || x > double(facet.stats.max.x) + margin + 1e-6 ||
+        y < double(facet.stats.min.y) - margin - 1e-6 || y > double(facet.stats.max.y) + margin + 1e-6)
+        return false;
     const auto &a = facet.vertex[0], &b = facet.vertex[1], &c = facet.vertex[2];
     const double bx = double(b.x) - a.x, by = double(b.y) - a.y;
     const double cx = double(c.x) - a.x, cy = double(c.y) - a.y;
@@ -1319,6 +1538,7 @@ std::vector<ExtrusionPath> LayerRegion::project_nonplanar_path(const ExtrusionPa
     if (source.source_surface_id < 0 || source.distance_to_top < 0)
         throw_nonplanar_internal(nonplanar_location(this->layer()->print_z, this->layer()->id()),
             "path " + std::to_string(source.source_path_id) + " without target surface or shell offset", this->layer()->object()->id().id);
+    NativeStep *step = NativeStep::find(this->layer()->object());
     const double offset = source.distance_to_top;
     const double margin = std::max(0.003, double(source.width) * 0.5 + 0.003);
     auto sample = [&](double x, double y, int &owner, int &facet_id, const NonplanarFacet *&facet, double &height) {
@@ -1326,20 +1546,22 @@ std::vector<ExtrusionPath> LayerRegion::project_nonplanar_path(const ExtrusionPa
         owner = -1;
         facet_id = -1;
         facet = nullptr;
-        for (const NonplanarProjectionIndex::Ref &candidate : index.query(x - margin, y - margin, x + margin, y + margin)) {
-            if (m_nonplanar_surfaces[candidate.si].stable_id != source.source_surface_id)
-                continue;
+        NonplanarProjectionIndex::Ref chosen {};
+        index.visit_near(x - margin - EPSILON, y - margin - EPSILON, x + margin + EPSILON, y + margin + EPSILON,
+            [&](const NonplanarProjectionIndex::Ref &candidate) {
+            if (m_nonplanar_surfaces[candidate.si].stable_id != source.source_surface_id || (best == 0. && !(candidate < chosen)))
+                return;
             double z = 0.0, d2 = 0.0;
-            if (!nonplanar_triangle_height(*candidate.facet, x, y, margin, z, d2)) continue;
-            if (d2 < best) {
+            if (!nonplanar_triangle_height(*candidate.facet, x, y, margin, z, d2)) return;
+            if (d2 < best || (d2 == best && candidate < chosen)) {
                 best = d2;
+                chosen = candidate;
                 owner = int(candidate.si);
                 facet_id = candidate.facet_id;
                 facet = candidate.facet;
                 height = z - offset;
-                if (d2 == 0.) break;
             }
-        }
+        });
     };
     auto sample_facet = [&](double x, double y, const NonplanarFacet *facet, double &height) {
         if (facet == nullptr)
@@ -1375,6 +1597,12 @@ std::vector<ExtrusionPath> LayerRegion::project_nonplanar_path(const ExtrusionPa
                     throw_nonplanar_internal(nonplanar_location(this->layer()->print_z, this->layer()->id()),
                         "no surface height at the boundary point X" + std::to_string(x) + " Y" + std::to_string(y), this->layer()->object()->id().id);
             }
+            if (step) {
+                Vec3d normal;
+                double z;
+                if (step->top_at(x, y, z, normal) && normal.z() > 0.05 && std::abs(z - offset - h) <= margin)
+                    h = z - offset;
+            }
             p.z() = coord_t(scale_(h));
         }
         return p;
@@ -1392,16 +1620,23 @@ std::vector<ExtrusionPath> LayerRegion::project_nonplanar_path(const ExtrusionPa
         current = blank;
     };
 
+    std::vector<double> ts;
+    ts.reserve(32);
     for (size_t i = 1; i < source.polyline.points.size(); ++i) {
         const Point3 &a = source.polyline.points[i-1], &b = source.polyline.points[i];
         if (a == b) continue;
         const double ax = unscale<double>(a.x()), ay = unscale<double>(a.y());
         const double dx = unscale<double>(b.x()-a.x()), dy = unscale<double>(b.y()-a.y());
-        const auto nearby = index.query(std::min(ax, ax + dx) - margin, std::min(ay, ay + dy) - margin,
-                                        std::max(ax, ax + dx) + margin, std::max(ay, ay + dy) + margin);
-        std::vector<double> ts{0.0, 1.0};
-        for (const NonplanarProjectionIndex::Ref &ref : nearby) {
+        const double seg_x0 = std::min(ax, ax + dx), seg_x1 = std::max(ax, ax + dx);
+        const double seg_y0 = std::min(ay, ay + dy), seg_y1 = std::max(ay, ay + dy);
+        ts.clear();
+        ts.push_back(0.0);
+        ts.push_back(1.0);
+        index.visit_near(seg_x0 - margin, seg_y0 - margin, seg_x1 + margin, seg_y1 + margin, [&](const NonplanarProjectionIndex::Ref &ref) {
                 const NonplanarFacet &f = *ref.facet;
+                if (double(f.stats.max.x) < seg_x0 - 1e-6 || double(f.stats.min.x) > seg_x1 + 1e-6 ||
+                    double(f.stats.max.y) < seg_y0 - 1e-6 || double(f.stats.min.y) > seg_y1 + 1e-6)
+                    return;
                 for (int e = 0; e < 3; ++e) {
                     const auto &v = f.vertex[e], &w = f.vertex[(e+1)%3];
                     const double ex = w.x-v.x, ey = w.y-v.y;
@@ -1413,7 +1648,7 @@ std::vector<ExtrusionPath> LayerRegion::project_nonplanar_path(const ExtrusionPa
                     if (t > 1e-8 && t < 1.0-1e-8 && u >= -1e-8 && u <= 1.0+1e-8)
                         ts.push_back(t);
                 }
-        }
+        });
         std::sort(ts.begin(), ts.end());
         ts.erase(std::unique(ts.begin(), ts.end(), [](double u, double v) { return std::abs(u-v) < 1e-7; }), ts.end());
         for (size_t j = 1; j < ts.size(); ++j) {

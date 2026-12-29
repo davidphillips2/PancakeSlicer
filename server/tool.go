@@ -41,10 +41,13 @@ func toolDump(c Config, args ...string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-func loadOptions(c Config) (*cachedResponse, error) {
-	b, err := toolDump(c, "--dump-options")
-	if err != nil {
-		return nil, fmt.Errorf("the engine cannot dump its options: %w", err)
+func loadOptions(c *Config) (*cachedResponse, error) {
+	b := c.Engine.Options
+	if b == nil {
+		var err error
+		if b, err = toolDump(*c, "--dump-options"); err != nil {
+			return nil, fmt.Errorf("the engine cannot dump its options: %w", err)
+		}
 	}
 	var dump struct {
 		Schema  string            `json:"schema"`
@@ -90,6 +93,7 @@ func loadOptions(c Config) (*cachedResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.Engine.Options = b
 	log.Printf("engine option dictionary: %d options", len(options))
 	return response, nil
 }

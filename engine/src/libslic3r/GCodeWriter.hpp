@@ -24,6 +24,8 @@
 namespace Slic3r {
 
 
+class GCodeG1Formatter;
+
 class GCodeWriter {
 public:
     GCodeConfig config;
@@ -44,6 +46,36 @@ public:
         m_last_jerk(0), m_max_jerk_x(0), m_max_jerk_y(0),
         m_last_bed_temperature(0), m_last_bed_temperature_reached(true)
         {}
+    GCodeWriter(const GCodeWriter &) = delete;
+    struct Motion
+    {
+        Vec3d            pos;
+        double           lifted;
+        double           to_lift;
+        LiftType         to_lift_type;
+        bool             position_clear;
+        bool             limit_next_travel_z;
+        double           speed;
+        double           jerk;
+        unsigned int     acceleration;
+        unsigned int     travel_acceleration;
+        int              extruder;
+        unsigned int     filament;
+        Extruder::Motion extrusion;
+        std::string      object_start;
+        std::string      object_end;
+        bool             operator==(const Motion &rhs) const
+        {
+            return pos == rhs.pos && lifted == rhs.lifted && to_lift == rhs.to_lift && (to_lift == 0. || to_lift_type == rhs.to_lift_type) &&
+                   position_clear == rhs.position_clear && limit_next_travel_z == rhs.limit_next_travel_z && speed == rhs.speed && jerk == rhs.jerk &&
+                   acceleration == rhs.acceleration && travel_acceleration == rhs.travel_acceleration && extruder == rhs.extruder &&
+                   filament == rhs.filament && extrusion == rhs.extrusion && object_start == rhs.object_start && object_end == rhs.object_end;
+        }
+    };
+    Motion motion() const;
+    void   set_motion(const Motion &motion);
+    void   copy_from(const GCodeWriter &other);
+
     Extruder* filament(size_t extruder_id) { assert(extruder_id < m_curr_filament_extruder.size()); return m_curr_filament_extruder[extruder_id]; }
     const Extruder* filament(size_t extruder_id) const { assert(extruder_id < m_curr_filament_extruder.size()); return m_curr_filament_extruder[extruder_id]; }
     Extruder* filament() { if (m_curr_extruder_id == -1) return nullptr; return m_curr_filament_extruder[m_curr_extruder_id]; }
@@ -79,6 +111,7 @@ public:
     std::string enable_power_loss_recovery(PowerLossRecoveryMode mode);
     bool        need_toolchange(unsigned int filament_id) const;
     std::string set_extruder(unsigned int filament_id);
+    bool        select_filament(unsigned int filament_id);
     void init_extruder(unsigned int filament_id);
     double get_extruder_retracted_length(const int filament_id);
     std::string toolchange_prefix() const;
@@ -99,6 +132,7 @@ public:
     std::string extrude_to_xyz(const Vec3d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false,
                                bool keep_tiny_e = true);
     void        set_speed(std::string &out, double F, const std::string &comment = std::string(), const std::string &cooling_marker = std::string());
+    char *extrude_to_xy(char *out, const Vec2d &point, double dE, bool force_no_extrusion);
     void        extrude_to_xy(std::string &out, const Vec2d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false);
     void        extrude_arc_to_xy(std::string &out, const Vec2d &point, const Vec2d &center_offset, double dE, const bool is_ccw, const std::string &comment = std::string(), bool force_no_extrusion = false);
     void        extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false,
@@ -111,6 +145,7 @@ public:
     std::string eager_lift(const LiftType type);
     std::string lazy_lift(LiftType lift_type = LiftType::NormalLift, bool spiral_vase = false);
     void        cancel_lazy_lift() { m_to_lift = 0.; m_lifted = 0.; }
+    void        set_prime_on_landing(bool prime) { m_prime_on_landing = prime; }
     std::string unlift();
     const Vec3d& get_position() const { return m_pos; }
     Vec3d&       get_position() { return m_pos; }
@@ -148,7 +183,7 @@ public:
 
     void set_axis_remap(int rx, int ry, int rz);
     void set_build_volume_max(const Vec3d &max);
-    bool has_axis_remap() const;
+    bool has_axis_remap() const { return m_emits_all_axes; }
 
     void set_kinematics(std::unique_ptr<MachineKinematics> kinematics);
     const MachineKinematics& kinematics() const { return *m_kinematics; }
@@ -194,10 +229,11 @@ protected:
 
     FirstLayerPointTest    m_first_layer_point_test;
     bool                   m_force_normal_lift = false;
+    bool                   m_prime_on_landing = false;
 
-    std::unique_ptr<MachineKinematics> m_kinematics;
+    std::shared_ptr<MachineKinematics> m_kinematics;
 
-    std::unique_ptr<ToolKinematics> m_tool_kinematics;
+    std::shared_ptr<ToolKinematics> m_tool_kinematics;
     Vec3d                           m_tool_axis { Vec3d::UnitZ() };
     JointPose                       m_joints;
     bool                            m_joints_valid = false;
@@ -217,12 +253,16 @@ protected:
     int             m_remap_y = 1;
     int             m_remap_z = 2;
     Vec3d           m_build_vol_max = Vec3d::Zero();
+    bool            m_emits_all_axes = false;
 
     Vec3d apply_axis_remap(const Vec3d &pos) const;
 
     size_t     m_cached_extruder_idx;
 
 private:
+    GCodeWriter &operator=(const GCodeWriter &) = default;
+
+    std::shared_ptr<Extruder::SharedMotion> m_own_shared;
     std::vector<Extruder> m_filament_extruders;
     bool            m_single_extruder_multi_material;
     std::vector<Extruder*> m_curr_filament_extruder;
@@ -259,6 +299,7 @@ private:
     std::string _spiral_travel_to_z(double z, const Vec2d &ij_offset, const std::string &comment);
     const Polygon *active_printable_area() const;
     bool spiral_lift_fits_printable_area(const Vec2d &center, double radius) const;
+    void format_extrude_to_xy(GCodeG1Formatter &w, const Vec2d &point, double dE, bool force_no_extrusion);
     std::string _retract(double length, double restart_extra, const std::string &comment);
     std::string set_acceleration_internal(Acceleration type, unsigned int acceleration);
 
@@ -266,6 +307,8 @@ private:
 
 class GCodeFormatter {
 public:
+    static constexpr const size_t   buflen = 256;
+
     GCodeFormatter() {
         this->buf_end = buf + buflen;
         this->ptr_err.ptr = this->buf;
@@ -290,31 +333,62 @@ public:
 
     void emit_axis(const char axis, const double v, size_t digits);
 
+    template<uint32_t Scale> void emit_fixed(const char axis, const double v) {
+        static_assert(Scale == 1000 || Scale == 100000);
+        char *p = this->ptr_err.ptr;
+        p[0] = ' ';
+        p[1] = axis;
+        p += 2;
+        const int64_t rounded = int64_t(std::round(v * double(Scale)));
+        if (rounded < 0)
+            *p++ = '-';
+        const uint64_t scaled = rounded < 0 ? uint64_t(0) - uint64_t(rounded) : uint64_t(rounded);
+        const uint64_t whole = scaled / Scale;
+        const uint32_t rest = uint32_t(scaled - whole * Scale);
+        if (whole > 0 || rest == 0)
+            p = write_whole(p, whole);
+        if (rest > 0) {
+            *p++ = '.';
+            const uint32_t last = rest % 100;
+            const uint32_t front = rest / 100;
+            if constexpr (Scale == 1000)
+                *p++ = char('0' + front);
+            else {
+                *p++ = char('0' + front / 100);
+                p = write_pair(p, front % 100);
+            }
+            p = write_pair(p, last);
+            while (p[-1] == '0')
+                --p;
+        }
+        this->ptr_err.ptr = p;
+    }
+
     void emit_xy(const Vec2d &point) {
-        this->emit_axis('X', point.x(), XYZF_EXPORT_DIGITS);
-        this->emit_axis('Y', point.y(), XYZF_EXPORT_DIGITS);
+        this->emit_fixed<1000>('X', point.x());
+        this->emit_fixed<1000>('Y', point.y());
     }
 
     void emit_xyz(const Vec3d &point) {
-        this->emit_axis('X', point.x(), XYZF_EXPORT_DIGITS);
-        this->emit_axis('Y', point.y(), XYZF_EXPORT_DIGITS);
+        this->emit_fixed<1000>('X', point.x());
+        this->emit_fixed<1000>('Y', point.y());
         this->emit_z(point.z());
     }
 
     void emit_z(const double z) {
-        this->emit_axis('Z', z, XYZF_EXPORT_DIGITS);
+        this->emit_fixed<1000>('Z', z);
     }
 
     void emit_e(double v) {
-        this->emit_axis('E', v, E_EXPORT_DIGITS);
+        this->emit_fixed<100000>('E', v);
     }
 
     void emit_f(double speed) {
-        this->emit_axis('F', speed, XYZF_EXPORT_DIGITS);
+        this->emit_fixed<1000>('F', speed);
     }
     void emit_ij(const Vec2d &point) {
-        this->emit_axis('I', point.x(), XYZF_EXPORT_DIGITS);
-        this->emit_axis('J', point.y(), XYZF_EXPORT_DIGITS);
+        this->emit_fixed<1000>('I', point.x());
+        this->emit_fixed<1000>('J', point.y());
     }
 
     void emit_string(const std::string &s) {
@@ -340,8 +414,46 @@ public:
         out.append(this->buf, ptr_err.ptr - buf);
     }
 
+    char *finish() {
+        *ptr_err.ptr ++ = '\n';
+        return ptr_err.ptr;
+    }
+
 protected:
-    static constexpr const size_t   buflen = 256;
+    static constexpr char digit_pairs[201] =
+        "00010203040506070809"
+        "10111213141516171819"
+        "20212223242526272829"
+        "30313233343536373839"
+        "40414243444546474849"
+        "50515253545556575859"
+        "60616263646566676869"
+        "70717273747576777879"
+        "80818283848586878889"
+        "90919293949596979899";
+
+    static char *write_pair(char *p, uint32_t pair) {
+        std::memcpy(p, digit_pairs + 2 * pair, 2);
+        return p + 2;
+    }
+
+    static char *write_large(char *p, uint64_t value);
+
+    static char *write_whole(char *p, uint64_t value) {
+        if (value >= 10000)
+            return write_large(p, value);
+        const uint32_t v = uint32_t(value);
+        if (v < 10) {
+            *p++ = char('0' + v);
+            return p;
+        }
+        if (v >= 1000)
+            p = write_pair(p, v / 100);
+        else if (v >= 100)
+            *p++ = char('0' + v / 100);
+        return write_pair(p, v % 100);
+    }
+
     char                            buf[buflen];
     char* buf_end;
     std::to_chars_result            ptr_err;
@@ -355,6 +467,15 @@ public:
         this->buf_end = buf + buflen;
         this->ptr_err.ptr = this->buf + 2;
     }
+
+    explicit GCodeG1Formatter(char *out) {
+        out[0] = 'G';
+        out[1] = '1';
+        this->buf_end = out + buflen;
+        this->ptr_err.ptr = out + 2;
+    }
+
+    void emit_xye(const Vec2d &point, double e);
 
     GCodeG1Formatter(const GCodeG1Formatter&) = delete;
     GCodeG1Formatter& operator=(const GCodeG1Formatter&) = delete;

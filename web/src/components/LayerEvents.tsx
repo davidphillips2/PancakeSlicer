@@ -68,12 +68,12 @@ export function EventMenu({ anchor, z, layer, onClose, onJump }: { anchor: DOMRe
     if (here[0].type === 'change' && slots > 1) items.push(...changeItems);
     items.push({ label: `Delete ${eventLabel(here[0]).replace(/ \d+$/, '')}`, action: del });
   } else {
-    if (slots === 1) items.push({ label: 'Add Color Change', action: () => put({ z, type: 'colour' }) });
-    items.push({ label: 'Add Pause', action: () => put({ z, type: 'pause' }) },
+    if (slots === 1) items.push({ label: 'Change color before this layer', action: () => put({ z, type: 'colour' }) });
+    items.push({ label: 'Pause before this layer', action: () => put({ z, type: 'pause' }) },
       { label: 'Add Custom G-code', keepOpen: true, action: () => setCustom('') });
     if (template.trim()) items.push({ label: 'Add Custom Template', action: () => put({ z, type: 'template' }) });
     if (onJump) items.push({ label: 'Jump to layer', action: onJump });
-    if (slots > 1) items.push({ label: 'Change Filament', header: true }, ...changeItems);
+    if (slots > 1) items.push({ label: 'Change filament before this layer', header: true }, ...changeItems);
   }
   return <ActionMenu label={`Layer ${layer + 1}`} at={{ x: anchor.left, y: anchor.top }} items={items} onClose={onClose}
     returnFocus={document.querySelector<HTMLElement>('.ls-plus')} />;

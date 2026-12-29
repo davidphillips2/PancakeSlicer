@@ -7,6 +7,8 @@
 #include "Print.hpp"
 #include "libslic3r/GCode.hpp"
 #include "ToolOrdering.hpp"
+#include "../InsertPauses.hpp"
+#include "../WallStrips.hpp"
 #include "libslic3r/Nonplanar/ConformalBottom.hpp"
 #include "libslic3r/Nonplanar/ConformalShells.hpp"
 #include "Layer.hpp"
@@ -16,6 +18,8 @@
 #include "FilamentGroupUtils.hpp"
 #include "MultiNozzleUtils.hpp"
 #include "FilamentMixer.hpp"
+#include "ColourBands.hpp"
+#include "HiddenPurge.hpp"
 #include "LocalesUtils.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "Utils.hpp"
@@ -24,6 +28,8 @@
 #include "../BeltBrim.hpp"
 
 #include <boost/log/trivial.hpp>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include <initializer_list>
 #include <vector>
 #include <string>
@@ -643,6 +649,7 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     for (auto object : print.objects()) {
         const Layer* target_layer = nullptr;
         for(auto layer : object->layers()){
+            const LoadedLayer loaded(*layer, Layer::Slices);
             for(auto layerm : layer->regions()){
                 for(auto& expoly : layerm->raw_slices){
                     if (!offset_ex(expoly, -0.2 * scale_(print.config().initial_layer_line_width)).empty()) {
@@ -660,6 +667,7 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
         if(!target_layer)
             return tool_order;
 
+        const LoadedLayer loaded(*target_layer, Layer::Slices);
         for (auto layerm : target_layer->regions()) {
             int extruder_id = layerm->region().config().option("outer_wall_filament_id")->getInt();
 
@@ -707,6 +715,7 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     std::map<int, double> min_areas_per_extruder;
     const Layer* target_layer = nullptr;
     for(auto layer : object.layers()){
+        const LoadedLayer loaded(*layer, Layer::Slices);
         for(auto layerm : layer->regions()){
             for(auto& expoly : layerm->raw_slices){
                 if (!offset_ex(expoly, -0.2 * scale_(object.config().line_width)).empty()) {
@@ -724,6 +733,7 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     if(!target_layer)
         return tool_order;
 
+    const LoadedLayer loaded(*target_layer, Layer::Slices);
     for (auto layerm : target_layer->regions()) {
         int extruder_id = layerm->region().config().option("outer_wall_filament_id")->getInt();
         for (auto expoly : layerm->raw_slices) {
@@ -810,7 +820,21 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
     std::vector<int> firstLayerExtruders;
     firstLayerExtruders.clear();
 
-    for (auto layer : object.layers()) {
+    const auto                                layers   = object.layers();
+    const size_t                              at_once  = 2 * size_t(tbb::this_task_arena::max_concurrency());
+    std::vector<std::unique_ptr<LoadedLayer>> loaded;
+    const auto unload = [&loaded]() {
+        tbb::parallel_for(size_t(0), loaded.size(), [&loaded](size_t i) { loaded[i].reset(); });
+    };
+    for (size_t layer_index = 0; layer_index < layers.size(); ++layer_index) {
+        if (layer_index % at_once == 0) {
+            unload();
+            loaded.resize(std::min(at_once, layers.size() - layer_index));
+            tbb::parallel_for(size_t(0), loaded.size(), [&loaded, &layers, layer_index](size_t i) {
+                loaded[i] = std::make_unique<LoadedLayer>(*layers[layer_index + i]);
+            });
+        }
+        const Layer *layer = layers[layer_index];
         LayerTools &layer_tools = this->tools_for_layer(layer->print_z);
 
         m_object_all_layer_indices[&object].push_back(
@@ -849,6 +873,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
             }
 
             bool has_infill             = false;
+            bool has_wall_strips        = false;
             bool has_internal_solid     = false;
             bool has_top_solid_surface  = false;
             bool has_bottom_surface     = false;
@@ -862,6 +887,8 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
                     has_bottom_surface = true;
                 else if (is_solid_infill(role))
                     has_internal_solid = true;
+                else if (is_wall_strip(*fill))
+                    has_wall_strips = true;
                 else if (role != erNone)
                     has_infill = true;
 
@@ -881,10 +908,12 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
                         layer_tools.extruders.emplace_back(region.config().bottom_surface_filament_id);
 	                if (has_infill)
 	                    layer_tools.extruders.emplace_back(region.config().sparse_infill_filament_id);
-                } else if (has_internal_solid || has_top_solid_surface || has_bottom_surface || has_infill)
+	                if (has_wall_strips)
+	                    layer_tools.extruders.emplace_back(region.config().inner_wall_filament_id);
+                } else if (has_internal_solid || has_top_solid_surface || has_bottom_surface || has_infill || has_wall_strips)
             		layer_tools.extruders.emplace_back(extruder_override);
             }
-            if (has_internal_solid || has_top_solid_surface || has_bottom_surface || has_infill)
+            if (has_internal_solid || has_top_solid_surface || has_bottom_surface || has_infill || has_wall_strips)
                 layer_tools.has_object = true;
         }
 
@@ -935,6 +964,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         }
         layerCount++;
     }
+    unload();
 
     sort_remove_duplicates(firstLayerExtruders);
     const_cast<PrintObject&>(object).object_first_layer_wall_extruders = firstLayerExtruders;
@@ -2843,6 +2873,7 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume(bool reorder_first
 
     for (size_t i = 0; i < filament_sequences.size(); ++i)
         m_layer_tools[i].extruders = std::move(filament_sequences[i]);
+    keep_loaded_filament_first(*m_print, m_layer_tools);
 }
 void ToolOrdering::mark_skirt_layers(const PrintConfig &config, coordf_t max_layer_height)
 {
@@ -2880,6 +2911,10 @@ static CustomGCode::Info custom_gcode_per_print_z;
 void ToolOrdering::assign_custom_gcodes(const Print &print)
 {
 	assert(print.config().print_sequence == PrintSequence::ByLayer);
+
+    for (const PrintObject *object : print.objects())
+        if (object->config().pause_for_inserts.value)
+            pause_for_inserts(*this, *object);
 
     custom_gcode_per_print_z = print.model().get_curr_plate_custom_gcodes();
 	if (custom_gcode_per_print_z.gcodes.empty())
@@ -3003,7 +3038,7 @@ bool WipingExtrusions::is_overriddable(const ExtrusionEntityCollection& eec, con
     if (object.config().flush_into_objects)
         return true;
 
-    if (!object.config().flush_into_infill || eec.role() != erInternalInfill)
+    if (!object.config().flush_into_infill || eec.role() != erInternalInfill || (object.config().purge_inside_part && hidden_purge_enabled(*object.print())))
         return false;
 
     return true;
@@ -3032,6 +3067,23 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
     const LayerTools& lt = *m_layer_tools;
     const float min_infill_volume = 0.f;
 
+    const bool hidden = hidden_purge_enabled(print);
+    if (hidden) {
+        LayerTools              &start  = const_cast<LayerTools &>(layer_after_swap(print, lt, new_extruder));
+        WipingExtrusions        &wiping = start.wiping_extrusions();
+        std::vector<HiddenLines> chosen;
+        volume_to_wipe = hide_purge(print, start, old_extruder, new_extruder, volume_to_wipe, [&wiping](const HiddenLines &lines) {
+            return lines.infill == nullptr ? wiping.is_support_overridden(lines.object) : wiping.is_entity_overridden(lines.infill, lines.object, lines.copy);
+        }, chosen);
+        for (const HiddenLines &lines : chosen)
+            if (lines.infill == nullptr)
+                wiping.set_support_extruder_override(lines.object, lines.copy, new_extruder, lines.object->instances().size());
+            else
+                wiping.set_extruder_override(lines.infill, lines.object, lines.copy, new_extruder, lines.object->instances().size());
+        if (&start != &lt)
+            return volume_to_wipe;
+    }
+
     if (! this->something_overridable || volume_to_wipe <= 0. || print.config().filament_soluble.get_at(old_extruder) || print.config().filament_soluble.get_at(new_extruder))
         return std::max(0.f, volume_to_wipe);
     if (print.config().filament_is_support.get_at(old_extruder) || print.config().filament_is_support.get_at(new_extruder))
@@ -3056,6 +3108,8 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
         }
 
         const PrintObject* object = object_list[i];
+        if (hidden && object->config().purge_inside_part)
+            continue;
 
         const Layer* this_layer = object->get_layer_at_printz(lt.print_z, EPSILON);
         if (this_layer == nullptr)
@@ -3153,6 +3207,7 @@ void WipingExtrusions::ensure_perimeters_infills_order(const Print& print)
 {
 	if (! this->something_overridable)
 		return;
+    const bool hidden = hidden_purge_enabled(print);
 
     const LayerTools& lt = *m_layer_tools;
     unsigned int first_nonsoluble_extruder = first_nonsoluble_extruder_on_layer(print.config());
@@ -3160,7 +3215,7 @@ void WipingExtrusions::ensure_perimeters_infills_order(const Print& print)
 
     for (const PrintObject* object : print.objects()) {
         const Layer* this_layer = object->get_layer_at_printz(lt.print_z, EPSILON);
-        if (this_layer == nullptr)
+        if (this_layer == nullptr || (hidden && object->config().purge_inside_part))
         	continue;
         size_t num_of_copies = object->instances().size();
 

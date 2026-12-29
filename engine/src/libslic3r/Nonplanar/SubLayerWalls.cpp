@@ -18,6 +18,7 @@
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/VaseRibs.hpp"
 #include "libslic3r/libslic3r.h"
 
 #include <boost/log/trivial.hpp>
@@ -460,7 +461,7 @@ std::string split_sublayer_walls(PrintObject &object)
     object.set_sublayer_walls_active(false);
     const NonplanarMode mode = object.config().nonplanar_mode.value;
     if ((mode != NonplanarMode::Auto && mode != NonplanarMode::Off && !curved_tops_mode(mode)) ||
-        object.object_extruders().size() > 1)
+        object.object_extruders().size() > 1 || vase_ribs_enabled(object))
         return {};
     if (curved_tops_mode(mode) && !object.nonplanar_surfaces().empty() &&
         std::any_of(object.layers().begin(), object.layers().end(), [](const Layer *l) { return enabled(*l); }))

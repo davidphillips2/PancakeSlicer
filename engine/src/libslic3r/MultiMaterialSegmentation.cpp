@@ -1,4 +1,5 @@
 #include "MultiMaterialSegmentation.hpp"
+#include "format.hpp"
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
 #include "Config.hpp"

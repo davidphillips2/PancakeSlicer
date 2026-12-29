@@ -5,7 +5,6 @@
 	"from": "system",
 	"setting_id": "GP025",
 	"instantiation": "true",
-	"nonplanar_mode": "auto",
 	"description": "Compared with the default profile of a 0.2 mm nozzle, it has a smaller layer height, and results in almost invisible layer lines and higher printing quality, but shorter printing time.",
 	"bridge_speed": [
 		"50",

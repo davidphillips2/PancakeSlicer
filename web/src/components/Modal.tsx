@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Glyph } from './Glyph';
 import { Dialog } from 'radix-ui';
+import { ModalLayer } from './PageLayer';
 import './dialog.css';
 
 export type ModalSize = 's' | 'm' | 'l' | 'xl' | 'window';
@@ -32,7 +33,7 @@ export function Modal({ label, onClose, className = '', size = 'window', alert =
       onOpenAutoFocus={(e) => { e.preventDefault(); focusFirst(e.currentTarget as HTMLElement); }} onEscapeKeyDown={onEscapeKeyDown}
       onPointerDownOutside={(e) => { if (!backdropClose || inTopLayer(e)) e.preventDefault(); }} onFocusOutside={(e) => { if (inTopLayer(e)) e.preventDefault(); }}
       onCloseAutoFocus={(e) => { const back = returnFocus ? document.querySelector<HTMLElement>(returnFocus) : null; if (back) { e.preventDefault(); back.focus(); } }}
-      onKeyDown={(e) => e.stopPropagation()}><Counted />{children}</Dialog.Content></Dialog.Portal></Dialog.Root>;
+      onKeyDown={(e) => e.stopPropagation()}><Counted /><ModalLayer>{children}</ModalLayer></Dialog.Content></Dialog.Portal></Dialog.Root>;
 }
 export function ModalTitle({ title, onClose }: { title: ReactNode; onClose(): void }) {
   return <div className="modal-title"><Dialog.Title asChild><h2>{title}</h2></Dialog.Title><button type="button" className="modal-close" aria-label="Close" onClick={onClose}><Glyph name="close" size={14} /></button></div>;

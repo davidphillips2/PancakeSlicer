@@ -8,6 +8,7 @@
 #include "HeadEnvelope.hpp"
 #include "LayerField.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -101,7 +102,8 @@ struct BandOrderStats
     size_t bands = 0, groups = 0, cut_roads = 0;
 };
 
-void link_roads(ExtrusionEntitiesPtr &roads, const ExPolygons *area, double fill_reach = 0.);
+void link_roads(ExtrusionEntitiesPtr &roads, const ExPolygons *area, double fill_reach = 0.,
+                const std::function<double(const Vec2d &)> &surface = {});
 
 FieldOrder band_order_roads(std::vector<FieldRoad> &roads, size_t layers, double band, BandOrderStats *stats = nullptr,
                             const std::vector<std::pair<Vec3d, Vec3d>> *precede = nullptr,

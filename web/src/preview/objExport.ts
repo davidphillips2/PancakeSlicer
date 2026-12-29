@@ -12,8 +12,8 @@ export function exportToolpathsObj(name: string) {
   let lines: string[] = [], vtx = 0, segments = 0;
   for (let i = Math.max(1, from); i < to; i++) {
     if ((d.type[i] & 0x7f) !== MoveType.Extrude) continue;
-    const x0 = d.pos[(i - 1) * 4], y0 = d.pos[(i - 1) * 4 + 1], z0 = d.pos[(i - 1) * 4 + 2];
-    const x1 = d.pos[i * 4], y1 = d.pos[i * 4 + 1], z1 = d.pos[i * 4 + 2];
+    const x0 = d.pos[(i - 1) * 3], y0 = d.pos[(i - 1) * 3 + 1], z0 = d.pos[(i - 1) * 3 + 2];
+    const x1 = d.pos[i * 3], y1 = d.pos[i * 3 + 1], z1 = d.pos[i * 3 + 2];
     const len = Math.hypot(x1 - x0, y1 - y0);
     if (!(len > 1e-6)) continue;
     const hw = (d.width[i] || 0.4) / 2, h = d.height[i] || 0.2;

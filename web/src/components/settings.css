@@ -20,7 +20,7 @@
 :where(.orca-parity) .optgroup-head { display: flex; align-items: center; gap: var(--s-3); width: 100%; min-height: 40px; margin: 0; padding: 0 var(--space-section, var(--s-5)); border: 0; border-radius: 0; background: none; color: var(--text); font: var(--t-body); font-weight: 600; text-align: left; cursor: pointer; }
 :where(.orca-parity) .optgroup-head:hover { background: none; color: var(--text); }
 :where(.orca-parity) .optgroup-head:hover > svg { color: var(--ink-2); }
-:where(.orca-parity) .optgroup-head > svg { flex: none; color: var(--ink-3); transition: transform var(--dur-1) var(--ease); }
+:where(.orca-parity) .optgroup-head > svg { flex: none; color: var(--ink-3); }
 :where(.orca-parity) .optgroup-head[aria-expanded=false] > svg { transform: rotate(-90deg); }
 :where(.orca-parity) .optgroup-head > .optgroup-tag { margin-left: calc(-1 * var(--s-1)); color: var(--ink-3); font: 400 12px/16px var(--font-ui); }
 :where(.orca-parity) .optgroup-head.modified > span { color: var(--changed); }
@@ -66,11 +66,6 @@
 :where(.orca-parity) .opt-side { flex: none; color: var(--ink-3); font: var(--t-small); }
 :where(.orca-parity) .opt-undo { display: flex; align-items: center; justify-content: center; }
 :where(.orca-parity) .opt-undo .icon-btn { width: 20px; height: 20px; min-width: 0; min-height: 0; padding: 0; }
-:where(.orca-parity) .orca-switch { box-sizing: border-box; width: 32px; height: 18px; flex: none; display: flex; align-items: center; padding: 2px; border: 1px solid var(--border-control); border-radius: 9px; background: var(--sunken); cursor: pointer; }
-:where(.orca-parity) .orca-switch-thumb { display: block; width: 12px; height: 12px; border-radius: 50%; background: var(--ink-3); transition: transform var(--dur-1) var(--ease); }
-:where(.orca-parity) .orca-switch[data-state=checked] { background: var(--accent); border-color: var(--accent); }
-:where(.orca-parity) .orca-switch[data-state=checked] .orca-switch-thumb { transform: translateX(14px); background: var(--on-accent); }
-:where(.orca-parity) .orca-switch:disabled { cursor: default; opacity: .5; }
 
 :where(.orca-parity) .optgroup:not([data-collapsed]) + .optgroup { margin-top: 6px; }
 :where(.orca-parity) .optgroup:not([data-collapsed]):has(> :is(.optgroup-title, .optgroup-headrow) + *), :where(.orca-parity) .surface-settings { padding-bottom: var(--s-3); }
@@ -115,23 +110,18 @@
 :where(.orca-parity) .surface-settings { margin: 0; }
 :where(.orca-parity) .profile-fields { display: grid; }
 :where(.orca-parity) .profile-field { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-:where(.orca-parity) .profile-heading { padding: 6px 8px; background: var(--sunken); font-weight: 600; }
 :where(.orca-parity) .pk-slot { display: flex; align-items: center; gap: 6px; width: 100%; }
 :where(.orca-parity) .pk-slot .pk-trigger { flex: 1; }
 :where(.orca-parity) .sidebar .surface-settings { margin: 0; width: 100%; }
 :where(.orca-parity) .settings-load { padding: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 
 :where(.orca-parity) .process-section > .tab-preset-row { flex: none; border: 0; padding: 6px 8px; }
-:where(.orca-parity) .scope-tabs { display: flex; }
-:where(.orca-parity) .scope-tabs > button { flex: 1; }
 :where(.orca-parity) .pk-name, :where(.orca-parity) .pk-trigger .dropdown-value { color: var(--text); font-weight: 400; }
 
 
 :where(.orca-parity) .section-main { flex: none; margin: 0; padding: 8px; min-height: 34px; background: var(--section-header); color: var(--text); font: var(--t-title); }
 :where(.orca-parity) .section-sub { color: var(--label); font-size: 12px; font-weight: 600; line-height: 18px; }
 :where(.orca-parity) .process-section { display: flex; flex-direction: column; flex: 1; min-height: 150px; background: var(--panel); margin-top: 6px; border-top: 1px solid var(--line); }
-:where(.orca-parity) .process-scope { flex: none; display: flex; padding: 2px 8px 8px; flex-direction: column; gap: 8px; align-items: stretch; background: var(--surface); padding-top: 6px; flex-wrap: wrap; }
-:where(.orca-parity) .process-scope > [dir] { flex: 1; min-width: 140px; }
 
 :where(.orca-parity) .pk-trigger { font-size: 13px; }
 
@@ -143,9 +133,6 @@
 :where(.orca-parity) .modal > .settings-tab > .tab-preset-row { flex-direction: row; align-items: center; gap: var(--s-3); padding: var(--s-3) var(--s-5); border-bottom: 1px solid var(--line); }
 :where(.orca-parity) .modal > .settings-tab > .tab-preset-row > .profile-choice-row { flex: 0 1 420px; }
 :where(.orca-parity) .modal > .settings-tab > .tab-preset-row .preset-more { margin-left: 0; }
-:where(.orca-parity) .scope-target { display: flex; gap: 10px; align-items: center; }
-:where(.orca-parity) .scope-caption { color: var(--label); font-size: 13px; flex: none; }
-:where(.orca-parity) .scope-target > [dir] { flex: 1; min-width: 0; }
 
 :where(.orca-parity) .visibility-control { display: inline-flex; flex: none; align-items: center; }
 :where(.orca-parity) .detail-options { font: var(--t-body); }
@@ -184,6 +171,7 @@
 :where(.orca-parity) .source-glyph:hover { color: var(--accent-text); }
 
 :where(.orca-parity) .dynamic-badge { display: inline-block; margin-left: 0.3em; color: var(--accent-text); font-size: 0.9em; line-height: 1; vertical-align: baseline; }
+:where(.orca-parity) :is(.pf-item.is-on, .pk-option[aria-selected=true]) .dynamic-badge { color: inherit; }
 
 @media (pointer: coarse), (hover: none) {
   :where(.orca-parity) .label-tip { display: flex; align-items: center; min-height: 44px; }
@@ -205,7 +193,7 @@
 :where(.orca-parity) .sidebar .optgroup-aside .opt-field { flex: 1; }
 :where(.orca-parity) .sidebar .optgroup-aside .opt-undo { order: -1; margin-left: calc(-1 * (var(--opt-end, 20px) + var(--s-3))); }
 :where(.orca-parity) .sidebar .opt-field > .control-number { position: relative; grid-template-columns: minmax(0, 1fr) auto; column-gap: 0; }
-:where(.orca-parity) .sidebar .opt-field > .control-number::before { content: ''; position: absolute; inset: 0 0 auto; height: var(--field-h); box-sizing: border-box; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--selector-bg); pointer-events: none; transition: border-color var(--dur-1) var(--ease); }
+:where(.orca-parity) .sidebar .opt-field > .control-number::before { content: ''; position: absolute; inset: 0 0 auto; height: var(--field-h); box-sizing: border-box; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--selector-bg); pointer-events: none; }
 :where(.orca-parity) .sidebar .opt-field > .control-number:hover:not(:focus-within)::before { border-color: var(--ink-3); }
 :where(.orca-parity) .sidebar .opt-field > .control-number:focus-within::before { border-color: var(--ink); }
 :where(.orca-parity) .sidebar .opt-field > .control-number:has(> input:focus-visible)::before { outline: 2px solid var(--focus); outline-offset: -1px; }

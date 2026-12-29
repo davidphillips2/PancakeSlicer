@@ -21,19 +21,18 @@ import (
 )
 
 type blobStore struct {
-	root  string
-	limit int64
-	mu    sync.Mutex
+	root   string
+	limit  func() int64
+	mu     sync.Mutex
+	assets *workspaceStore
 }
 
 var blobDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-const blobCacheBytes = 8 << 30
-
 func (b *blobStore) path(sum string) string { return filepath.Join(b.root, sum[:2], sum) }
 
-func (b *blobStore) register(mux *http.ServeMux, maxUpload int64) {
-	mux.HandleFunc("PUT /api/blobs/{sha256}", func(w http.ResponseWriter, r *http.Request) { b.put(w, r, maxUpload) })
+func (b *blobStore) register(mux router, maxUpload func() int64) {
+	mux.HandleFunc("PUT /api/blobs/{sha256}", func(w http.ResponseWriter, r *http.Request) { b.put(w, r, maxUpload()) })
 	mux.HandleFunc("POST /api/blobs/missing", b.missing)
 }
 
@@ -59,7 +58,62 @@ func renameRetry(from, to string) error {
 	return err
 }
 
-func (b *blobStore) missing(w http.ResponseWriter, r *http.Request) {
+func fileDigest(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func linkOrCopy(from, to string) error {
+	if runtime.GOOS != "windows" && os.Chmod(from, 0400) == nil {
+		if err := os.Link(from, to); err == nil || errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+	}
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(filepath.Dir(to), ".copy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	_, err = io.Copy(out, in)
+	if err = errors.Join(err, out.Sync(), out.Close()); err != nil {
+		return err
+	}
+	return renameRetry(out.Name(), to)
+}
+
+func (b *blobStore) adopt(sum string) bool {
+	if b.assets == nil {
+		return false
+	}
+	path := b.assets.assetPath("sha256-" + sum)
+	if digest, err := fileDigest(path); err != nil || digest != sum {
+		return false
+	}
+	if err := os.MkdirAll(filepath.Dir(b.path(sum)), 0700); err != nil {
+		return false
+	}
+	if err := linkOrCopy(path, b.path(sum)); err != nil {
+		log.Printf("blob storage: %v", err)
+		return false
+	}
+	go b.evict()
+	return b.has(sum)
+}
+
+func missingDigests(w http.ResponseWriter, r *http.Request, has func(string) bool) {
 	var body struct {
 		SHA256 []string `json:"sha256"`
 	}
@@ -73,11 +127,15 @@ func (b *blobStore) missing(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "digests_must_lowercase_hex")
 			return
 		}
-		if !b.has(sum) {
+		if !has(sum) {
 			missing = append(missing, sum)
 		}
 	}
 	writeJSON(w, 200, map[string]any{"missing": missing})
+}
+
+func (b *blobStore) missing(w http.ResponseWriter, r *http.Request) {
+	missingDigests(w, r, func(sum string) bool { return b.has(sum) || b.adopt(sum) })
 }
 
 func (b *blobStore) put(w http.ResponseWriter, r *http.Request, maxUpload int64) {
@@ -171,7 +229,7 @@ func blobSaveFailure(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
-	sum, err := s.blobs.save(http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadSize), "")
+	sum, err := s.blobs.save(http.MaxBytesReader(w, r.Body, s.cfg.live().MaxUploadSize), "")
 	if err != nil {
 		blobSaveFailure(w, err)
 		return
@@ -222,16 +280,38 @@ func (b *blobStore) evict() {
 		}
 		return nil
 	})
-	if total <= b.limit {
+	limit := b.limit()
+	if total <= limit {
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].used.Before(entries[j].used) })
 	for _, e := range entries {
-		if total <= b.limit*4/5 {
+		if total <= limit*4/5 {
 			break
 		}
 		if os.Remove(e.path) == nil {
 			total -= e.size
 		}
 	}
+}
+
+func (b *blobStore) clear(grace time.Duration) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return filepath.WalkDir(b.root, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil || d.IsDir() || !blobDigest.MatchString(d.Name()) {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil || time.Since(info.ModTime()) < grace {
+			return nil
+		}
+		if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
 }

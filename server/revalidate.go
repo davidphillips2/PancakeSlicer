@@ -8,7 +8,10 @@ import (
 	"strings"
 )
 
-const privateRevalidate = "private, no-cache"
+const (
+	privateRevalidate = "private, no-cache"
+	privateImmutable  = "private, max-age=31536000, immutable"
+)
 
 func revalidate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,11 +39,16 @@ func (v *revalidateWriter) WriteHeader(status int) {
 	}
 	v.status = status
 	h := v.Header()
+	isJSON := status == http.StatusOK && (v.r.Method == http.MethodGet || v.r.Method == http.MethodHead) &&
+		strings.HasPrefix(h.Get("Content-Type"), "application/json")
 	if h.Get("Cache-Control") == "" {
-		h.Set("Cache-Control", "no-store")
+		if isJSON {
+			h.Set("Cache-Control", privateRevalidate)
+		} else {
+			h.Set("Cache-Control", "no-store")
+		}
 	}
-	if status == http.StatusOK && (v.r.Method == http.MethodGet || v.r.Method == http.MethodHead) &&
-		h.Get("Cache-Control") == privateRevalidate && h.Get("ETag") == "" && h.Get("Content-Encoding") == "" {
+	if isJSON && h.Get("Cache-Control") != "no-store" && h.Get("ETag") == "" && h.Get("Content-Encoding") == "" {
 		v.buffering = true
 		return
 	}
@@ -65,13 +73,11 @@ func (v *revalidateWriter) finish() {
 	tag := fmt.Sprintf(`W/"%x"`, sum[:16])
 	h := v.Header()
 	h.Set("ETag", tag)
-	for _, candidate := range strings.Split(v.r.Header.Get("If-None-Match"), ",") {
-		if c := strings.TrimSpace(candidate); c == "*" || strings.TrimPrefix(c, "W/") == strings.TrimPrefix(tag, "W/") {
-			h.Del("Content-Length")
-			h.Del("Content-Type")
-			v.ResponseWriter.WriteHeader(http.StatusNotModified)
-			return
-		}
+	if etagMatches(v.r, tag) {
+		h.Del("Content-Length")
+		h.Del("Content-Type")
+		v.ResponseWriter.WriteHeader(http.StatusNotModified)
+		return
 	}
 	v.ResponseWriter.WriteHeader(http.StatusOK)
 	v.ResponseWriter.Write(v.body.Bytes())

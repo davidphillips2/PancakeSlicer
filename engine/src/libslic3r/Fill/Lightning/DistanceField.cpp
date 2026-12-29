@@ -49,6 +49,126 @@ void export_distance_field_to_svg(const std::string &path, const Polygons &outli
 }
 #endif
 
+OutlineBlocks::OutlineBlocks(const Polygons &outlines) : m_empty(outlines.empty())
+{
+    for (const Polygon &contour : outlines)
+        this->add(contour);
+    this->finish();
+}
+
+void OutlineBlocks::add(const Polygon &contour)
+{
+    if (contour.size() <= 2)
+        return;
+    m_lines.reserve(m_lines.size() + contour.size());
+    Point prev = contour.points.back();
+    for (const Point &p2 : contour.points) {
+        m_lines.emplace_back(prev, p2);
+        prev = p2;
+    }
+}
+
+void OutlineBlocks::finish()
+{
+    for (size_t begin = 0; begin < m_lines.size(); begin += block_size) {
+        BoundingBox bbox;
+        for (size_t i = begin; i < std::min(begin + block_size, m_lines.size()); ++i) {
+            bbox.merge(m_lines[i].a);
+            bbox.merge(m_lines[i].b);
+        }
+        m_min_x.emplace_back(double(bbox.min.x()));
+        m_max_x.emplace_back(double(bbox.max.x()));
+        m_min_y.emplace_back(double(bbox.min.y()));
+        m_max_y.emplace_back(double(bbox.max.y()));
+    }
+}
+
+bool OutlineBlocks::contains_or_touches(const Point &point) const
+{
+    const double x = double(point.x()), y = double(point.y());
+    bool         inside = false;
+    for (size_t block = 0; block < m_min_x.size(); ++block) {
+        if (m_min_y[block] > y || m_max_y[block] < y || m_max_x[block] < x)
+            continue;
+        for (size_t i = block * block_size; i < std::min((block + 1) * block_size, m_lines.size()); ++i) {
+            const Point &a       = m_lines[i].a;
+            const Point &b       = m_lines[i].b;
+            const bool   a_below = a.y() < point.y();
+            const bool   b_below = b.y() < point.y();
+            if (b.y() == point.y() && (b.x() == point.x() || (a.y() == point.y() && (b.x() > point.x()) == (a.x() < point.x()))))
+                return true;
+            if (a_below == b_below || (a.x() < point.x() && b.x() <= point.x()))
+                continue;
+            if (a.x() >= point.x() && b.x() > point.x())
+                inside = !inside;
+            else {
+                const int64_t d = int64_t(a.x() - point.x()) * int64_t(b.y() - point.y()) - int64_t(b.x() - point.x()) * int64_t(a.y() - point.y());
+                if (d == 0)
+                    return true;
+                if ((d > 0) == (b.y() > a.y()))
+                    inside = !inside;
+            }
+        }
+    }
+    return inside;
+}
+
+double OutlineBlocks::nearest(const Point &point, Point &nearest_point, std::vector<double> &distances) const
+{
+    double d2 = std::numeric_limits<double>::max();
+    if (m_lines.empty())
+        return d2;
+
+    const size_t count = m_min_x.size();
+    distances.resize(count);
+    {
+        const double  x = double(point.x()), y = double(point.y());
+        const double *min_x = m_min_x.data(), *max_x = m_max_x.data(), *min_y = m_min_y.data(), *max_y = m_max_y.data();
+        double       *out = distances.data();
+        for (size_t block = 0; block < count; ++block) {
+            const double left = min_x[block] - x, right = x - max_x[block], below = min_y[block] - y, above = y - max_y[block];
+            double       dx = left > right ? left : right, dy = below > above ? below : above;
+            dx         = dx > 0. ? dx : 0.;
+            dy         = dy > 0. ? dy : 0.;
+            out[block] = dx * dx + dy * dy;
+        }
+    }
+
+    double limit = std::numeric_limits<double>::max();
+    auto   scan  = [this, &point, &nearest_point, &d2, &limit](const size_t block) {
+        bool closer = false;
+        for (size_t i = block * block_size; i < std::min((block + 1) * block_size, m_lines.size()); ++i) {
+            const Point  &a     = m_lines[i].a;
+            const Point  &b     = m_lines[i].b;
+            const coord_t min_x = std::min(a.x(), b.x());
+            const coord_t max_x = std::max(a.x(), b.x());
+            const coord_t min_y = std::min(a.y(), b.y());
+            const coord_t max_y = std::max(a.y(), b.y());
+            const double  dx    = point.x() < min_x ? double(min_x - point.x()) :
+                                  (point.x() > max_x ? double(point.x() - max_x) : 0.);
+            const double  dy    = point.y() < min_y ? double(min_y - point.y()) :
+                                  (point.y() > max_y ? double(point.y() - max_y) : 0.);
+            if (dx * dx + dy * dy < d2) {
+                Point closest_point;
+                if (const double d = line_alg::distance_to_squared(m_lines[i], point, &closest_point); d < d2) {
+                    d2            = d;
+                    nearest_point = closest_point;
+                    closer        = true;
+                }
+            }
+        }
+        if (closer)
+            limit = std::min(limit, Slic3r::sqr(std::sqrt(d2) * (1. + 1e-9) + 2.));
+    };
+
+    scan(std::min_element(distances.begin(), distances.end()) - distances.begin());
+    d2 = std::numeric_limits<double>::max();
+    for (size_t block = 0; block < count; ++block)
+        if (distances[block] <= limit)
+            scan(block);
+    return d2;
+}
+
 DistanceField::DistanceField(const coord_t& radius, const Polygons& current_outline, const BoundingBox& current_outlines_bbox, const Polygons& current_overhang) :
     m_cell_size(radius / radius_per_cell_size),
     m_supporting_radius(radius),
@@ -62,20 +182,18 @@ DistanceField::DistanceField(const coord_t& radius, const Polygons& current_outl
         const size_t unsupported_points_prev_size = m_unsupported_points.size();
         m_unsupported_points.resize(unsupported_points_prev_size + sampled_points.size());
 
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, sampled_points.size()), [&self = *this, &expoly = std::as_const(expoly), &sampled_points = std::as_const(sampled_points), &unsupported_points_prev_size = std::as_const(unsupported_points_prev_size)](const tbb::blocked_range<size_t> &range) -> void {
+        OutlineBlocks outline;
+        outline.add(expoly.contour);
+        for (const Polygon &hole : expoly.holes)
+            outline.add(hole);
+        outline.finish();
+
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, sampled_points.size()), [&self = *this, &outline = std::as_const(outline), &sampled_points = std::as_const(sampled_points), &unsupported_points_prev_size = std::as_const(unsupported_points_prev_size)](const tbb::blocked_range<size_t> &range) -> void {
+            std::vector<double> distances;
             for (size_t sp_idx = range.begin(); sp_idx < range.end(); ++sp_idx) {
                 const Point &sp = sampled_points[sp_idx];
-                double d2 = std::numeric_limits<double>::max();
-                for (size_t icontour = 0; icontour <= expoly.holes.size(); ++icontour) {
-                    const Polygon &contour = icontour == 0 ? expoly.contour : expoly.holes[icontour - 1];
-                    if (contour.size() > 2) {
-                        Point prev = contour.points.back();
-                        for (const Point &p2 : contour.points) {
-                            d2   = std::min(d2, Line::distance_to_squared(sp, prev, p2));
-                            prev = p2;
-                        }
-                    }
-                }
+                Point        nearest_point;
+                const double d2 = outline.nearest(sp, nearest_point, distances);
                 self.m_unsupported_points[unsupported_points_prev_size + sp_idx] = {sp, coord_t(std::sqrt(d2))};
             }
         });
@@ -113,12 +231,7 @@ void DistanceField::update(const Point& to_node, const Point& added_leaf)
     BoundingBox grid;
     {
         Point diagonal(m_supporting_radius, m_supporting_radius);
-        Point iextent(extent.cast<coord_t>());
         grid = BoundingBox(added_leaf - diagonal, added_leaf + diagonal);
-        grid.merge(to_node - iextent);
-        grid.merge(to_node + iextent);
-        grid.merge(added_leaf - iextent);
-        grid.merge(added_leaf + iextent);
 
         grid.min.x() = std::max(grid.min.x(), m_unsupported_points_bbox.min.x());
         grid.min.y() = std::max(grid.min.y(), m_unsupported_points_bbox.min.y());

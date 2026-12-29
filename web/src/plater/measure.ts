@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { currentUnits, lengthDigits } from '../units';
 import { centreOf, near } from './measureState';
 import type { Edge, Feature } from './measureState';
 export type { Feature } from './measureState';
@@ -11,8 +12,8 @@ export const fmt = (v: number) => v.toFixed(3);
 export function featureText(f: Feature | undefined): string {
   if (!f) return 'None';
   if (f.type === 'point') return f.label;
-  if (f.type === 'edge') return `Edge (Length: ${fmt(f.a.distanceTo(f.b))}mm)`;
-  if (f.type === 'circle') return `Circle (Diameter: ${fmt(2 * f.r)}mm)`;
+  if (f.type === 'edge') return `Edge (Length: ${lengthDigits(f.a.distanceTo(f.b), 3)}${currentUnits()})`;
+  if (f.type === 'circle') return `Circle (Diameter: ${lengthDigits(2 * f.r, 3)}${currentUnits()})`;
   return 'Plane';
 }
 
@@ -27,6 +28,7 @@ interface LocalPlane {
   normal: V;
   tris: number[];
   features: LocalFeature[];
+  loops: V[][];
   origin: V;
 }
 
@@ -48,7 +50,7 @@ function topology(g: THREE.BufferGeometry): Topology {
   return t;
 }
 
-function faceNormal(p: ArrayLike<number>, index: ArrayLike<number>, f: number, out: V): V {
+export function faceNormal(p: ArrayLike<number>, index: ArrayLike<number>, f: number, out: V): V {
   const a = 3 * index[3 * f], b = 3 * index[3 * f + 1], c = 3 * index[3 * f + 2];
   const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
   const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
@@ -160,6 +162,24 @@ function borderFeatures(border: V[], normal: V, toPlane: THREE.Quaternion, out: 
   for (const [a, b] of edges) out.push({ type: 'edge', a, b });
 }
 
+export function facesAround(g: THREE.BufferGeometry, seed: number, joins: (next: V, from: V, face: number) => boolean): number[] {
+  const t = topology(g), p = g.attributes.position.array, index = g.index!.array;
+  const seen = new Set([seed]), queue = [seed], from = new THREE.Vector3(), next = new THREE.Vector3();
+  for (const f of queue) {
+    faceNormal(p, index, f, from);
+    for (let j = 0; j < 3; j++) {
+      const h = neighbour(t, index, f, index[3 * f + j], index[3 * f + (j + 1) % 3]);
+      if (h >= 0 && !seen.has(h) && joins(faceNormal(p, index, h, next), from, h)) {
+        seen.add(h);
+        queue.push(h);
+      }
+    }
+  }
+  return queue;
+}
+
+export const flatOutlines = (g: THREE.BufferGeometry, tri: number): V[][] => planeOf(g, tri).loops;
+
 function planeOf(g: THREE.BufferGeometry, seed: number): LocalPlane {
   const t = topology(g);
   if (t.plane[seed] >= 0) return t.planes[t.plane[seed]];
@@ -194,7 +214,7 @@ function planeOf(g: THREE.BufferGeometry, seed: number): LocalPlane {
     }
   const vec = (v: number) => new THREE.Vector3(p[3 * v], p[3 * v + 1], p[3 * v + 2]);
   const toPlane = new THREE.Quaternion().setFromUnitVectors(normal, new THREE.Vector3(0, 0, 1));
-  const features: LocalFeature[] = [];
+  const features: LocalFeature[] = [], loops: V[][] = [];
   const origin = new THREE.Vector3();
   let count = 0;
   while (next.size) {
@@ -208,9 +228,10 @@ function planeOf(g: THREE.BufferGeometry, seed: number): LocalPlane {
     }
     loop.forEach((q) => origin.add(q));
     count += loop.length;
+    loops.push(loop);
     borderFeatures(loop, normal, toPlane, features);
   }
-  const plane = { normal, tris, features, origin: count ? origin.divideScalar(count) : vec(index[3 * seed]) };
+  const plane = { normal, tris, features, loops, origin: count ? origin.divideScalar(count) : vec(index[3 * seed]) };
   t.planes.push(plane);
   return plane;
 }
@@ -384,10 +405,10 @@ export function measureRows(m: Measurement): [label: string, value: string][] {
   const rows: [string, string][] = [];
   if (m.angle !== undefined) rows.push(['Angle', `${fmt(THREE.MathUtils.radToDeg(m.angle))}°`]);
   const strict = !!m.distanceStrict && (!m.distanceInfinite || Math.abs(m.distanceStrict.dist - m.distanceInfinite.dist) > EPSILON);
-  if (m.distanceInfinite) rows.push([strict ? 'Perpendicular distance' : 'Distance', `${fmt(m.distanceInfinite.dist)}mm`]);
-  if (strict) rows.push(['Direct distance', `${fmt(m.distanceStrict!.dist)}mm`]);
+  if (m.distanceInfinite) rows.push([strict ? 'Perpendicular distance' : 'Distance', `${lengthDigits(m.distanceInfinite.dist, 3)}${currentUnits()}`]);
+  if (strict) rows.push(['Direct distance', `${lengthDigits(m.distanceStrict!.dist, 3)}${currentUnits()}`]);
   if (m.distanceXyz && m.distanceXyz.length() > EPSILON)
-    rows.push(['Distance XYZ', `(${fmt(m.distanceXyz.x)}, ${fmt(m.distanceXyz.y)}, ${fmt(m.distanceXyz.z)})`]);
+    rows.push(['Distance XYZ', `(${lengthDigits(m.distanceXyz.x, 3)}, ${lengthDigits(m.distanceXyz.y, 3)}, ${lengthDigits(m.distanceXyz.z, 3)})`]);
   return rows;
 }
 

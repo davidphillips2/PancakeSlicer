@@ -5,6 +5,7 @@
 	"from": "system",
 	"setting_id": "FL8T7GqmzobiHQ4N",
 	"instantiation": "true",
+	"nonplanar_head": "qidi-q2",
 	"default_filament_profile": [
 		"QIDI PLA Rapido"
 	],

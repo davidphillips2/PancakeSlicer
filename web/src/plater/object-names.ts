@@ -8,3 +8,9 @@ export function objectLabels(objects: readonly { id: number; name: string }[]): 
   }
   return out;
 }
+export function copiesIn(name: string): number {
+  const text = name.replace(/\.[^.]+$/, '').replace(/\s*\(\d+\)$/, '').replace(/[\s_-]\d+mm$/i, '');
+  const m = /^(.*)[\s_\-.]x(\d\d?)$/i.exec(text) ?? /^(.*)[([](?:x\s?(\d\d?)|(\d\d?)\s?x)[)\]]$/i.exec(text) ?? /^()(\d\d?)x[\s_-]/i.exec(text);
+  const n = Number(m?.[2] ?? m?.[3] ?? 1);
+  return m && !/(^|[\s_-])m\d+$/i.test(m[1]) && n >= 1 && n <= 30 ? n : 1;
+}

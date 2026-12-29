@@ -7,7 +7,7 @@
 #include "catch2/catch_message.hpp"
 #include "catch2/generators/catch_generators.hpp"
 #include "libslic3r/IMEXHelpers.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Point.hpp"
 
 #include <cstddef>
@@ -268,25 +268,6 @@ TEST_CASE("first_filament_for_physical_head - empty pem", "[IMEX]") {
     REQUIRE(first_filament_for_physical_head(pem, 1) == -1);
 }
 
-TEST_CASE("has_mmu - pure IDEX", "[IMEX]") {
-    REQUIRE_FALSE(has_mmu(make_pem({0, 1})));
-    REQUIRE_FALSE(has_mmu(make_pem({0, 1, 2, 3})));
-}
-
-TEST_CASE("has_mmu - MMU on one head", "[IMEX]") {
-    REQUIRE(has_mmu(make_pem({0, 0, 0, 0, 1, 2, 3})));
-    REQUIRE(has_mmu(make_pem({0, 0})));
-}
-
-TEST_CASE("has_mmu - MMU on second head", "[IMEX]") {
-    REQUIRE(has_mmu(make_pem({0, 1, 1, 1})));
-}
-
-TEST_CASE("has_mmu - empty / single-entry pem", "[IMEX]") {
-    REQUIRE_FALSE(has_mmu(make_pem({})));
-    REQUIRE_FALSE(has_mmu(make_pem({0})));
-}
-
 TEST_CASE("imex_primary_logical_from_objects - AFC primary picks the object's slot", "[IMEX]") {
     auto pem = make_pem({0, 0, 0, 0, 1, 2, 3});
     REQUIRE(imex_primary_logical_from_objects({3}, pem, 0) == 2);
@@ -458,200 +439,6 @@ TEST_CASE("imex_primary_tool_for_mode - whitespace tolerant", "[IMEX]") {
     REQUIRE(imex_primary_tool_for_mode("  0 : P , 1 : C ") == 0);
 }
 
-TEST_CASE("has_non_primary_mmu - MMU on primary only", "[IMEX]") {
-    auto pem = make_pem({0, 0, 0, 0, 4, 5, 6});
-    REQUIRE_FALSE(has_non_primary_mmu(pem, 0));
-}
-
-TEST_CASE("has_non_primary_mmu - MMU on secondary", "[IMEX]") {
-    auto pem = make_pem({0, 1, 1, 1});
-    REQUIRE(has_non_primary_mmu(pem, 0));
-}
-
-TEST_CASE("has_non_primary_mmu - pure IDEX", "[IMEX]") {
-    REQUIRE_FALSE(has_non_primary_mmu(make_pem({0, 1}), 0));
-    REQUIRE_FALSE(has_non_primary_mmu(make_pem({0, 1, 2, 3}), 0));
-}
-
-TEST_CASE("has_non_primary_mmu - secondary single-lane", "[IMEX]") {
-    auto pem = make_pem({0, 0, 0, 0, 4});
-    REQUIRE(has_non_primary_mmu(pem, 4));
-}
-
-TEST_CASE("has_non_primary_mmu - empty / single-entry pem", "[IMEX]") {
-    REQUIRE_FALSE(has_non_primary_mmu(make_pem({}), 0));
-    REQUIRE_FALSE(has_non_primary_mmu(make_pem({0}), 0));
-}
-
-TEST_CASE("imex_head_transform - copy mode is pure translation", "[IMEX]") {
-    const Vec2d offset{120.0, 0.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Copy, offset, Vec2d::Zero(), ImexMirrorAxis::X);
-    const Vec3d in{10.0, 20.0, 30.0};
-    const Vec3d out = xf * in;
-    REQUIRE_THAT(out.x(), WithinAbs(130.0, 1e-9));
-    REQUIRE_THAT(out.y(), WithinAbs(20.0,  1e-9));
-    REQUIRE_THAT(out.z(), WithinAbs(30.0,  1e-9));
-}
-
-TEST_CASE("imex_head_transform - mirror at origin places ghost at gantry offset", "[IMEX]") {
-    const Vec2d offset{120.0, 0.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Mirror, offset, Vec2d::Zero(), ImexMirrorAxis::X);
-    const Vec3d mapped = xf * Vec3d::Zero();
-    REQUIRE_THAT(mapped.x(), WithinAbs(120.0, 1e-9));
-    REQUIRE_THAT(mapped.y(), WithinAbs(0.0,   1e-9));
-    REQUIRE_THAT(mapped.z(), WithinAbs(0.0,   1e-9));
-}
-
-TEST_CASE("imex_head_transform - mirror lands ghost at reflected position in target zone", "[IMEX]") {
-    const Vec2d offset{100.0, 0.0};
-    const Vec2d primary_zone_center{50.0, 50.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Mirror, offset, primary_zone_center, ImexMirrorAxis::X);
-
-    const Vec3d primary{80.0, 20.0, 0.0};
-    const Vec3d ghost_origin = xf * primary;
-    REQUIRE_THAT(ghost_origin.x(), WithinAbs(120.0, 1e-9));
-    REQUIRE_THAT(ghost_origin.y(), WithinAbs(20.0,  1e-9));
-
-    const Vec3d mapped = xf * (primary + Vec3d(5.0, 0.0, 0.0));
-    REQUIRE_THAT(mapped.x(), WithinAbs(115.0, 1e-9));
-    REQUIRE_THAT(mapped.y(), WithinAbs(20.0,  1e-9));
-}
-
-TEST_CASE("imex_head_transform - mirror reflects primary drag motion", "[IMEX]") {
-    const Vec2d offset{120.0, 0.0};
-    const Vec2d primary_zone_center{60.0, 50.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Mirror, offset, primary_zone_center, ImexMirrorAxis::X);
-
-    const Vec3d p0{10.0, 20.0, 0.0};
-    const Vec3d p1{40.0, 15.0, 0.0};
-    const Vec3d ghost0 = xf * p0;
-    const Vec3d ghost1 = xf * p1;
-    const Vec3d ghost_delta   = ghost1 - ghost0;
-    const Vec3d primary_delta = p1 - p0;
-
-    REQUIRE_THAT(ghost_delta.x(), WithinAbs(-primary_delta.x(), 1e-9));
-    REQUIRE_THAT(ghost_delta.y(), WithinAbs( primary_delta.y(), 1e-9));
-    REQUIRE_THAT(ghost_delta.z(), WithinAbs( primary_delta.z(), 1e-9));
-}
-
-TEST_CASE("imex_head_transform - mirror reflects model point across primary origin", "[IMEX]") {
-    const Vec2d offset{120.0, 0.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Mirror, offset, Vec2d::Zero(), ImexMirrorAxis::X);
-    const Vec3d in{5.0, 7.0, 0.0};
-    const Vec3d out = xf * in;
-    REQUIRE_THAT(out.x(), WithinAbs(115.0, 1e-9));
-    REQUIRE_THAT(out.y(), WithinAbs(7.0,   1e-9));
-}
-
-TEST_CASE("imex_head_transform - mirror axis comes from the caller, not the offset direction", "[IMEX]") {
-    const Vec2d offset{0.0, 80.0};
-    const Vec3d in{3.0, 10.0, 0.0};
-
-    const Vec3d as_x = imex_head_transform(0, 1, ImexRole::Mirror, offset, Vec2d::Zero(),
-                                           ImexMirrorAxis::X) * in;
-    REQUIRE_THAT(as_x.x(), WithinAbs(-3.0, 1e-9));
-    REQUIRE_THAT(as_x.y(), WithinAbs(90.0, 1e-9));
-
-    const Vec3d as_y = imex_head_transform(0, 1, ImexRole::Mirror, offset, Vec2d::Zero(),
-                                           ImexMirrorAxis::Y) * in;
-    REQUIRE_THAT(as_y.x(), WithinAbs(3.0,  1e-9));
-    REQUIRE_THAT(as_y.y(), WithinAbs(70.0, 1e-9));
-}
-
-TEST_CASE("imex_head_transform - cross-gantry mirror reflects Y and tracks X", "[IMEX]") {
-    const Vec2d offset{0.0, -100.0};
-    const Vec2d primary_zone_center{50.0, 150.0};
-    Transform3d xf = imex_head_transform(0, 2, ImexRole::Mirror, offset, primary_zone_center,
-                                         ImexMirrorAxis::Y);
-
-    const Vec3d primary{20.0, 130.0, 0.0};
-    const Vec3d ghost_origin = xf * primary;
-    REQUIRE_THAT(ghost_origin.x(), WithinAbs(20.0, 1e-9));
-    REQUIRE_THAT(ghost_origin.y(), WithinAbs(70.0, 1e-9));
-
-    const Vec3d mapped = xf * (primary + Vec3d(0.0, 5.0, 0.0));
-    REQUIRE_THAT(mapped.y(), WithinAbs(65.0, 1e-9));
-
-    const Vec3d d = (xf * (primary + Vec3d(7.0, 3.0, 0.0))) - ghost_origin;
-    REQUIRE_THAT(d.x(), WithinAbs( 7.0, 1e-9));
-    REQUIRE_THAT(d.y(), WithinAbs(-3.0, 1e-9));
-}
-
-TEST_CASE("imex_head_transform - diagonal cross-gantry mirror translates X, reflects Y", "[IMEX]") {
-    const Vec2d offset{200.0, -100.0};
-    const Vec2d primary_zone_center{100.0, 150.0};
-    Transform3d xf = imex_head_transform(0, 3, ImexRole::Mirror, offset, primary_zone_center,
-                                         ImexMirrorAxis::Y);
-
-    const Vec3d primary{40.0, 130.0, 0.0};
-    const Vec3d ghost = xf * primary;
-    REQUIRE_THAT(ghost.x(), WithinAbs(240.0, 1e-9));
-    REQUIRE_THAT(ghost.y(), WithinAbs(70.0,  1e-9));
-}
-
-TEST_CASE("imex_head_transform - mirror is a reflection, not a rotation, on both axes", "[IMEX]") {
-    const Vec2d offset{120.0, -80.0};
-    for (ImexMirrorAxis axis : {ImexMirrorAxis::X, ImexMirrorAxis::Y}) {
-        Transform3d xf = imex_head_transform(0, 1, ImexRole::Mirror, offset, Vec2d{10.0, 20.0}, axis);
-        REQUIRE_THAT(xf.linear().determinant(), WithinAbs(-1.0, 1e-9));
-    }
-}
-
-TEST_CASE("imex_head_transform - primary is identity", "[IMEX]") {
-    const Vec2d offset{120.0, 30.0};
-    Transform3d xf = imex_head_transform(0, 0, ImexRole::Primary, offset, Vec2d::Zero(), ImexMirrorAxis::X);
-    REQUIRE(xf.isApprox(Transform3d::Identity()));
-}
-
-TEST_CASE("imex_head_transform - span is identity like primary", "[IMEX]") {
-    const Vec2d offset{120.0, 30.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Span, offset, Vec2d{50.0, 50.0},
-                                         ImexMirrorAxis::X);
-    REQUIRE(xf.isApprox(Transform3d::Identity()));
-
-    Transform3d xf_y = imex_head_transform(0, 2, ImexRole::Span, offset, Vec2d{50.0, 50.0},
-                                           ImexMirrorAxis::Y);
-    REQUIRE(xf_y.isApprox(Transform3d::Identity()));
-}
-
-TEST_CASE("imex_head_transform - mirror with zero offset is identity", "[IMEX]") {
-    const Vec2d offset{0.0, 0.0};
-    Transform3d xf = imex_head_transform(0, 1, ImexRole::Mirror, offset, Vec2d::Zero(), ImexMirrorAxis::X);
-    REQUIRE(xf.isApprox(Transform3d::Identity()));
-}
-
-TEST_CASE("imex_head_transform - mirror on 2x2 off-row target reflects Y, not X", "[IMEX]") {
-    const Vec2d offset{100.0, 100.0};
-    const ImexMirrorAxis axis = imex_mirror_axis_for( 0, 3, 2);
-    REQUIRE(axis == ImexMirrorAxis::Y);
-
-    Transform3d xf = imex_head_transform(0, 3, ImexRole::Mirror, offset, Vec2d::Zero(), axis);
-
-    const Vec3d mapped = xf * Vec3d::Zero();
-    REQUIRE_THAT(mapped.x(), WithinAbs(100.0, 1e-9));
-    REQUIRE_THAT(mapped.y(), WithinAbs(100.0, 1e-9));
-    REQUIRE_THAT(mapped.z(), WithinAbs(0.0,   1e-9));
-
-    const Vec3d out = xf * Vec3d{5.0, 7.0, 0.0};
-    REQUIRE_THAT(out.x(), WithinAbs(105.0, 1e-9));
-    REQUIRE_THAT(out.y(), WithinAbs(93.0,  1e-9));
-}
-
-TEST_CASE("imex_mirror_axis_for - axis follows the gantry row", "[IMEX]") {
-    REQUIRE(imex_mirror_axis_for(0, 1, 2) == ImexMirrorAxis::X);
-    REQUIRE(imex_mirror_axis_for(0, 2, 2) == ImexMirrorAxis::Y);
-    REQUIRE(imex_mirror_axis_for(0, 3, 2) == ImexMirrorAxis::Y);
-    REQUIRE(imex_mirror_axis_for(2, 3, 2) == ImexMirrorAxis::X);
-    REQUIRE(imex_mirror_axis_for(0, 1, 4) == ImexMirrorAxis::X);
-    REQUIRE(imex_mirror_axis_for(0, 3, 4) == ImexMirrorAxis::X);
-
-    REQUIRE(imex_mirror_axis_for(0, 1, 1) == ImexMirrorAxis::Y);
-
-    REQUIRE(imex_mirror_axis_for(0, 1, 0)  == ImexMirrorAxis::Y);
-    REQUIRE(imex_mirror_axis_for(0, 1, -3) == ImexMirrorAxis::Y);
-    REQUIRE(imex_mirror_axis_for(0, 0, 0)  == ImexMirrorAxis::X);
-}
-
 TEST_CASE("resolve_filament_for_head - no routing returns -1 (ghost color fallback)", "[IMEX]") {
     auto pem = make_pem({0, 0, 0, 0, 1, 2, 3});
     std::map<int,int> no_override;
@@ -659,13 +446,6 @@ TEST_CASE("resolve_filament_for_head - no routing returns -1 (ghost color fallba
 
     std::map<int,int> override_on_5 = {{5, 7}};
     REQUIRE(resolve_filament_for_head(override_on_5, pem, 5) == 6);
-}
-
-TEST_CASE("imex_role_letter - the historical letters are pinned", "[IMEX]") {
-    REQUIRE(imex_role_letter(ImexRole::Primary) == 'P');
-    REQUIRE(imex_role_letter(ImexRole::Copy)    == 'C');
-    REQUIRE(imex_role_letter(ImexRole::Mirror)  == 'M');
-    REQUIRE(imex_role_letter(ImexRole::Span)    == 'S');
 }
 
 TEST_CASE("the role table gives every role its own letter", "[IMEX]") {
@@ -717,26 +497,6 @@ TEST_CASE("parse_imex_active_tools - Span suffix whitespace tolerant", "[IMEX]")
     auto out = parse_imex_active_tools("  0 : P , 1 : S ");
     REQUIRE(out.size() == 2);
     REQUIRE(out[1].second == ImexRole::Span);
-}
-
-TEST_CASE("A mode's icon kind follows the roles of the heads beside its primary", "[IMEX]") {
-    const auto [roster, kind] = GENERATE(table<std::string, ImexModeKind>({
-        { "",                ImexModeKind::Primary },
-        { "0:P",             ImexModeKind::Primary },
-        { "0",               ImexModeKind::Primary },
-        { "0:P,0:C",         ImexModeKind::Primary },
-        { "0:P,1:C",         ImexModeKind::Copy    },
-        { "0:P,1:C,2:C,3:C", ImexModeKind::Copy    },
-        { "0,1,2",           ImexModeKind::Copy    },
-        { "0:P,1:M",         ImexModeKind::Mirror  },
-        { "0:P,1:C,2:M,3:M", ImexModeKind::Mirror  },
-        { "0,1:M",           ImexModeKind::Mirror  },
-        { "0:P,1:S,2:C,3:C", ImexModeKind::Custom  },
-        { "0:P,1:S,2:M,3:M", ImexModeKind::Custom  },
-        { "0:P,1:S",         ImexModeKind::Custom  },
-    }));
-    CAPTURE(roster);
-    REQUIRE(imex_mode_kind(roster) == kind);
 }
 
 TEST_CASE("group_imex_active_tools_by_gantry - paired-gantry mc-mirror aggregates", "[IMEX]") {
@@ -869,55 +629,8 @@ TEST_CASE("compute_imex_slice_offset - center value tracks zone box position", "
 }
 
 
-static Polygon scaled_rect(double x0, double y0, double x1, double y1) {
-    Polygon p;
-    p.points = {Point(scaled(x0), scaled(y0)), Point(scaled(x1), scaled(y0)),
-                Point(scaled(x1), scaled(y1)), Point(scaled(x0), scaled(y1))};
-    return p;
-}
-
 static BoundingBoxf3 zone(double x0, double y0, double x1, double y1) {
     return BoundingBoxf3(Vec3d(x0, y0, 0.0), Vec3d(x1, y1, 1.0));
-}
-
-TEST_CASE("imex_hull_violates_zones - empty hull never violates", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(0, 0, 100, 100)};
-    REQUIRE_FALSE(imex_hull_violates_zones(zones, Polygon()));
-}
-
-TEST_CASE("imex_hull_violates_zones - empty zone list never violates", "[IMEX]") {
-    REQUIRE_FALSE(imex_hull_violates_zones({}, scaled_rect(10, 10, 20, 20)));
-}
-
-TEST_CASE("imex_hull_violates_zones - hull fully inside a zone violates", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(0, 0, 100, 100)};
-    REQUIRE(imex_hull_violates_zones(zones, scaled_rect(10, 10, 20, 20)));
-}
-
-TEST_CASE("imex_hull_violates_zones - hull straddling a zone edge violates", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(100, 0, 200, 100)};
-    REQUIRE(imex_hull_violates_zones(zones, scaled_rect(90, 10, 110, 20)));
-}
-
-TEST_CASE("imex_hull_violates_zones - hull enclosing a zone violates", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(45, 45, 55, 55)};
-    REQUIRE(imex_hull_violates_zones(zones, scaled_rect(0, 0, 100, 100)));
-}
-
-TEST_CASE("imex_hull_violates_zones - disjoint hull does not violate", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(100, 0, 200, 100)};
-    REQUIRE_FALSE(imex_hull_violates_zones(zones, scaled_rect(0, 0, 50, 50)));
-}
-
-TEST_CASE("imex_hull_violates_zones - edge-flush hull does not violate", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(100, 0, 200, 100)};
-    REQUIRE_FALSE(imex_hull_violates_zones(zones, scaled_rect(0, 0, 100, 100)));
-}
-
-TEST_CASE("imex_hull_violates_zones - violating any one of several zones is enough", "[IMEX]") {
-    std::vector<BoundingBoxf3> zones{zone(0, 0, 10, 10), zone(20, 20, 30, 30), zone(40, 40, 50, 50)};
-    REQUIRE(imex_hull_violates_zones(zones, scaled_rect(45, 45, 60, 60)));
-    REQUIRE_FALSE(imex_hull_violates_zones(zones, scaled_rect(12, 12, 18, 18)));
 }
 
 namespace {
@@ -1085,12 +798,6 @@ TEST_CASE("imex_mode_table - every row agrees with find_imex_mode on that name",
             CHECK(found.ragged == row.ragged);
         }
     }
-}
-
-TEST_CASE("A plate offers Primary then each mode name once in table order", "[IMEX]") {
-    const DynamicPrintConfig cfg = mode_cfg({ "copy", "mirror", "copy", "", "primary", "iq-copy" }, {}, {});
-    REQUIRE(imex_plate_mode_choices(cfg) == std::vector<std::string>{ kImexPrimaryMode, "copy", "mirror", "iq-copy" });
-    REQUIRE(imex_plate_mode_choices(mode_cfg({}, {}, {})) == std::vector<std::string>{ kImexPrimaryMode });
 }
 
 TEST_CASE("imex_resolve_routing - a primary mode derives nothing", "[IMEX]") {

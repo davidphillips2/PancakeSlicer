@@ -5,7 +5,7 @@ import { profileInfo } from '../profiles/view';
 import { AddPrintMenu } from '../profiles/AddPrintMenu';
 import { requestPreset } from './PresetCombo';
 import { listProfiles } from '../profiles/pickerSource';
-import { currentEntry, UNAVAILABLE, PickerSkeleton, presets, sameStateGroups, usePickerPending } from '../profiles/Pickers';
+import { currentEntry, hiddenMeta, PickerSkeleton, presets, sameStateGroups, usePickerPending } from '../profiles/Pickers';
 import { Picker, type PickerGroup, type PickerItem } from './picker/Picker';
 import { addPrintMaster, usePrintMasters } from '../profiles/print-catalog';
 import './process-settings.css';
@@ -19,7 +19,7 @@ export function ProcessPresetPicker() {
     const hidden = currentEntry('process', process, entries);
     if (hidden) entries = [...entries, hidden];
     const ordered = [...entries].sort((a, b) => a.name.localeCompare(b.name));
-    const items: PickerItem[] = ordered.map((p) => ({ id: p.key, label: p.name, meta: p === hidden ? UNAVAILABLE : undefined, search: `${p.name} ${p.vendor}`, disabled: p.reason }));
+    const items: PickerItem[] = ordered.map((p) => ({ id: p.key, label: p.name, meta: p === hidden ? hiddenMeta('process', p.key) : undefined, search: `${p.name} ${p.vendor}`, disabled: p.reason }));
     return [{ id: 'profiles', title: '', items } as PickerGroup];
   };
   const pick = (id: string) => {

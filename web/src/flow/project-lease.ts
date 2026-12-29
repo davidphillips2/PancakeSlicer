@@ -1,10 +1,12 @@
 import { appUrl } from '../app-url';
 import { sessionId } from '../api/session';
+import { useEffect, useState } from 'react';
 import { createMachine, useMachine } from './fsm';
 
 export interface LeaseHolder { label: string; since: number; lastSeen: number }
 export type LeaseState = 'idle' | 'requesting' | 'editing' | 'viewing' | 'lost';
-interface LeaseContext { id: string | null; take: boolean; holder: LeaseHolder | null; heartbeatMs: number }
+interface LeaseContext { id: string | null; take: boolean; holder: LeaseHolder | null; heldSince: number; heartbeatMs: number }
+const HANDOVER_MS = 5_000, AGAIN_MS = 1_000;
 type LeaseEvent =
   | { type: 'OPEN'; id: string } | { type: 'CLOSE' } | { type: 'TAKE' } | { type: 'RETRY'; id: string }
   | { type: 'GRANTED'; id: string; heartbeatMs?: number } | { type: 'HELD'; id: string; holder: LeaseHolder } | { type: 'LOST'; id: string; holder: LeaseHolder };
@@ -41,14 +43,14 @@ const release = (id: string | null) => {
   if (id) void fetch(`${path(id)}/release`, { method: 'POST', keepalive: true, body: JSON.stringify({ session: sessionId }) }).catch(() => {});
 };
 const mine = (c: LeaseContext, e: { id: string }) => c.id === e.id;
-const opened = { target: 'requesting', action: (c: LeaseContext, e: { id: string }) => { if (c.id !== e.id) release(c.id); return { id: e.id, take: false, holder: null }; } } as const;
-const closed = { target: 'idle', action: (c: LeaseContext) => { release(c.id); return { id: null, holder: null }; } } as const;
-const granted = { target: 'editing', guard: mine, action: (_: LeaseContext, e: Extract<LeaseEvent, { type: 'GRANTED' }>) => ({ holder: null, take: false, ...(e.heartbeatMs ? { heartbeatMs: e.heartbeatMs } : {}) }) } as const;
-const holderOf = (_: LeaseContext, e: { holder: LeaseHolder }) => ({ holder: e.holder });
+const opened = { target: 'requesting', action: (c: LeaseContext, e: { id: string }) => { if (c.id !== e.id) release(c.id); return { id: e.id, take: false, holder: null, heldSince: 0 }; } } as const;
+const closed = { target: 'idle', action: (c: LeaseContext) => { release(c.id); return { id: null, holder: null, heldSince: 0 }; } } as const;
+const granted = { target: 'editing', guard: mine, action: (_: LeaseContext, e: Extract<LeaseEvent, { type: 'GRANTED' }>) => ({ holder: null, take: false, heldSince: 0, ...(e.heartbeatMs ? { heartbeatMs: e.heartbeatMs } : {}) }) } as const;
+const holderOf = (c: LeaseContext, e: { holder: LeaseHolder }) => ({ holder: e.holder, heldSince: c.heldSince || Date.now() });
 
 export const lease = createMachine<LeaseState, LeaseEvent, LeaseContext>({
   id: 'project-lease', initial: 'idle', strict: true,
-  context: { id: null, take: false, holder: null, heartbeatMs: 15_000 },
+  context: { id: null, take: false, holder: null, heldSince: 0, heartbeatMs: 15_000 },
   states: {
     idle: { on: { OPEN: opened, CLOSE: {}, TAKE: {}, RETRY: {}, GRANTED: {}, HELD: {}, LOST: {} } },
     requesting: {
@@ -60,23 +62,34 @@ export const lease = createMachine<LeaseState, LeaseEvent, LeaseContext>({
       on: { OPEN: opened, CLOSE: closed, TAKE: {}, RETRY: { guard: mine, action: (c) => { if (c.id) void request(c.id, false); } },
         GRANTED: { guard: mine }, HELD: { target: 'viewing', guard: mine, action: holderOf }, LOST: { target: 'lost', guard: mine, action: holderOf } } },
     viewing: {
-      after: { ms: (c) => c.heartbeatMs, target: 'requesting' },
+      after: { ms: AGAIN_MS, target: 'requesting' },
       on: { OPEN: opened, CLOSE: closed, TAKE: { target: 'requesting', action: () => ({ take: true }) }, RETRY: {},
         GRANTED: granted, HELD: { guard: mine, action: holderOf }, LOST: { guard: mine, action: holderOf } } },
     lost: {
+      after: { ms: AGAIN_MS, target: 'requesting' },
       on: { OPEN: opened, CLOSE: closed, TAKE: { target: 'requesting', action: () => ({ take: true }) }, RETRY: {},
         GRANTED: {}, HELD: { guard: mine, action: holderOf }, LOST: { guard: mine, action: holderOf } } },
   },
 });
 
 export const leaseWritable = () => lease.get().value === 'editing' || lease.get().value === 'idle';
-export const leaseSettled = (): Promise<void> => lease.get().value !== 'requesting' ? Promise.resolve()
-  : new Promise((resolve) => { const stop = lease.subscribe((s) => { if (s.value !== 'requesting') { stop(); resolve(); } }); });
+const heldLong = () => { const { value, context: c } = lease.get(); return value !== 'editing' && !!c.heldSince && Date.now() - c.heldSince >= HANDOVER_MS; };
+export const leaseSettled = (): Promise<void> => leaseWritable() || heldLong() ? Promise.resolve()
+  : new Promise((resolve) => { const stop = lease.subscribe(() => { if (leaseWritable() || heldLong()) { stop(); resolve(); } }); });
 export const takeControl = () => lease.send({ type: 'TAKE' });
 export async function acquireLease(id: string): Promise<boolean> {
   if (lease.get().context.id !== id || lease.get().value === 'idle') lease.send({ type: 'OPEN', id });
   await leaseSettled();
   return leaseWritable();
+}
+export function useLeaseHeld(): boolean {
+  const { value, context } = useMachine(lease), since = value === 'editing' || value === 'idle' ? 0 : context.heldSince, [, tick] = useState(0);
+  useEffect(() => {
+    if (!since) return;
+    const timer = setTimeout(() => tick((n) => n + 1), Math.max(0, since + HANDOVER_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [since]);
+  return !!since && Date.now() - since >= HANDOVER_MS;
 }
 export const useProjectLease = () => useMachine(lease);
 export function leaseRefused(error: unknown, id: string): boolean {
@@ -87,7 +100,7 @@ export function leaseRefused(error: unknown, id: string): boolean {
   return true;
 }
 
-export function followProjectLease(current: () => string | null, subscribe: (f: () => void) => () => void, onWritable: (from: LeaseState, id: string) => void) {
+export function followProjectLease(current: () => string | null, subscribe: (f: () => void) => () => void, onWritable: () => void) {
   let shown: string | null = null;
   const sync = () => {
     const id = current();
@@ -96,13 +109,11 @@ export function followProjectLease(current: () => string | null, subscribe: (f: 
     if (id && lease.get().context.id === id && lease.get().value !== 'idle') return;
     lease.send(id ? { type: 'OPEN', id } : { type: 'CLOSE' });
   };
-  let was = leaseWritable(), before: LeaseState = lease.get().value, readOnly: LeaseState = before;
+  let was = leaseWritable();
   lease.subscribe((s) => {
     const now = leaseWritable();
-    if (s.value === 'viewing' || s.value === 'lost') readOnly = s.value;
-    else if (s.value === 'requesting' && (before === 'idle' || before === 'editing')) readOnly = 'idle';
-    if (now && !was && s.context.id) onWritable(readOnly, s.context.id);
-    was = now; before = s.value;
+    if (now && !was && s.context.id) onWritable();
+    was = now;
   });
   window.addEventListener('pagehide', () => {
     const { value, context } = lease.get();

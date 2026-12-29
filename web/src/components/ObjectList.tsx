@@ -5,13 +5,12 @@ import { Glyph } from './Glyph';
 import { requestAddSettings } from './add-settings-request';
 import { objectLabels } from '../plater/object-names';
 import { useTab } from '../options';
-import { effectiveConfig, getState, isSelected, selectedObjectIds, selectionOf, setState, toggleSelection, updateInstance, updateVolume, togglePrintable, useStore } from '../state/store';
+import { effectiveConfig, getState, isSelected, selectedObjectIds, selectionOf, setState, toggleSelection, updateInstances, updateVolume, togglePrintable, useStore } from '../state/store';
 import type { Config } from '../api/types';
 import type { PlateObject, Selected } from '../state/store';
 import type { PlateResult } from '../recommend';
 import { volumeIcon } from '../plater/volumes';
 import { renameObject, setFilament, startRename } from '../edit';
-import { undoable } from '../state/history';
 import { instanceBox } from '../plater/geometry';
 import { Icon } from './Icon';
 import { STYLE_NAMES, styleOf } from '../style-names';
@@ -161,7 +160,7 @@ const ObjectRows = memo(function ObjectRows({ o, label, selected, linkedInstance
         <span role="gridcell" className="ol-fila"><SlotPicker label="Filament" value={o.extruder || 1} painted={paintedSlots(o)} disabled={false}
           onChange={(next) => setFilament(o.id, next)} /></span>
         <span role="gridcell" className="ol-status">{sinking && <button className="ol-sinking" aria-label="Drop to bed"
-          onClick={(e) => { e.stopPropagation(); undoable('Drop to bed', () => o.instances.forEach((i) => updateInstance(o.id, i.id, { z: 0 }))); }} disabled={!!o.project?.placeholder}>
+          onClick={(e) => { e.stopPropagation(); updateInstances('Drop to bed', (other) => other.id === o.id, () => ({ z: 0 })); }} disabled={!!o.project?.placeholder}>
           <Icon name="objlist_sinking" size={16} />
         </button>}
         {meshError > 0 && <button className="ol-sinking" disabled={!!o.project || !!o.volumes?.length}
@@ -267,7 +266,7 @@ export const ObjectList = memo(function ObjectList() {
   const [viewport, setViewport] = useState(() => ({top: 0, height: 400, row: matchMedia('(pointer: coarse)').matches ? 36 : 28}));
   const refreshViewport = useCallback(() => {
     const box = list.current?.closest<HTMLElement>('.op-body'), body = grid.current;
-    if (!box || !body) return;
+    if (!box?.clientHeight || !body) return;
     const row = body.querySelector<HTMLElement>('.ol-row')?.getBoundingClientRect().height;
     const next = {top: Math.max(0, box.getBoundingClientRect().top - body.getBoundingClientRect().top), height: box.clientHeight};
     setViewport(prior => prior.top === next.top && prior.height === next.height && (!row || prior.row === row) ? prior : {...next, row: row || prior.row});
@@ -303,7 +302,7 @@ export const ObjectList = memo(function ObjectList() {
   useLayoutEffect(() => {
     if (revealed.current === selected) return;
     const box = list.current?.closest<HTMLElement>('.op-body'), body = grid.current;
-    if (!box || !body) return;
+    if (!box?.clientHeight || !body) return;
     const row = body.querySelector<HTMLElement>('.ol-row.selected');
     if (row) {
       const b = box.getBoundingClientRect(), r = row.getBoundingClientRect();

@@ -3,11 +3,14 @@ import type { Api } from '../api/client';
 import type { JobStatus, ProgressEvent } from '../api/types';
 import { mutation, responseError } from '../api/access';
 import { followJobStream } from '../api/job-stream';
+import { backoffDelay, OUTAGE_MS, unreachable, whenReachable } from '../api/reconnect';
 import { assertNever, createMachine, type StateNode } from './fsm';
+
+const unanswered = (message: string) => Object.assign(new Error(message), { status: 504 });
 
 export function waitForJob(api: Api, id: string, signal?: AbortSignal, progress?: (p: ProgressEvent) => void): Promise<void> {
   return new Promise((resolve, reject) => {
-    let settled = false, unsubscribe = () => {}, timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false, unsubscribe = () => {}, lostAt = 0, timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (error?: unknown) => {
       if (settled) return;
       settled = true; unsubscribe(); clearTimeout(timer); clearTimeout(deadline);
@@ -26,14 +29,18 @@ export function waitForJob(api: Api, id: string, signal?: AbortSignal, progress?
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         const status = await Promise.race([api.status(id), new Promise<never>((_, fail) => {
-          timeout = setTimeout(() => fail(new Error('Oops! The slicing service stopped responding while exporting—try again.')), 10_000);
+          timeout = setTimeout(() => fail(unanswered('Oops! The slicing service stopped responding while exporting—try again.')), 10_000);
         })]);
         if (settled) return;
+        lostAt = 0;
         if (jobLifecycle(status as CanonicalJobStatus) === 'done') finish();
         else if (jobTerminal(jobLifecycle(status as CanonicalJobStatus))) finish(new Error(status.error ?? `Project export ${jobLifecycle(status as CanonicalJobStatus)}`));
         else timer = setTimeout(() => void poll(), 5000);
-      } catch (e) { finish(e); }
-      finally { clearTimeout(timeout); }
+      } catch (e) {
+        lostAt ||= Date.now();
+        if (settled || !unreachable(e) || Date.now() - lostAt > OUTAGE_MS) finish(e);
+        else timer = setTimeout(() => void poll(), 5000);
+      } finally { clearTimeout(timeout); }
     };
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) { abort(); return; }
@@ -97,19 +104,6 @@ export const createJob = () => createMachine<JobLifecycle, JobEvent, JobContext>
   id: 'job', initial: 'idle', context: { job: null, seq: -1, pct: 0, stage: '', error: null, status: null }, states: jobStates,
 });
 export const job = createJob();
-type JobIdentity = { job: TrackedJob; seq: number; pct: number; stage: string };
-export type JobSnapshot = { value: 'idle' } | (JobIdentity & (
-  { value: 'failed' | 'interrupted'; error: string }
-  | { value: Exclude<JobLifecycle, 'idle' | 'failed' | 'interrupted'>; error: string | null }));
-export function jobSnapshot(machine = job): JobSnapshot {
-  const { value, context: c } = machine.get();
-  if (value === 'idle') return { value };
-  if (!c.job) throw new Error('Oops! Slice job state got out of sync.');
-  const identity = { job: c.job, seq: c.seq, pct: c.pct, stage: c.stage };
-  return value === 'failed' || value === 'interrupted'
-    ? { ...identity, value, error: c.error ?? `Job ${value}. Click Retry to try again.` }
-    : { ...identity, value, error: c.error };
-}
 
 export function readJobEvents(id: string, seq: number, signal: AbortSignal,
   receive: (data: Record<string, unknown>, seq: number) => void): Promise<void> {
@@ -131,9 +125,9 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
   failed?: (message: string) => void; checkpoint?: (seq: number, stage: string) => void;
 } = {}) {
   const m = options.machine ?? createJob();
-  let streamTimer: ReturnType<typeof setTimeout> | undefined;
-  let retrying = false, misses = 0;
-  let ctl = new AbortController(), timer: ReturnType<typeof setTimeout> | undefined, current = tracked, stopped = false, last = options.seq ?? -1;
+  let cancelStream = () => {}, cancelPoll = () => {};
+  let retrying = false, misses = 0, drops = 0, lostAt = 0;
+  let ctl = new AbortController(), current = tracked, stopped = false, last = options.seq ?? -1;
   m.send({ type: 'TRACK', job: current, seq: last });
   const alive = () => !stopped && !ctl.signal.aborted;
   const apply = (status: CanonicalJobStatus) => {
@@ -143,7 +137,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
     if (jobTerminal(m.get().value)) {
       if (m.get().value === 'done') options.done?.(status);
       else options.failed?.(status.error ?? `Job ${m.get().value}. Click Retry to try again.`);
-      ctl.abort(); clearTimeout(timer); clearTimeout(streamTimer);
+      ctl.abort(); cancelPoll(); cancelStream();
     }
   };
   const status = async () => {
@@ -151,7 +145,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const snapshot = await Promise.race([api.status(id), new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error('Oops! The slicing service stopped responding.')), 10_000);
+        timeout = setTimeout(() => reject(unanswered('Oops! The slicing service stopped responding.')), 10_000);
       })]) as CanonicalJobStatus;
       if (signal === ctl.signal && !signal.aborted) apply(snapshot);
     } finally { clearTimeout(timeout); }
@@ -159,17 +153,18 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
   const poll = async () => {
     if (!alive()) return;
     const owner = ctl;
-    try { await status(); misses = 0; } catch {
-      if (owner === ctl && alive() && ++misses > 2) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Connection dropped—click Retry to reconnect.'); ctl.abort(); }
+    try { await status(); misses = lostAt = 0; } catch (e) {
+      lostAt ||= Date.now();
+      if (owner === ctl && alive() && (unreachable(e) ? Date.now() - lostAt > OUTAGE_MS : ++misses > 2)) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Oops! Connection dropped — hit Retry to jump back in.'); ctl.abort(); }
     }
-    if (owner === ctl && alive()) timer = setTimeout(() => void poll(), misses ? 2000 : 5000);
+    if (owner === ctl && alive()) cancelPoll = whenReachable(lostAt ? 2000 : 5000, () => void poll());
   };
   const stream = async () => {
     const id = current.id, owner = ctl;
     try {
       await readJobEvents(id, last, owner.signal, (data, seq) => {
         if (owner !== ctl || !alive() || current.id !== id) return;
-        last = seq;
+        last = seq; drops = 0;
         if (typeof data.pct === 'number') {
           const stage = String(data.stage ?? 'slicing');
           const event = { type: 'PROGRESS', id, seq, pct: data.pct, stage } as const;
@@ -184,15 +179,16 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
         }
       });
     } catch {  }
-    if (owner === ctl && alive()) streamTimer = setTimeout(() => void stream(), 1000);
+    if (owner === ctl && alive()) cancelStream = whenReachable(backoffDelay(drops++, 1000, 10_000), () => void stream());
   };
   const connect = async () => {
     const owner = ctl;
-    misses = 0;
-    try { await status(); } catch {
-      if (owner === ctl && alive()) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Connection dropped—click Retry to reconnect.'); ctl.abort(); }
+    misses = lostAt = 0;
+    try { await status(); } catch (e) {
+      if (unreachable(e)) lostAt = Date.now();
+      else if (owner === ctl && alive()) { m.send({ type: 'DISCONNECT', id: current.id }); options.failed?.('Oops! Connection dropped — hit Retry to jump back in.'); ctl.abort(); }
     }
-    if (owner === ctl && alive()) { timer = setTimeout(() => void poll(), 5000); void stream(); }
+    if (owner === ctl && alive()) { cancelPoll = whenReachable(lostAt ? 1000 : 5000, () => void poll()); void stream(); }
   };
   const performCancel = async () => {
     try {
@@ -215,12 +211,12 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
     if (retrying) return;
     retrying = true;
     try {
-      ctl.abort(); clearTimeout(timer); clearTimeout(streamTimer);
+      ctl.abort(); cancelPoll(); cancelStream();
       let existing: CanonicalJobStatus | null = null;
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         existing = await Promise.race([api.status(current.id), new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => reject(new Error('Oops! The slicing service stopped responding.')), 10_000);
+          timeout = setTimeout(() => reject(unanswered('Oops! The slicing service stopped responding.')), 10_000);
         })]) as CanonicalJobStatus;
       } catch {  }
       finally { clearTimeout(timeout); }
@@ -248,7 +244,7 @@ export function followJob(api: Api, tracked: TrackedJob, options: {
   options.checkpoint?.(last, m.get().value);
   void connect();
   return { machine: m,
-    stop() { stopped = true; ctl.abort(); clearTimeout(timer); clearTimeout(streamTimer); jobEffects.delete(m); },
+    stop() { stopped = true; ctl.abort(); cancelPoll(); cancelStream(); jobEffects.delete(m); },
     cancel() { m.send({ type: 'CANCEL' }); return cancellation; },
     retry() { m.send({ type: 'RETRY' }); return retryRequest; },
   };

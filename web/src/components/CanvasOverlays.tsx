@@ -17,15 +17,16 @@ import { setCompareWanted } from '../compare';
 import { toggleNonplanarView, useNonplanarView, usePatchPreview } from '../patch-preview';
 import { applyRecommended, curveFailures, pendingRecommendations, plateResults, sliceFlatInstead, tryIgnoreDuct, trySmoothest, type CurveFailure } from '../recommend';
 import { useSmoothestShare } from '../smoothest-alternative';
-import { effectiveConfig, getState, mapPaint, printerPreset, setState, useStore, type Gizmo } from '../state/store';
+import { canScaleTogether, effectiveConfig, getState, mapPaint, printerPreset, setState, useStore, type Gizmo } from '../state/store';
 import { IconButton } from './Icon';
 import { Caret } from './Caret';
 import { canPerformCut, cutBlocked, initialCut, setCut, toggleCut } from '../plater/cut';
 import { closeSlantPlane, commitSlant, resetSlantAuto, setSlant } from '../plater/slant';
 import { InTopLayer } from './Modal';
+import { issuesVersion, plateIssues, subscribeIssues } from '../preflight/issues';
 import { useTier } from '../breakpoints';
 import { SliceFailed } from './Notices';
-import { bareName } from '../engine-warnings';
+import { bareName, stockSetting } from '../engine-warnings';
 import { plainWarnings, type PlainWarning } from '../engine-warning-text';
 
 const OrientConfirm = preloadable(() => import('./OrientConfirm').then((m) => ({ default: m.OrientConfirm })));
@@ -39,6 +40,7 @@ import { Num } from './Num';
 import { setAssembly, useAssembly } from '../plater/assembly';
 import { Sep } from '../separator';
 import { slotFilaments } from '../profiles/slots';
+import { focusSetting } from '../profiles/settings-focus';
 import { PagePortal, usePageLeave } from './PageLayer';
 
 const PAINT_GIZMOS: [PaintKind, string, string, string][] = [
@@ -77,6 +79,7 @@ export function CanvasToolbar() {
   const locked = project ? ' — instances cannot be added or removed from an opened project' : '';
   const placeholder = useStore((s) => s.objects.find((o) => o.id === s.selected?.object)?.project?.placeholder);
   const edit = !!sel && !placeholder && !sel.all;
+  const scalable = useStore(canScaleTogether);
   const splitParts = useStore((s) => !s.objects.find((o) => o.id === s.selected?.object)?.volumes?.length);
   const cutBlock = useStore(cutBlocked);
   const paint = useStore(canPaint);
@@ -88,6 +91,7 @@ export function CanvasToolbar() {
   const arrangeAt = useRef<HTMLSpanElement>(null);
   const rare: MenuEntry[] = [
     {label: 'Auto orient', shortcut: 'Q', icon: menuGlyph('toolbar_orient'), action: () => toolbarOperation('orient'), disabled: !hasObjects || project},
+    {label: 'Orient for strength', icon: menuGlyph('toolbar_orient_strength'), action: () => void import('../plater/strengthOrient').then((m) => m.orientForStrength()), disabled: !edit || project},
     {label: 'Add plate', icon: menuGlyph('toolbar_add_plate'), action: addPlate, disabled: !meshPlates},
     {label: 'Add instance', shortcut: '+', icon: menuGlyph('instance_add'), action: addInstance, disabled: !edit || project, tip: locked || undefined},
     {label: 'Remove instance', shortcut: '-', icon: menuGlyph('instance_remove'), action: removeInstance, disabled: instances < 2 || project, tip: locked || undefined},
@@ -97,6 +101,7 @@ export function CanvasToolbar() {
     {label: 'Lay on face', shortcut: 'F', icon: menuGlyph('toolbar_flatten'), action: () => toggle('flatten'), disabled: !edit, checked: gizmo === 'flatten'},
     {label: 'Cut', shortcut: 'C', icon: menuGlyph('toolbar_cut'), action: toggleCut, disabled: !!cutBlock && gizmo !== 'cut', tip: cutBlock ?? undefined},
     {label: 'Measure', shortcut: 'U', icon: menuGlyph('toolbar_measure'), action: () => toggle('measure'), disabled: !sel || !!placeholder, checked: gizmo === 'measure'},
+    {label: 'Strength', icon: menuGlyph('toolbar_strength'), action: () => void import('../plater/loadsTool').then((m) => m.openLoads()), disabled: !edit || project, checked: gizmo === 'loads'},
     {label: 'Variable layer height', icon: menuGlyph('toolbar_variable_layer_height'), action: () => toggle('layers'), disabled: !layers && gizmo !== 'layers'},
     {label: 'Assembly view', icon: menuGlyph('toolbar_assembly'), action: () => setAssembly({on: !assemblyOn}), disabled: !hasObjects && !assemblyOn},
     {label: 'Mesh boolean', shortcut: 'B', icon: menuGlyph('toolbar_meshboolean'), action: toggleBoolean, disabled: !booleanOk && gizmo !== 'boolean'},
@@ -111,7 +116,7 @@ export function CanvasToolbar() {
   return <div className="canvas-toolbar">
     <ToolButton icon="toolbar_move" name="Move" keys="M" active={gizmo === 'move'} unavailable={!edit && needSelection} onClick={() => toggle('move')}/>
     <ToolButton icon="toolbar_rotate" name="Rotate" keys="R" active={gizmo === 'rotate'} unavailable={!edit && needSelection} onClick={() => toggle('rotate')}/>
-    <ToolButton icon="toolbar_scale" name="Scale" keys="S" active={gizmo === 'scale'} unavailable={!edit && needSelection} onClick={() => toggle('scale')}/>
+    <ToolButton icon="toolbar_scale" name="Scale" keys="S" active={gizmo === 'scale'} unavailable={!edit && !scalable && needSelection} onClick={() => toggle('scale')}/>
     <span className="tb-sep"/>
     <span ref={arrangeAt} style={{display: 'inline-flex'}}><ToolButton icon="toolbar_arrange" name="Arrange" keys="A" active={arranging} unavailable={!hasObjects && !arranging && 'add an object'} onClick={() => setArranging(!arranging)}/></span>
     {arranging && <ArrangeOptions at={arrangeAt.current}/>}
@@ -192,11 +197,17 @@ function TrySmoothest({ f }: { f: CurveFailure }) {
   return <button type="button" className="notif-link" onClick={() => trySmoothest(f)}>Try Curved tops (plan: {Math.max(1, Math.round(share * 100))}% curved)</button>;
 }
 
+const showSetting = (key: string) => {
+  setState({ tab: 'prepare' });
+  focusSetting('process', key);
+};
+
 function WarningLines({ warnings, open, onToggle }: { warnings: PlainWarning[]; open: boolean; onToggle(): void }) {
   const lines = [...new Set(warnings.flatMap((w) => (w.text ? [w.text] : [])))];
-  const unknown = warnings.filter((w) => w.detail);
+  const unknown = warnings.filter((w) => w.detail), setting = warnings.find((w) => w.setting)?.setting;
   return <>
     {lines.map((l) => <div key={l} className="notif-body">{l}</div>)}
+    {setting && <div className="notif-body notif-actions"><button type="button" className="notif-link" onClick={() => showSetting(setting)}>Show setting</button></div>}
     {unknown.length > 0 && <div className="notif-body notif-actions"><button type="button" className="notif-link" aria-expanded={open} onClick={onToggle}>Details</button></div>}
     {open && unknown.map((w) => <div key={`${w.code}|${w.detail}`} className="notif-body notif-detail">{w.detail}</div>)}
   </>;
@@ -209,6 +220,8 @@ export function SliceNotification() {
   const plateIndex = useStore((s) => s.plateIndex);
   const job = useStore((s) => s.job);
   const outside = useStore(outsideVolumeWarning);
+  useSyncExternalStore(subscribeIssues, issuesVersion);
+  const bedFix = plateIssues().find((i) => i.kind === 'bed')?.fix;
   const [closed, setClosed] = useState<Set<string>>(new Set());
   const [expired, setExpired] = useState<Set<string>>(new Set());
   const brief = job.state === 'canceled' ? `canceled` : null;
@@ -221,7 +234,7 @@ export function SliceNotification() {
       .map(([k, ms]) => setTimeout(() => setExpired((e) => new Set(e).add(k!)), ms));
     return () => timers.forEach(clearTimeout);
   }, [brief]);
-  useEffect(() => setClosed(new Set()), [job.id]);
+  useEffect(() => setClosed((c) => new Set([...c].filter((k) => k.startsWith('pip')))), [job.id]);
   const stack = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = stack.current;
@@ -246,15 +259,16 @@ export function SliceNotification() {
   const orientPrompts = useStore((s) => s.orientPrompts);
   const orientConfirm = useStore((s) => s.orientConfirm !== null);
   const suggest = useMemo(() => plateObjects.filter((o) => suggestIds.split(',').includes(String(o.id))), [plateObjects, suggestIds]);
-  const raw = job.state === 'done' && !job.stale ? job.warnings : undefined;
+  const raw = useStore((s) => s.job.state === 'done' && !s.job.stale ? s.job.warnings : undefined);
+  const quiet = useStore((s) => (raw ?? []).flatMap((w, i) => stockSetting(s, w) ? [i] : []).join());
   const names = plateObjects.map((o) => o.name).join('\n');
-  const plain = useMemo(() => plainWarnings(raw ?? [], names.split('\n')), [raw, names]);
+  const plain = useMemo(() => plainWarnings((raw ?? []).filter((_, i) => !quiet.split(',').includes(String(i))), names.split('\n')), [raw, names, quiet]);
   const [details, setDetails] = useState<Set<string>>(new Set());
   const toggleDetails = (k: string) => setDetails((d) => { const n = new Set(d); if (n.has(k)) n.delete(k); else n.add(k); return n; });
   const perObject = plateObjects.flatMap((o) => {
     const bare = bareName(o.name), key = `${done ?? job.id}:o${o.id}`;
     const r = results.find((x) => x.objectId === o.id), f = failures.find((x) => x.objectId === o.id);
-    const ws = plain.filter((w) => w.object === bare && (w.text !== null || w.detail));
+    const ws = plain.filter((w) => w.object === bare && (w.text !== null || w.detail) && !(r?.printedFlat && w.code === 'curved_top_unreachable'));
     return r || f || ws.length ? [{ o, bare, key, r, f, ws }] : [];
   });
   const known = new Set(plateObjects.map((o) => bareName(o.name)));
@@ -263,7 +277,7 @@ export function SliceNotification() {
   const noteKey = notes.length ? `${job.id}:n` : null;
   const [held, setHeld] = useState(false);
   const transient = [exported, noteKey, ...perObject.filter((n) => n.r && !n.f && !n.ws.length && !n.r.slant?.why && !n.r.printedFlat).map((n) => n.key),
-    ...Object.keys(orientPrompts).map((id) => `orient${id}`)].filter((k): k is string => !!k && !expired.has(k));
+    ...Object.entries(orientPrompts).map(([id, p]) => `orient${id}${p.pose}`)].filter((k): k is string => !!k && !expired.has(k));
   useEffect(() => {
     if (held) return;
     const timers = transient.map((k) => setTimeout(() => setExpired((e) => new Set(e).add(k)), TRANSIENT_MS));
@@ -275,15 +289,15 @@ export function SliceNotification() {
   const tier = useTier();
   const [tipsOpen, setTipsOpen] = useState(false);
   const tips = [
-    ...Object.keys(orientPrompts).map((id) => {
+    ...Object.entries(orientPrompts).map(([id, p]) => {
       const o = plateObjects.find((x) => String(x.id) === id);
-      return o && !expired.has(`orient${id}`) && (
+      return o && !expired.has(`orient${id}${p.pose}`) && (
         <div key={`orient${id}`} className="notification done">
           <button className="notif-close icon-btn" aria-label="Close" onClick={() => dismissOrientPrompt(o.id)}>
             <Glyph name="close" size={14} />
           </button>
           <div className="notif-title">{bareName(o.name)}</div>
-          <div className="notif-body">Tip: Stand this part upright to use less support<Sep/><button type="button" className="notif-link" onClick={() => void import('../plater/orientPrompt').then((m) => m.confirmOrientPrompt(o.id))}>Apply</button></div>
+          <div className="notif-body">Tip: Turn this part to use less support<Sep/><button type="button" className="notif-link" onClick={() => void import('../plater/orientPrompt').then((m) => m.confirmOrientPrompt(o.id))}>Apply</button></div>
         </div>
       );
     }),
@@ -330,6 +344,7 @@ export function SliceNotification() {
         <div className="notification warning" role="alert">
           <div className="notif-title">Model extends outside the build volume</div>
           <div className="notif-body">{outside}</div>
+          {bedFix && <div className="notif-body notif-actions"><button type="button" className="notif-link" onClick={() => bedFix.run()}>{bedFix.label}</button></div>}
         </div>
       )}
       {suggest.length > 0 && !closed.has(`pip${suggestIds}`) && (
@@ -344,7 +359,7 @@ export function SliceNotification() {
         <div key={`cnc${key}`} className="notification curve-failed" role="alert">
           <div className="notif-title notif-sentence">Oops! Couldn't slice {f.label} with {f.method}</div>
           <div className="notif-body">{f.why[0].toUpperCase() + f.why.slice(1)}</div>
-          <WarningLines warnings={ws.filter((w) => w.code !== 'conformal_flat_fallback')} open={details.has(key)} onToggle={() => toggleDetails(key)} />
+          <WarningLines warnings={ws.filter((w) => w.code !== 'conformal_flat_fallback' && w.code !== 'stress_flat')} open={details.has(key)} onToggle={() => toggleDetails(key)} />
           <div className="notif-body notif-actions">
             <button type="button" className="notif-link" onClick={() => sliceFlatInstead([f])}>Slice flat instead</button>
             {f.tryDuct && <button type="button" className="notif-link" onClick={() => tryIgnoreDuct()}>Try Ignore cooling duct</button>}

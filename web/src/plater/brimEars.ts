@@ -1,6 +1,6 @@
 import { objectValues } from '../profiles/view';
 import * as THREE from 'three';
-import { effectiveConfig, getState, markStale, setState, type PlateObject, type State } from '../state/store';
+import { effectiveConfig, getState, setState, type PlateObject, type State } from '../state/store';
 import { undoable } from '../state/history';
 import { instanceMatrix } from './geometry';
 
@@ -14,7 +14,7 @@ export function defaultEarRadius(s: State = getState()): number {
 }
 
 export const setEars = (id: number, ears: Ear[], name: string) =>
-  undoable(name, () => setState((s) => ({ objects: s.objects.map((o) => (o.id === id ? { ...o, brimEars: ears } : o)), job: markStale(s.job) })));
+  undoable(name, () => setState((s) => ({ objects: s.objects.map((o) => (o.id === id ? { ...o, brimEars: ears } : o)) })));
 
 type P = [number, number];
 

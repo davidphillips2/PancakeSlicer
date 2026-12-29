@@ -16,6 +16,8 @@
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <nlohmann/json.hpp>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <cctype>
@@ -27,6 +29,7 @@
 #include <ios>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -566,8 +569,7 @@ std::string save_head_envelope(const HeadEnvelope &envelope)
             b["nozzle"] = true;
         if (box.block)
             b["block"] = true;
-        if (box.duct)
-            b["duct"] = true;
+        b["duct"] = box.duct;
         boxes.emplace_back(std::move(b));
     }
     j["boxes"] = std::move(boxes);
@@ -600,26 +602,43 @@ void HeadLibrary::load_locked() const
             if (it->path().extension() == ".json")
                 files.emplace_back(it->path());
         std::sort(files.begin(), files.end());
-        for (const fs::path &file : files) {
-            std::string json_text;
-            try {
-                boost::nowide::ifstream in(file.string());
-                std::stringstream       ss;
-                ss << in.rdbuf();
-                json_text = ss.str();
-                HeadEnvelope head = load_head_envelope(json_text);
-                m_sources[head.id] = file.string();
-                m_heads[head.id]  = std::move(head);
-            } catch (const std::exception &err) {
-                const auto json = nlohmann::json::parse(json_text, nullptr, false);
-                std::string id = json.is_object() && json.contains("id") && json["id"].is_string() ?
-                                     json["id"].get<std::string>() : file.stem().string();
-                if (id.empty())
-                    id = file.stem().string();
-                m_heads.erase(id);
-                m_sources.erase(id);
-                BOOST_LOG_TRIVIAL(error) << "Skipping non-planar head " << file.string() << ": " << err.what();
+        struct HeadFile
+        {
+            std::string                 json_text;
+            std::optional<HeadEnvelope> head;
+            std::string                 error;
+        };
+        std::vector<HeadFile> heads(files.size());
+        tbb::this_task_arena::isolate([&files, &heads]() {
+            tbb::parallel_for(size_t(0), files.size(), [&files, &heads](size_t i) {
+                HeadFile &out = heads[i];
+                try {
+                    boost::nowide::ifstream in(files[i].string());
+                    std::stringstream       ss;
+                    ss << in.rdbuf();
+                    out.json_text = ss.str();
+                    out.head      = load_head_envelope(out.json_text);
+                } catch (const std::exception &err) {
+                    out.error = err.what();
+                }
+            });
+        });
+        for (size_t i = 0; i < files.size(); ++i) {
+            const fs::path &file = files[i];
+            HeadFile       &read = heads[i];
+            if (read.head) {
+                m_sources[read.head->id] = file.string();
+                m_heads[read.head->id]   = std::move(*read.head);
+                continue;
             }
+            const auto  json = nlohmann::json::parse(read.json_text, nullptr, false);
+            std::string id   = json.is_object() && json.contains("id") && json["id"].is_string() ?
+                                   json["id"].get<std::string>() : file.stem().string();
+            if (id.empty())
+                id = file.stem().string();
+            m_heads.erase(id);
+            m_sources.erase(id);
+            BOOST_LOG_TRIVIAL(error) << "Skipping non-planar head " << file.string() << ": " << read.error;
         }
     }
     m_loaded = true;

@@ -22,9 +22,6 @@
 #include <numeric>
 #include <vector>
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-#include <libslic3r/SLA/Hollowing.hpp>
-#endif
 
 namespace Slic3r {
 
@@ -278,12 +275,6 @@ IndexedMesh::query_ray_hit(const Vec3d &s, const Vec3d &dir) const
     igl::Hit<float> hit{-1, -1, 0.f, 0.f, 0.f};
     hit.t = std::numeric_limits<float>::infinity();
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-    if (! m_holes.empty()) {
-
-        return filter_hits(query_ray_hits(s, dir));
-    }
-#endif
 
     m_aabb->intersect_ray(*m_tm, s, dir, hit);
     hit_result ret(*this);
@@ -324,86 +315,6 @@ IndexedMesh::query_ray_hits(const Vec3d &s, const Vec3d &dir) const
 }
 
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-IndexedMesh::hit_result IndexedMesh::filter_hits(
-    const std::vector<IndexedMesh::hit_result>& object_hits) const
-{
-    assert(! m_holes.empty());
-    hit_result out(*this);
-
-    if (object_hits.empty())
-        return out;
-
-    const Vec3d& s = object_hits.front().source();
-    const Vec3d& dir = object_hits.front().direction();
-
-    struct HoleHit {
-        HoleHit(float t_p, const Vec3d& normal_p, bool entry_p) :
-            t(t_p), normal(normal_p), entry(entry_p) {}
-        float t;
-        Vec3d normal;
-        bool entry;
-    };
-    std::vector<HoleHit> hole_isects;
-    hole_isects.reserve(m_holes.size());
-
-    auto sf = s.cast<float>();
-    auto dirf = dir.cast<float>();
-
-    for (const sla::DrainHole& hole : m_holes) {
-        std::array<std::pair<float, Vec3d>, 2> isects;
-        if (hole.get_intersections(sf, dirf, isects)) {
-            if (isects[0].first > 0.f) hole_isects.emplace_back(isects[0].first, isects[0].second, true);
-            if (isects[1].first > 0.f) hole_isects.emplace_back(isects[1].first, isects[1].second, false);
-        }
-    }
-
-    std::sort(hole_isects.begin(), hole_isects.end(),
-              [](const HoleHit& a, const HoleHit& b) { return a.t < b.t; });
-
-    int hole_nested = 0;
-    int object_nested = 0;
-    for (int dry_run=1; dry_run>=0; --dry_run) {
-        hole_nested = -hole_nested;
-        object_nested = -object_nested;
-
-        bool is_hole = false;
-        bool is_entry = false;
-        const HoleHit* next_hole_hit = hole_isects.empty() ? nullptr : &hole_isects.front();
-        const hit_result* next_mesh_hit = &object_hits.front();
-
-        while (next_hole_hit || next_mesh_hit) {
-            if (next_hole_hit && next_mesh_hit)
-                is_hole = (next_hole_hit->t < next_mesh_hit->m_t);
-            else
-                is_hole = next_hole_hit;
-            is_entry = is_hole ? next_hole_hit->entry : ! next_mesh_hit->is_inside();
-
-            if (! dry_run) {
-                if (! is_hole && hole_nested == 0) {
-                    return *next_mesh_hit;
-                }
-                if (is_hole && ! is_entry && object_nested != 0) {
-                    out.m_t = next_hole_hit->t;
-                    out.m_normal = next_hole_hit->normal;
-                    out.m_source = s;
-                    out.m_dir = dir;
-                    return out;
-                }
-            }
-
-            (is_hole ? hole_nested : object_nested) += (is_entry ? 1 : -1);
-
-            if (is_hole && next_hole_hit++ == &hole_isects.back())
-                next_hole_hit = nullptr;
-            if (! is_hole && next_mesh_hit++ == &object_hits.back())
-                next_mesh_hit = nullptr;
-        }
-    }
-
-    return out;
-}
-#endif
 
 
 double IndexedMesh::squared_distance(const Vec3d &p, int& i, Vec3d& c) const {

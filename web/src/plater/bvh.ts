@@ -119,6 +119,18 @@ export function supportBvh(bvh: Bvh, p: ArrayLike<number>, index: ArrayLike<numb
   return best;
 }
 
+export function boxHitsBvh({ bounds, nodes }: Bvh, min: ArrayLike<number>, max: ArrayLike<number>): boolean {
+  let top = 0;
+  stack[top++] = 0;
+  while (top) {
+    const i = stack[--top], b = 6 * i;
+    if (min[0] > bounds[b + 3] || max[0] < bounds[b] || min[1] > bounds[b + 4] || max[1] < bounds[b + 1] || min[2] > bounds[b + 5] || max[2] < bounds[b + 2]) continue;
+    if (nodes[2 * i + 1] & LEAF) return true;
+    stack[top++] = nodes[2 * i], stack[top++] = i + 1;
+  }
+  return false;
+}
+
 export function raycastBvh(bvh: Bvh, p: ArrayLike<number>, index: ArrayLike<number>, o: ArrayLike<number>, d: ArrayLike<number>, far = Infinity, out?: { tri: number }): number {
   const { bounds, nodes, tris } = bvh;
   const ox = o[0], oy = o[1], oz = o[2], dx = d[0], dy = d[1], dz = d[2];

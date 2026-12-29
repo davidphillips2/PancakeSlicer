@@ -1,0 +1,64 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "dev",
+      "displayName": "Dev",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-dev",
+      "cacheVariables": {
+        "CMAKE_PROJECT_OrcaSlicer_INCLUDE": "${sourceDir}/dev.cmake",
+        "CMAKE_BUILD_TYPE": "Release",
+        "SLIC3R_GUI": "OFF",
+        "SLIC3R_FAST_LINKER": "ON",
+        "SLIC3R_PCH": "OFF",
+        "BUILD_TESTS": "OFF",
+        "SLIC3R_BUILD_SLICE_TOOL": "ON"
+      }
+    },
+    {
+      "name": "dev-tests",
+      "displayName": "Dev with unit tests",
+      "inherits": "dev",
+      "cacheVariables": {
+        "BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "dev-relwithdebinfo",
+      "displayName": "Dev with line tables",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/../build-dev-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "targets": [
+        "nonplanar_slice_tool"
+      ]
+    },
+    {
+      "name": "dev-tests",
+      "configurePreset": "dev-tests"
+    },
+    {
+      "name": "dev-relwithdebinfo",
+      "configurePreset": "dev-relwithdebinfo",
+      "targets": [
+        "nonplanar_slice_tool"
+      ]
+    }
+  ]
+}

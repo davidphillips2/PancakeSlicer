@@ -6,6 +6,7 @@ import { getState, updateObject } from '../state/store';
 import { promptDialog } from '../actions';
 import { IconButton } from './Icon';
 import { copyToClipboard } from '../clipboard';
+import { lengthDigits, useUnits } from '../units';
 
 async function editToScale(current: number) {
   const text = await promptDialog('Edit to scale', fmt(current));
@@ -24,6 +25,7 @@ async function editToScale(current: number) {
 const FIRST = '#40bfbf', SECOND = '#bf40bf', ORCA = '#009688', AXES = ['#ff3c5b', '#64c818', '#2f88e9'];
 
 export default function MeasurePanel() {
+  useUnits();
   const { first, second } = useSyncExternalStore(subscribeMeasure, measureState);
   const m = first && second ? measure(first, second) : null;
   const xyz = m && distanceComponents(m);
@@ -50,7 +52,7 @@ export default function MeasurePanel() {
         ])}
         {xyz && (['X', 'Y', 'Z'] as const).map((a, k) => [
           <span key={`${a}l`} style={{ color: AXES[k] }}>{a}:</span>,
-          <input key={`${a}v`} className="text num manip-num" aria-label={`Distance ${a}`} value={xyz.getComponent(k).toFixed(2)} disabled readOnly />,
+          <input key={`${a}v`} className="text num manip-num" aria-label={`Distance ${a}`} value={lengthDigits(xyz.getComponent(k), 2)} disabled readOnly />,
           <span key={`${a}c`} />,
         ])}
       </div>

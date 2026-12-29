@@ -1,9 +1,10 @@
-import { IDLE_JOB, getState, markStale, newId, setState, subscribeStore, toast, type JobView, type PlateObject, type State } from '../state/store';
+import { IDLE_JOB, getState, newId, setState, subscribeStore, toast, type JobView, type PlateObject, type State } from '../state/store';
 import { documentGeneration, undoable } from '../state/history';
 import { bedArea, canExport, exportFilename, slice } from '../actions';
 import { arrange, nextFreeSpot } from './geometry';
+import { objectValues, selectionValues } from '../profiles/view';
 import { promptDialog } from '../components/Ask';
-import { hasPrintableObjects } from '../slice-input';
+import { hasPrintableObjects, plateSignature } from '../slice-input';
 
 export const OBJECT_DRAG = 'application/x-orca-object';
 
@@ -29,7 +30,7 @@ function showPlate(s: State, index: number): Partial<State> {
   if (s.job.state === 'done' || s.job.state === 'failed') plateJobs.set(s.plateIndex, s.job);
   const job = plateJobs.get(index) ?? IDLE_JOB;
   plateJobs.delete(index);
-  return { projectPlates: plates, objects: target.objects, events: target.events ?? [], plateIndex: index, selected: null, gizmo: 'none', job };
+  return { projectPlates: plates, wipeTowerPos: s.wipeTowerPos, objects: target.objects, events: target.events ?? [], plateIndex: index, selected: null, gizmo: 'none', job };
 }
 
 export function selectPlate(index: number) {
@@ -38,13 +39,15 @@ export function selectPlate(index: number) {
   undoable('Select plate', () => setState((st) => showPlate(st, index)));
 }
 
-export function addPlate() {
+export const addPlate = () => addPlateWith([], 'Add Plate');
+
+export function addPlateWith(objects: PlateObject[], action: string) {
   const s = getState();
   if (!canAddPlate(s) || busy(s)) return;
-  undoable('Add Plate', () => setState((st) => {
+  undoable(action, () => setState((st) => {
     const plates = listedPlates(st);
     const index = Math.max(...plates.map((p) => p.index)) + 1;
-    return showPlate({ ...st, projectPlates: [...plates, { index, name: '', origin: [0, 0], settings: {}, objects: [], events: [] }] }, index);
+    return showPlate({ ...st, projectPlates: [...plates, { index, name: '', origin: [0, 0], settings: {}, objects, events: [] }] }, index);
   }));
 }
 
@@ -55,7 +58,8 @@ export function duplicatePlate() {
     const plates = listedPlates(st);
     const index = Math.max(...plates.map((p) => p.index)) + 1;
     const objects = st.objects.map((o) => ({ ...o, id: newId(), settings: { ...o.settings }, instances: o.instances.map((i) => ({ ...i, id: newId() })) }));
-    return showPlate({ ...st, projectPlates: [...plates, { index, name: '', origin: [0, 0], settings: {}, objects, events: [] }] }, index);
+    return showPlate({ ...st, projectPlates: [...plates, { index, name: '', origin: [0, 0], settings: { ...plates.find((p) => p.index === st.plateIndex)?.settings }, objects, events: st.events.map((e) => ({ ...e })) }],
+      wipeTowerPos: st.wipeTowerPos[st.plateIndex] ? { ...st.wipeTowerPos, [index]: st.wipeTowerPos[st.plateIndex] } : st.wipeTowerPos }, index);
   }));
 }
 
@@ -88,7 +92,6 @@ export function setPlateSettings(name: string, settings: Record<string, string>)
     const plates = listedPlates(st);
     return {
       projectPlates: plates.map((p) => (p.index === st.plateIndex ? { ...p, name, settings: { ...Object.fromEntries(Object.entries(p.settings).filter(([k]) => !(PLATE_KEYS as readonly string[]).includes(k))), ...settings } } : p)),
-      job: markStale(st.job),
     };
   }));
 }
@@ -132,6 +135,11 @@ export async function editPlateName() {
   if (name !== null) renamePlate(plate.index, name);
 }
 
+export const packing = (s: State, objects = s.objects) => ({
+  whole: [selectionValues(s, 'process'), ...s.objects.map((o) => objectValues(s, o.id)), ...objects.map((o) => ({ state: 'ready', values: { nonplanar_mode: o.settings.nonplanar_mode } }))]
+    .some(({ state, values }) => state !== 'ready' || String(values.nonplanar_mode ?? 'off') !== 'off'),
+});
+
 export function moveToPlate(ids: number[], index: number, shift?: [number, number]) {
   const s = getState();
   if (index === s.plateIndex || !ids.length || plateLocked(s, index)) return;
@@ -144,12 +152,12 @@ export function moveToPlate(ids: number[], index: number, shift?: [number, numbe
     for (const o of moving) {
       if (shift) { placed = [...placed, shiftTo(o, o.instances[0].x - shift[0], o.instances[0].y - shift[1])]; continue; }
       const spot = placed.length ? nextFreeSpot(placed, o, area) : null;
-      placed = spot ? [...placed, shiftTo(o, spot.x, spot.y)] : arrange([...placed, o], area);
+      placed = spot ? [...placed, shiftTo(o, spot.x, spot.y)] : arrange([...placed, o], area, packing(st, [...placed, o]));
     }
     return {
       objects: st.objects.filter((o) => !ids.includes(o.id)),
       projectPlates: st.projectPlates.map((p) => (p.index === index ? { ...p, objects: placed } : p)),
-      selected: null, job: markStale(st.job),
+      selected: null,
     };
   }));
 }
@@ -168,10 +176,26 @@ export function setPlateJob(index: number, job: JobView) {
 
 export const clearPlateJobs = () => plateJobs.clear();
 
+const judged = new WeakMap<JobView, { revision: number; job: JobView }>();
+function judgedJob(s: State): JobView {
+  const { job, docRevision: revision } = s;
+  if (!job.plateSignature || job.stale) return job;
+  let known = judged.get(job);
+  if (known?.revision !== revision) judged.set(job, known = { revision, job: job.plateSignature === plateSignature(s) ? job : { ...job, stale: true } });
+  return known.job;
+}
+
 function asPlate(s: State, index: number): State | null {
   const plate = currentPlates(s).find((p) => p.index === index);
-  return plate ? { ...s, projectPlates: currentPlates(s), objects: plate.objects, events: plate.events ?? [], plateIndex: index, job: plateJob(s, index) } : null;
+  if (!plate) return null;
+  const at = { ...s, projectPlates: currentPlates(s), objects: plate.objects, events: plate.events ?? [], plateIndex: index, job: plateJob(s, index) };
+  return index === s.plateIndex ? at : { ...at, job: judgedJob(at) };
 }
+
+export const plateSignatureAt = (s: State, index: number) => {
+  const plate = listedPlates(s).some((p) => p.index === index) && (index === s.plateIndex ? s : asPlate(s, index));
+  return plate ? plateSignature(plate) : null;
+};
 
 const settled = (generation: number, index: number) => new Promise<void>((resolve) => {
   const check = () => { if (documentGeneration() !== generation || getState().plateIndex !== index || !busy(getState())) { stop(); resolve(); } };

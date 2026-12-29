@@ -29,8 +29,8 @@ func TestNozzlePresetsUpgradeKeepsRollbackBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(upgraded.Document["schema"]) != "14" || len(upgraded.Migrations) != 1 {
-		t.Fatalf("got schema %s and migrations %+v, want schema 14 and one migration", upgraded.Document["schema"], upgraded.Migrations)
+	if string(upgraded.Document["schema"]) != "15" || len(upgraded.Migrations) != 1 {
+		t.Fatalf("got schema %s and migrations %+v, want schema 15 and one migration", upgraded.Document["schema"], upgraded.Migrations)
 	}
 	backup, err := os.ReadFile(filepath.Join(store.dir, upgraded.Migrations[0].Backup))
 	if err != nil {

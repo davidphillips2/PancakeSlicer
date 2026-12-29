@@ -2,6 +2,9 @@
 #define slic3r_VoronoiUtils_hpp_
 
 #include <boost/polygon/polygon.hpp>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
 #include <iterator>
 #include <limits>
 
@@ -42,11 +45,22 @@ template<typename PT> struct PointCellRange
 class VoronoiUtils
 {
 public:
-    static Vec2i64 to_point(const VoronoiDiagram::vertex_type *vertex);
+    static Vec2i64 to_point(const VoronoiDiagram::vertex_type *vertex)
+    {
+        assert(vertex != nullptr);
+        return to_point(*vertex);
+    }
 
-    static Vec2i64 to_point(const VoronoiDiagram::vertex_type &vertex);
+    static Vec2i64 to_point(const VoronoiDiagram::vertex_type &vertex)
+    {
+        const double x = vertex.x(), y = vertex.y();
+        assert(is_finite(vertex) && is_in_range<int64_t>(x) && is_in_range<int64_t>(y));
 
-    static bool is_finite(const VoronoiDiagram::vertex_type &vertex);
+        constexpr double before_half = 0.49999999999999994;
+        return { int64_t(x + std::copysign(before_half, x)), int64_t(y + std::copysign(before_half, y)) };
+    }
+
+    static bool is_finite(const VoronoiDiagram::vertex_type &vertex) { return std::isfinite(vertex.x()) && std::isfinite(vertex.y()); }
 
     static VoronoiDiagram::vertex_type make_rotated_vertex(VoronoiDiagram::vertex_type &vertex, double angle);
 

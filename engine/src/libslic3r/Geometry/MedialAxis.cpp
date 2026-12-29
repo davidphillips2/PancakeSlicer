@@ -1,5 +1,6 @@
 #include <boost/log/trivial.hpp>
 #include "MedialAxis.hpp"
+#include "libslic3r/SVG.hpp"
 
 #include <boost/polygon/polygon.hpp>
 #include <cassert>

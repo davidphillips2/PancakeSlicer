@@ -3,7 +3,7 @@ import type { FeedUnit } from '../printers/feeds';
 import type { ScaleRow } from './auto-rules';
 import type { SpeedModel } from './speed-rules';
 
-export const LIBRARY_SCHEMA = 14;
+export const LIBRARY_SCHEMA = 15;
 
 export interface ArchivedMark { at: number; operationId: string }
 interface RecordBase { id: string; name: string; revision: number; archived?: ArchivedMark; edited?: string }
@@ -30,6 +30,7 @@ export interface FilamentRecord extends RecordBase {
   product: string;
   settings?: Config;
   aliases?: string[];
+  printers?: string[];
 }
 export interface CalibrationRecord {
   id: string; revision: number; filament: string; printer: string; extruder: number; nozzle: number; volume?: string; values: Config;
@@ -37,6 +38,7 @@ export interface CalibrationRecord {
 export interface ProcessRecord extends RecordBase {
   product?: string;
   values?: Config; scales?: ScaleRow[]; preferredHeight?: number; heightRule?: string; speedModel?: SpeedModel;
+  printers?: string[];
 }
 export interface LibraryRecords {
   schema: typeof LIBRARY_SCHEMA; revision: number; epoch?: string;

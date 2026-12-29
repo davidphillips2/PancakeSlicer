@@ -228,22 +228,21 @@ namespace agg
     public:
         static T rgb_from_sRGB(int8u x)
         {
-            return lut.dir(x);
+            return lut().dir(x);
         }
 
         static int8u rgb_to_sRGB(T x)
         {
-            return lut.inv(x);
+            return lut().inv(x);
         }
 
     private:
-        static sRGB_lut<T> lut;
+        static const sRGB_lut<T>& lut()
+        {
+            static const sRGB_lut<T> table;
+            return table;
+        }
     };
-
-    // Definition of sRGB_conv_base::lut. Due to the fact that this a template, 
-    // we don't need to place the definition in a cpp file. Hurrah.
-    template<class T>
-    sRGB_lut<T> sRGB_conv_base<T>::lut;
 
     // Wrapper for sRGB-linear conversion. 
     // Base template is undefined, specializations are provided below.

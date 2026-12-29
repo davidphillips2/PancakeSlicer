@@ -2,6 +2,7 @@
 //CuraEngine is released under the terms of the AGPLv3 or higher.
 
 #include "TreeNode.hpp"
+#include "DistanceField.hpp"
 
 #include "../../Geometry.hpp"
 #include "libslic3r/libslic3r.h"
@@ -65,7 +66,7 @@ NodeSPtr Node::addChild(NodeSPtr& new_child)
 
 void Node::propagateToNextLayer(
     std::vector<NodeSPtr>& next_trees,
-    const Polygons& next_outlines,
+    const OutlineBlocks& next_outlines,
     const EdgeGrid::Grid& outline_locator,
     const coord_t prune_distance,
     const coord_t smooth_magnitude,
@@ -153,11 +154,6 @@ NodeSPtr Node::closestNode(const Point& loc)
     return result;
 }
 
-bool inside(const Polygons &polygons, const Point &p)
-{
-    return contains(polygons, p, true);
-}
-
 bool lineSegmentPolygonsIntersection(const Point& a, const Point& b, const EdgeGrid::Grid& outline_locator, Point& result, const coord_t within_max_dist)
 {
     struct Visitor {
@@ -189,12 +185,12 @@ bool lineSegmentPolygonsIntersection(const Point& a, const Point& b, const EdgeG
     return false;
 }
 
-bool Node::realign(const Polygons& outlines, const EdgeGrid::Grid& outline_locator, std::vector<NodeSPtr>& rerooted_parts)
+bool Node::realign(const OutlineBlocks& outlines, const EdgeGrid::Grid& outline_locator, std::vector<NodeSPtr>& rerooted_parts)
 {
     if (outlines.empty())
         return false;
 
-    if (inside(outlines, m_p)) {
+    if (outlines.contains_or_touches(m_p)) {
         Point coll;
         bool reground_me = false;
         m_children.erase(std::remove_if(m_children.begin(), m_children.end(), [&](const NodeSPtr &child) {

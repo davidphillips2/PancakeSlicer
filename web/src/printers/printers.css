@@ -30,10 +30,7 @@
 :where(.orca-parity) .send-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-1) var(--s-6); }
 :where(.orca-parity) .send-options .modal-check { align-items: center; white-space: nowrap; min-height: var(--h-control); font: var(--t-body); }
 :where(.orca-parity) .send-options .control-check { flex: none; }
-:where(.orca-parity) .send-filaments { display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
-:where(.orca-parity) .send-filaments > li { display: flex; align-items: center; gap: var(--s-2); min-width: 0; font: var(--t-body); }
 :where(.orca-parity) .send-filament-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-:where(.orca-parity) .send-arrow { color: var(--ink-3); }
 :where(.orca-parity) .ams-swatch { display: inline-block; width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 40%, transparent); flex: none; }
 :where(.orca-parity) .send-note { margin: 0; color: var(--ink-2); font: var(--t-small); }
 
@@ -60,19 +57,26 @@
 :where(.orca-parity) .printer-live:hover .printer-live-text { text-decoration: underline; }
 :where(.orca-parity) .printer-live-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-:where(.orca-parity) .print-rings { display: inline-flex; flex: none; align-items: center; gap: var(--s-1); }
+:where(.orca-parity) .print-rings { display: flex; flex: 0 1 calc(var(--rings) * 32px - 4px); min-width: 28px; overflow: clip; overflow-clip-margin: 8px; align-items: center; justify-content: flex-end; gap: var(--s-2); }
 :where(.orca-parity) .print-ring { position: relative; display: inline-grid; place-items: center; flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: var(--sunken); color: var(--ink); font: var(--t-small); font-size: 10px; line-height: 1; letter-spacing: 0; cursor: pointer; }
 :where(.orca-parity) .print-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
 :where(.orca-parity) .print-ring circle { fill: none; stroke-width: 2.5; }
 :where(.orca-parity) .print-ring-track { stroke: var(--line-strong); }
-:where(.orca-parity) .print-ring-done { stroke: var(--success); transition: stroke-dashoffset .4s ease-out; }
-:where(.orca-parity) .print-ring[data-paused] .print-ring-done { stroke: var(--changed); }
+:where(.orca-parity) .print-ring-done { stroke: var(--success); }
+:where(.orca-parity) .print-ring[data-ring=paused] .print-ring-done { stroke: var(--changed); }
+:where(.orca-parity) .print-ring[data-ring=error] .print-ring-done { stroke: var(--danger); }
+:where(.orca-parity) .print-ring[data-ring=offline] { color: var(--ink-disabled); }
+:where(.orca-parity) .print-ring[data-ring=offline] .print-ring-track { stroke: var(--line); stroke-dasharray: 3 2.5; }
+:where(.orca-parity) .print-ring-more[data-state=open] { background: var(--hover); }
+:where(.orca-parity) .print-ring-more:not([data-ring]) { border: 1px solid var(--line-strong); }
+:where(.orca-parity) .print-ring-icon { margin-right: var(--s-3); vertical-align: middle; cursor: inherit; }
+:root.orca-parity .print-rings > .print-ring { min-width: 0; min-height: 0; }
+@media (pointer: coarse), (max-width: 599px) { :where(.orca-parity) .print-rings > .print-ring::after { content: ''; position: absolute; inset: -8px -2px; } }
 :where(.orca-parity) .print-ring:hover .print-ring-track { stroke: var(--ink-3); }
 :where(.orca-parity) .print-ring-name { position: relative; max-width: 22px; overflow: hidden; white-space: nowrap; }
 :where(.orca-parity) .print-ring-name[data-long] { font-size: 8px; }
 :where(.orca-parity) .print-ring-name[data-longer] { font-size: 7px; }
 :where(.orca-parity) .print-ring-mark { position: absolute; right: -3px; bottom: -3px; min-width: 11px; height: 11px; padding: 0 2px; border-radius: 6px; background: var(--surface); box-shadow: 0 0 0 1px var(--line-strong); color: var(--ink-2); font-size: 7px; line-height: 11px; text-align: center; }
-@media (max-width: 599px) { :where(.orca-parity) .print-rings, :where(.orca-parity) .printer-live-wide { display: none; } }
+@media (max-width: 599px) { :where(.orca-parity) .printer-live-wide { display: none; } }
 @media (min-width: 600px) { :where(.orca-parity) .printer-live-narrow { display: none; } }
-:where(.orca-parity) .tray-filament { color: var(--ink-2); }
-:where(.orca-parity) .tray-dot { margin-right: var(--s-2); vertical-align: -2px; }
+:where(.orca-parity) .send-body > .device-camera-off { display: none; }

@@ -978,6 +978,8 @@ EdgeGrid::Grid::ClosestPointResult EdgeGrid::Grid::closest_point_signed_distance
 		bbox.min(1) > bbox.max(1))
 		return result;
 	double d_min = double(search_radius);
+	double d_min2 = d_min * d_min;
+	coord_t r_int = search_radius;
 	int sign_min = 0;
 	double l2_seg_min = 1.;
 	for (int r = bbox.min(1); r <= bbox.max(1); ++ r) {
@@ -990,30 +992,40 @@ EdgeGrid::Grid::ClosestPointResult EdgeGrid::Grid::closest_point_signed_distance
 				size_t ipt = m_cell_data[i].second;
 				const Slic3r::Point &p1 = contour.segment_start(ipt);
 				const Slic3r::Point &p2 = contour.segment_end(ipt);
+				if (pt(0) + r_int < std::min(p1(0), p2(0)) || pt(0) - r_int > std::max(p1(0), p2(0)) ||
+					pt(1) + r_int < std::min(p1(1), p2(1)) || pt(1) - r_int > std::max(p1(1), p2(1)))
+					continue;
 				const Slic3r::Point v_seg = p2 - p1;
 				const Slic3r::Point v_pt  = pt - p1;
 				int64_t t_pt = int64_t(v_seg(0)) * int64_t(v_pt(0)) + int64_t(v_seg(1)) * int64_t(v_pt(1));
 				int64_t l2_seg = int64_t(v_seg(0)) * int64_t(v_seg(0)) + int64_t(v_seg(1)) * int64_t(v_seg(1));
 				if (t_pt < 0) {
-					double dabs = sqrt(int64_t(v_pt(0)) * int64_t(v_pt(0)) + int64_t(v_pt(1)) * int64_t(v_pt(1)));
-					if (dabs < d_min) {
-						const Slic3r::Point &p0 = contour.segment_prev(ipt);
-						Slic3r::Point v_seg_prev = p1 - p0;
-						int64_t t2_pt = int64_t(v_seg_prev(0)) * int64_t(v_pt(0)) + int64_t(v_seg_prev(1)) * int64_t(v_pt(1));
-						if (t2_pt > 0) {
-							d_min = dabs;
-							int64_t det = int64_t(v_seg_prev(0)) * int64_t(v_seg(1)) - int64_t(v_seg_prev(1)) * int64_t(v_seg(0));
-							assert(det != 0);
-							sign_min = (det > 0) ? 1 : -1;
-							result.contour_idx = contour_idx;
-							result.start_point_idx = ipt;
-							result.t = 0.;
+					int64_t d2_int = int64_t(v_pt(0)) * int64_t(v_pt(0)) + int64_t(v_pt(1)) * int64_t(v_pt(1));
+					if (double(d2_int) <= d_min2) {
+						double dabs = sqrt(d2_int);
+						if (dabs < d_min) {
+							const Slic3r::Point &p0 = contour.segment_prev(ipt);
+							Slic3r::Point v_seg_prev = p1 - p0;
+							int64_t t2_pt = int64_t(v_seg_prev(0)) * int64_t(v_pt(0)) + int64_t(v_seg_prev(1)) * int64_t(v_pt(1));
+							if (t2_pt > 0) {
+								d_min = dabs;
+								d_min2 = d_min * d_min;
+								r_int = coord_t(std::ceil(d_min));
+								int64_t det = int64_t(v_seg_prev(0)) * int64_t(v_seg(1)) - int64_t(v_seg_prev(1)) * int64_t(v_seg(0));
+								assert(det != 0);
+								sign_min = (det > 0) ? 1 : -1;
+								result.contour_idx = contour_idx;
+								result.start_point_idx = ipt;
+								result.t = 0.;
 #ifndef NDEBUG
-							Vec2d vfoot = (p1 - pt).cast<double>();
-							double dist_foot = vfoot.norm();
-							double dist_foot_err = dist_foot - d_min;
-							assert(std::abs(dist_foot_err) < 1e-7 * d_min);
+								Vec2d vfoot = (p1 - pt).cast<double>();
+								double dist_foot = vfoot.norm();
+								double dist_foot_err = dist_foot - d_min;
+								assert(std::abs(dist_foot_err) < 1e-7 * d_min);
 #endif
+								if (d_min == 0.)
+									goto closest_done;
+							}
 						}
 					}
 				}
@@ -1022,27 +1034,35 @@ EdgeGrid::Grid::ClosestPointResult EdgeGrid::Grid::closest_point_signed_distance
 				} else {
 					assert(t_pt >= 0 && t_pt <= l2_seg);
 					int64_t d_seg = int64_t(v_seg(1)) * int64_t(v_pt(0)) - int64_t(v_seg(0)) * int64_t(v_pt(1));
-					double d = double(d_seg) / sqrt(double(l2_seg));
-					double dabs = std::abs(d);
-					if (dabs < d_min) {
-						d_min = dabs;
-						sign_min = (d_seg < 0) ? -1 : ((d_seg == 0) ? 0 : 1);
-						l2_seg_min = l2_seg;
-						result.contour_idx = contour_idx;
-						result.start_point_idx = ipt;
-						result.t = t_pt;
+					double d_seg_d = double(d_seg);
+					if (d_seg_d * d_seg_d <= d_min2 * double(l2_seg) * (1.0 + 1e-12)) {
+						double d = d_seg_d / sqrt(double(l2_seg));
+						double dabs = std::abs(d);
+						if (dabs < d_min) {
+							d_min = dabs;
+							d_min2 = d_min * d_min;
+							r_int = coord_t(std::ceil(d_min));
+							sign_min = (d_seg < 0) ? -1 : ((d_seg == 0) ? 0 : 1);
+							l2_seg_min = l2_seg;
+							result.contour_idx = contour_idx;
+							result.start_point_idx = ipt;
+							result.t = t_pt;
 #ifndef NDEBUG
-						Vec2d foot = p1.cast<double>() * (1. - result.t / l2_seg_min) + p2.cast<double>() * (result.t / l2_seg_min);
-						Vec2d vfoot = foot - pt.cast<double>();
-						double dist_foot = vfoot.norm();
-						double dist_foot_err = dist_foot - d_min;
-						assert(std::abs(dist_foot_err) < 1e-7 || std::abs(dist_foot_err) < 1e-7 * d_min);
+							Vec2d foot = p1.cast<double>() * (1. - result.t / l2_seg_min) + p2.cast<double>() * (result.t / l2_seg_min);
+							Vec2d vfoot = foot - pt.cast<double>();
+							double dist_foot = vfoot.norm();
+							double dist_foot_err = dist_foot - d_min;
+							assert(std::abs(dist_foot_err) < 1e-7 || std::abs(dist_foot_err) < 1e-7 * d_min);
 #endif
+							if (d_min == 0.)
+								goto closest_done;
+						}
 					}
 				}
 			}
 		}
 	}
+closest_done:
     if (result.contour_idx != size_t(-1) && d_min <= double(search_radius)) {
 		result.distance = d_min * sign_min;
 		result.t /= l2_seg_min;

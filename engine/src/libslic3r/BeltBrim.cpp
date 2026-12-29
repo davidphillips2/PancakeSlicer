@@ -368,7 +368,7 @@ void make_belt_brim(PrintObject &object)
     const BrimType bt = cfg.brim_type.value;
     const bool has_outer = bt == btOuterOnly || bt == btOuterAndInner
                         || bt == btAutoBrim  || bt == btEar || bt == btPainted
-                        || bt == btLeadingEdgeOnly;
+                        || bt == btLeadingEdgeOnly || bt == btLiftingEdges;
     const bool has_inner = bt == btInnerOnly || bt == btOuterAndInner;
 
     bc.region = belt_unflatten(

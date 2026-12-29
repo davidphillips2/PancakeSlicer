@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include "libslic3r/Config.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Point.hpp"
 #include <cstddef>
 #include "libslic3r/libslic3r.h"

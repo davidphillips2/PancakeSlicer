@@ -105,18 +105,3 @@ export function draftChanges(s: State, type: PresetType, key: string): Config {
   const k = draftStorageKey(type, key, s.printer), delta = projectDeltaKey(s, type, key), stored = s.libraryDrafts[k];
   return { ...(stored ? changedKeys(stored.values, stored.baseline) : {}), ...(delta ? JSON.parse(delta)[1] as Config : {}) };
 }
-
-export function sharedChanges<T>(before: State, after: State, move: (key: string, from: Config[string] | undefined, to: Config[string] | undefined) => T): [string, T[]][] {
-  const used: [PresetType, string][] = [['machine', after.printer], ['process', after.process], ...slotFilaments(after).map((k) => ['filament', k] as [PresetType, string])];
-  const out: [string, T[]][] = [];
-  for (const [type, key] of new Map(used.map((u) => [JSON.stringify(u), u])).values()) {
-    if (!key) continue;
-    const deltas = (s: State): Config => (type === 'filament' ? s.filamentEdits[key] : s.dirty[type as 'machine' | 'process']) ?? {};
-    const was = deltas(before), now = deltas(after);
-    const savedBefore = savedValues(before, type, key), savedAfter = savedValues(after, type, key);
-    const keys = [...new Set([...Object.keys(was), ...Object.keys(now)])].filter((k) => !sameValue(k, was[k] ?? savedBefore[k], now[k] ?? savedAfter[k]));
-    if (!keys.length) continue;
-    out.push([JSON.stringify([type, key]), keys.map((k) => move(k, was[k] ?? savedBefore[k], now[k] ?? savedAfter[k]))]);
-  }
-  return out;
-}

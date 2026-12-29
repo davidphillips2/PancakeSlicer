@@ -1,5 +1,4 @@
 import type * as THREE from 'three';
-import { T3 } from '../three-runtime';
 
 const EPSILON = 1e-4;
 const LAYER_HEIGHT_CHANGE_STEP = 0.04;
@@ -14,54 +13,59 @@ export function slicingParams(layer: number, first: number, minLayer: number, ma
 
 export const baseProfile = (p: SlicingParams) => [0, p.first, p.first, p.first, p.height, p.layer];
 
-interface Face { lo: number; hi: number; cos: number; sin: number }
-
-function faces(positions: ArrayLike<number>, index: ArrayLike<number> | null, matrix: THREE.Matrix4): Face[] {
-  const out: Face[] = [];
-  const v = [new T3.Vector3(), new T3.Vector3(), new T3.Vector3()];
-  const n = (index ? index.length : positions.length / 3) / 3;
-  let zmin = Infinity;
-  for (let t = 0; t < n; t++) {
-    for (let k = 0; k < 3; k++) {
-      const i = index ? index[3 * t + k] : 3 * t + k;
-      v[k].set(positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]).applyMatrix4(matrix);
-    }
-    const nrm = v[2].clone().sub(v[1]).cross(v[0].clone().sub(v[1])).normalize();
-    const lo = Math.min(v[0].z, v[1].z, v[2].z);
-    zmin = Math.min(zmin, lo);
-    out.push({ lo, hi: Math.max(v[0].z, v[1].z, v[2].z), cos: Math.abs(nrm.z), sin: Math.hypot(nrm.x, nrm.y) });
-  }
-  for (const f of out) f.lo -= zmin, f.hi -= zmin;
-  return out.sort((a, b) => a.lo - b.lo || a.hi - b.hi);
-}
-
-const slopeHeight = (f: Face, dev: number) => Math.min(dev / 0.184, f.cos > 1e-5 ? 1.44 * dev * Math.sqrt(f.sin / f.cos) : Infinity);
-
 export function adaptiveProfile(p: SlicingParams, positions: ArrayLike<number>, index: ArrayLike<number> | null, matrix: THREE.Matrix4, quality: number): number[] {
-  const fs = faces(positions, index, matrix);
   const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
   const dev = quality < 0.5 ? lerp(p.min, p.layer, 2 * quality) : lerp(p.max, p.layer, 2 * (1 - quality));
-  let current = 0;
+  const m = matrix.elements, count = positions.length / 3, world = new Float64Array(3 * count);
+  let zmin = Infinity;
+  for (let i = 0; i < 3 * count; i += 3) {
+    const x = positions[i], y = positions[i + 1], z = positions[i + 2];
+    world[i] = m[0] * x + m[4] * y + m[8] * z + m[12];
+    world[i + 1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+    world[i + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+  }
+  const n = (index ? index.length : count) / 3, low = new Float64Array(n), high = new Float64Array(n), slope = new Float64Array(n), keys = new Float64Array(n);
+  let kept = 0;
+  for (let t = 0; t < n; t++) {
+    const a = 3 * (index ? index[3 * t] : 3 * t), b = 3 * (index ? index[3 * t + 1] : 3 * t + 1), c = 3 * (index ? index[3 * t + 2] : 3 * t + 2);
+    const az = world[a + 2], bz = world[b + 2], cz = world[c + 2];
+    const ux = world[c] - world[b], uy = world[c + 1] - world[b + 1], uz = cz - bz, vx = world[a] - world[b], vy = world[a + 1] - world[b + 1], vz = az - bz;
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, len = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+    const cos = Math.abs(nz / len), lo = Math.min(az, bz, cz);
+    if (lo < zmin) zmin = lo;
+    const tallest = Math.min(dev / 0.184, cos > 1e-5 ? 1.44 * dev * Math.sqrt(Math.hypot(nx / len, ny / len) / cos) : Infinity);
+    if (tallest >= p.max) continue;
+    low[kept] = lo; high[kept] = Math.max(az, bz, cz); slope[kept++] = tallest;
+  }
+  let reach = 0;
+  for (let k = 0; k < kept; k++) {
+    low[k] -= zmin; high[k] -= zmin;
+    reach = Math.max(reach, low[k]);
+  }
+  const fine = Math.min(1e6, 2 ** 52 / (n * (reach + 1)));
+  for (let k = 0; k < kept; k++) keys[k] = Math.round(low[k] * fine) * n + k;
+  const order = keys.subarray(0, kept).sort();
+  const active: number[] = [];
+  let ahead = 0;
   const next = (z: number) => {
-    let height = p.max, id = current, first = false;
-    for (; id < fs.length; id++) {
-      const f = fs[id];
-      if (f.lo >= z) break;
-      if (f.hi > z) {
-        if (!first) { first = true; current = id; }
-        if (f.hi < z + EPSILON) continue;
-        height = Math.min(height, slopeHeight(f, dev));
-      }
+    let height = p.max, live = 0;
+    for (; ahead < kept && low[order[ahead] % n] < z; ahead++) active.push(order[ahead] % n);
+    for (let i = 0; i < active.length; i++) {
+      const f = active[i];
+      if (high[f] <= z) continue;
+      active[live++] = f;
+      if (high[f] >= z + EPSILON && slope[f] < height) height = slope[f];
     }
+    active.length = live;
     height = Math.max(height, p.min);
     if (height > p.min) {
-      for (; id < fs.length; id++) {
-        const f = fs[id];
-        if (f.lo >= z + height) break;
-        if (f.hi < z + EPSILON) continue;
-        const reduced = slopeHeight(f, dev), dz = f.lo - z;
-        if (reduced < dz) height = dz;
-        else if (reduced < height) height = reduced;
+      for (let k = ahead; k < kept; k++) {
+        const f = order[k] % n;
+        if (low[f] >= z + height) break;
+        if (high[f] < z + EPSILON) continue;
+        const dz = low[f] - z;
+        if (slope[f] < dz) height = dz;
+        else if (slope[f] < height) height = slope[f];
       }
       height = Math.max(height, p.min);
     }

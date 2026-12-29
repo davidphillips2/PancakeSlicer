@@ -11,6 +11,7 @@ public:
     ~PrusaFileParser() {}
 
     bool check_3mf_from_prusa(const std::string filename);
+    std::string take_model_text() { return std::move(m_model_text); }
     void _start_element_handler(const char *name, const char **attributes);
     void _characters_handler(const XML_Char *s, int len);
 
@@ -23,7 +24,8 @@ private:
 private:
     bool       m_from_prusa         = false;
     bool       m_is_application_key = false;
-    XML_Parser m_parser;
+    XML_Parser m_parser{nullptr};
+    std::string m_model_text;
 };
 
     enum {

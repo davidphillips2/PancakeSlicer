@@ -14,7 +14,7 @@ shift 3
 
 assets() {
   local r=$1 out
-  if out=$(gh release view "$release" --repo "$r" --json assets --jq '.assets[].name' 2>&1); then
+  if out=$(gh release view "$release" --repo "$r" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' 2>&1); then
     printf '%s\n' "$out"
   elif grep -q 'release not found' <<<"$out"; then
     return 0
@@ -64,7 +64,11 @@ case "$cmd" in
     if grep -qxF "$asset" <<<"$(assets)"; then
       echo "$asset is already published"
     elif ! gh release upload "$release" --repo "$repo" "$tmp/$asset"; then
-      grep -qxF "$asset" <<<"$(assets)" || exit 1   # a concurrent job published the same inputs first
+      for wait in 5 10 20 40 40; do
+        if grep -qxF "$asset" <<<"$(assets)"; then exit 0; fi
+        sleep "$wait"
+      done
+      gh release upload "$release" --repo "$repo" --clobber "$tmp/$asset"
     fi
     echo "Published $asset ($(du -h "$tmp/$asset" | cut -f1))"
     ;;

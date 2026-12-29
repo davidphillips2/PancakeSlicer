@@ -1,4 +1,4 @@
-import { toast, type PlateObject } from '../state/store';
+import { toast } from '../state/store';
 
 export interface Simplified {
   trianglesBefore: number;
@@ -7,7 +7,6 @@ export interface Simplified {
   kept: 'simplified' | 'original';
 }
 
-export const simplifiedOf = (o: PlateObject): Simplified | null => (o as PlateObject & { simplification?: Simplified }).simplification ?? null;
 
 const pipeline = import.meta.glob<{ setKeepOriginal(id: number, keep: boolean): Promise<void> }>('../plater/simplify.ts');
 export const setKeepOriginal = async (id: number, keep: boolean) => (await Object.values(pipeline)[0]?.())?.setKeepOriginal(id, keep);

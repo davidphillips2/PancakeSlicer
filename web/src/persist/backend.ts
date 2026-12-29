@@ -28,8 +28,8 @@ export interface ProjectStore {
   referenceDocuments(): Promise<ProfileReferenceDocuments>;
   readonly kind: 'service';
   list(): Promise<ProjectMeta[]>;
-  load(id: string): Promise<{ meta: ProjectMeta; doc: StoredDocBase } | null>;
-  save(id: string, meta: Omit<ProjectMeta, 'id' | 'thumbnail'>, doc: StoredDocBase, thumbnail?: string | null): Promise<{ revision: number; savedAt: number }>;
+  load(id: string, signal?: AbortSignal): Promise<{ meta: ProjectMeta; doc: StoredDocBase } | null>;
+  save(id: string, meta: Omit<ProjectMeta, 'id' | 'thumbnail'>, doc: StoredDocBase, thumbnail?: string | null, retireDraft?: { id: string; sequence: number }): Promise<{ revision: number; savedAt: number; project?: ProjectMeta }>;
   rename(id: string, name: string): Promise<ProjectCommandAck>;
   duplicate(id: string, newId: string, name: string): Promise<ProjectMeta>;
   remove(id: string): Promise<ProjectCommandAck>;
@@ -38,7 +38,7 @@ export interface ProjectStore {
   subscribeCommands(listener: () => void): () => void;
   discardRejectedCommand(operationId: string): void;
   putBlob(id: string, key: string, data: Blob): Promise<void>;
-  getBlob(id: string, key: string): Promise<Blob | null>;
+  getBlob(id: string, key: string, signal?: AbortSignal): Promise<Blob | null>;
   emptyTrash?(): Promise<void>;
 }
 
@@ -55,11 +55,14 @@ declare global {
     bambuConnect?(jobId: string, filename: string): Promise<void>;
     showDeviceUi?(address: string | null, apiAddress?: string): Promise<void>;
     localAccess?(): Promise<{ enabled: boolean; printerControl: boolean; url: string; binaryPath: string }>;
+    settings?(): Promise<import('../app-settings/desktop').DesktopSettings>;
+    setSettings?(patch: import('../app-settings/desktop').DesktopPatch): Promise<import('../app-settings/desktop').DesktopSettings>;
+    chooseEngine?(): Promise<string | null>;
+    restart?(): Promise<void>;
     setLocalAccess?(opts: { enabled: boolean; printerControl: boolean }): Promise<{ enabled: boolean; printerControl: boolean; url: string; binaryPath: string }> } }
 }
 const storageListeners = new Set<() => void>();
 let pendingReferenceWrites = 0;
-export const projectReferenceWritePending = () => pendingReferenceWrites > 0;
 export const subscribeProjectStorageChanges = (listener: () => void) => { storageListeners.add(listener); return () => { storageListeners.delete(listener); }; };
 function observableStore(backend: ProjectStore): ProjectStore {
   const result = { ...backend };

@@ -3,8 +3,8 @@ import { toast } from '../state/store';
 
 export interface NumIssue { inline: string; detail: string }
 
-export function Num({ value, onCommit, step = 1, label, axis, check }: { value?: number; onCommit: (v: number) => void; step?: number; label?: string; axis?: 'X' | 'Y' | 'Z'; check?: (v: number) => NumIssue | undefined }) {
-  const shown = value === undefined ? '' : value.toFixed(2);
+export function Num({ value, onCommit, step = 1, digits = 2, label, axis, check }: { value?: number; onCommit: (v: number) => void; step?: number; digits?: number; label?: string; axis?: 'X' | 'Y' | 'Z'; check?: (v: number) => NumIssue | undefined }) {
+  const shown = value === undefined ? '' : value.toFixed(digits);
   const [text, setText] = useState(shown);
   const errorId = useId();
   useEffect(() => setText(shown), [shown]);

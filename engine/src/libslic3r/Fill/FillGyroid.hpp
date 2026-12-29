@@ -25,7 +25,7 @@ public:
 
     static constexpr double DensityAdjust = 2.44;
 
-    static constexpr double PatternTolerance = 0.2;
+    static constexpr double PatternTolerance = 0.05;
 
 
 protected:

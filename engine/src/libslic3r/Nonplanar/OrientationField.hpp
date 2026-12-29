@@ -148,10 +148,10 @@ private:
 
 Vec3d settle_axis(const Vec3d &axis, double &plane, double none = 5. * M_PI / 180., double full = 20. * M_PI / 180.);
 
+double field_tilt_budget(const ToolKinematics &kinematics);
 bool field_motion_supported(const PrintConfig &config, std::string *why = nullptr);
 
 std::shared_ptr<const OrientationField> clip_field_slices(PrintObject &object);
-void solve_oneshot(PrintObject &object);
 
 void build_field_patch(PrintObject &object, const std::shared_ptr<const OrientationField> &field, ConformalResult &result);
 

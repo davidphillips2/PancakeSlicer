@@ -2,7 +2,8 @@ import { beginBusy, startupBusy } from '../state/busy';
 import { app } from '../flow/app';
 import { importing } from '../flow/import';
 import { loadTab } from '../options';
-import { getState, setState } from '../state/store';
+import { getState, setState, subscribeStore, type State } from '../state/store';
+import { prepareProfileLibraryHydration } from './library-hydration';
 import { documentGeneration } from '../state/history';
 import { initialiseSavedPreferences, preferenceText } from '../saved-preferences';
 import { slotFilaments } from './slots';
@@ -17,6 +18,18 @@ function retryCatalog(generation: number) {
   armed = () => { clearTimeout(timer); window.removeEventListener('online', again); };
   retryDelay = Math.min(retryDelay * 2, 10_000);
 }
+const placeholder = (s: State) => !s.printer && !s.process && !slotFilaments(s).length && !s.project && !s.objects.length && !s.profileSnapshots && !s.projectPresets && !Object.keys(s.dirty.machine).length && !Object.keys(s.dirty.process).length && !Object.keys(s.filamentEdits).length;
+let watchingTab = false;
+function refreshWhenLibraryOpens() {
+  if (watchingTab || getState().api?.mock) return;
+  watchingTab = true;
+  let tab = getState().tab;
+  subscribeStore(() => {
+    const was = tab;
+    tab = getState().tab;
+    if (tab === 'library' && was !== tab) void import('./transactions').then((m) => m.refreshLibrary());
+  });
+}
 let catalogLibraryTail: Promise<void> = Promise.resolve();
 export async function loadCatalog() {
   disarmRetry();
@@ -24,21 +37,21 @@ export async function loadCatalog() {
   if (!api) return;
   const busy = beginBusy('Loading presets');
   startupBusy.end();
-  setState({ profileLibraryLoad: {state: 'loading'} });
+  setState({ profileLibraryLoad: { state: 'loading' } });
   try {
   const current = () => generation === catalogLoadGeneration && getState().api === api;
   const settings = loadTab('process');
   const library = catalogLibraryTail.then(async () => {
     try {
-      const [storage,{prepareProfileLibraryHydration},{watchPrinterSetups},{libraryWritesIdle,knowLibrary}]=await Promise.all([
-        import('../persist/profile-library'),import('./library-hydration'),import('./printer-setups'),import('./library-writes'),import('./transactions')]);
+      const [storage,{watchPrinterSetups},{libraryWritesIdle,knowLibrary},,{watchResolved}]=await Promise.all([
+        import('../persist/profile-library'),import('./printer-setups'),import('./library-writes'),import('./transactions'),import('../flow/resolved')]);
       const {libraryWrites}=await import('./library-writes');
       await libraryWritesIdle();
       if(!current())return;
       const [records]=await Promise.all([storage.readLibrary(),settings]);
       if(!current())return;
       const unchanged=()=>{const s=getState();return current() && documentGeneration()===documentAtStart && s.project===initial.project && s.profileSnapshots===initial.profileSnapshots && s.projectPresets===initial.projectPresets && s.dirty===initial.dirty && s.records===initial.records && s.printer===initial.printer && s.process===initial.process && s.filamentEdits===initial.filamentEdits;};
-      const restoreStartupPlaceholder=!initial.printer && !initial.process && !slotFilaments(initial).length && !initial.project && !initial.objects.length && !initial.profileSnapshots && !initial.projectPresets && !Object.keys(initial.dirty.machine).length && !Object.keys(initial.dirty.process).length && !Object.keys(initial.filamentEdits).length;
+      const restoreStartupPlaceholder=placeholder(initial);
       if(!current())return;
       if(!unchanged())throw new Error('Your setup changed while profiles were loading. We kept your newest changes—just reload profiles to sync up.');
       if(restoreStartupPlaceholder){
@@ -50,9 +63,9 @@ export async function loadCatalog() {
       const patch=prepareProfileLibraryHydration(latest,records,{startup:restoreStartupPlaceholder,remembered:preferred});
       setState({...patch,profileLibraryLoad:{state:'ready'}});
       libraryWrites.send({type:'LIBRARY_READY'});
+      watchResolved();
       knowLibrary(records);watchPrinterSetups();retryDelay=1000;
-      void import('./library-events').then(m=>m.watchLibraryRevisions());
-      void import('../flow/resolved').then(m=>m.watchResolved());
+      refreshWhenLibraryOpens();
       void import('./view').then(m=>m.watchCatalogLines());
     } catch (error) {
       if(current()){

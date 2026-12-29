@@ -1,19 +1,8 @@
 import type { PresetType } from '../api/types';
 import type { FilamentRecord, PrinterRecord, ProcessRecord } from './records';
 import type { State } from '../state/store';
-import { slotFilaments } from './slots';
 
 export type ProfileKey = string;
-export interface ProfileReference {
-  kind: 'active' | 'default' | 'project' | 'inheritance';
-  label: string;
-  owner?: ProfileKey;
-}
-export interface ProfileReferenceSource {
-  complete: boolean;
-  references: readonly { type: PresetType; key: ProfileKey; reference: ProfileReference }[];
-}
-export interface ProfileReferenceInventory { complete: boolean; references: readonly ProfileReference[] }
 
 export type LibraryProfile = (PrinterRecord | FilamentRecord | ProcessRecord) & { type: PresetType };
 export const profileKey = (profile: { id: string }): ProfileKey => profile.id;
@@ -44,16 +33,3 @@ export function lookupProfile(s: Pick<State, 'records'>, type: PresetType, key: 
 }
 export const findProfile = (s: Pick<State, 'records'>, type: PresetType, key: ProfileKey): LibraryProfile | undefined => lookupProfile(s, type, key).profile;
 
-export function profileReferenceInventory(s: State, type: PresetType, key: ProfileKey, external?: ProfileReferenceSource): ProfileReferenceInventory {
-  const p = findProfile(s, type, key);
-  if (!p) return { complete: false, references: [] };
-  const references: ProfileReference[] = [];
-  const selected = type === 'machine' ? [s.printer] : type === 'process' ? [s.process] : slotFilaments(s);
-  selected.forEach((selectedKey, slot) => {
-    if (!matchesProfile(p, selectedKey)) return;
-    references.push({ kind: 'active', label: type === 'filament' ? `Filament ${slot + 1}` : type === 'machine' ? 'Printer' : 'Process' });
-    if (s.project || s.projectName) references.push({ kind: 'project', label: s.projectName ?? s.project?.name ?? 'Current project' });
-  });
-  for (const item of external?.references ?? []) if (item.type === type && matchesProfile(p, item.key)) references.push(item.reference);
-  return { complete: external?.complete === true, references };
-}

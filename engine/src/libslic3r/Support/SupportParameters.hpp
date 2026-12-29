@@ -144,6 +144,8 @@ struct SupportParameters {
             ipConcentric :
             (contact_interface_density > 0.95 ? ipRectilinear : ipSupportBase);
 
+        this->cross_part_lines = object_config.support_interface_cross && this->contact_fill_pattern == ipSupportBase;
+
         this->raft_angle_1st_layer  = 0.f;
         this->raft_angle_base       = 0.f;
         this->raft_angle_interface  = 0.f;
@@ -244,6 +246,8 @@ struct SupportParameters {
     InfillPattern           raft_interface_fill_pattern;
     InfillPattern 			contact_fill_pattern;
     bool                    with_sheath;
+    bool                    cross_part_lines;
+    bool                    strips = false;
     double                  tree_branch_diameter_double_wall_area_scaled = 0.25 * sqr(scaled<double>(5.0)) * M_PI;;
 
     float 					raft_angle_1st_layer;

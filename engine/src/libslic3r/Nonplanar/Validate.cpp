@@ -4,6 +4,7 @@
 
 #include "AutoMode.hpp"
 #include "HeadEnvelope.hpp"
+#include "OneShotState.hpp"
 #include "OrientationField.hpp"
 #include "PatchTools.hpp"
 #include "libslic3r/Config.hpp"
@@ -20,6 +21,7 @@
 
 #include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/nowide/fstream.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -111,6 +113,8 @@ StringObjectException validate(const Print &print, std::vector<StringObjectExcep
     for (const PrintObject *object : print.objects()) {
         instances += object->instances().size();
         const NonplanarMode mode = object->config().nonplanar_mode.value;
+        if (!OneShotBuilt && mode == NonplanarMode::OneShot)
+            return { OneShotUnavailable, object, "nonplanar_mode" };
         const bool          field = mode == NonplanarMode::Field || mode == NonplanarMode::OneShot;
         if (mode == NonplanarMode::ConformalLayers) {
             needs_head = enabled = true;
@@ -121,6 +125,18 @@ StringObjectException validate(const Print &print, std::vector<StringObjectExcep
                 return { L("Conformal layers need just one material and one set of part settings."), object, "nonplanar_mode" };
             if (object->config().raft_layers.value > 0)
                 return { L("Conformal layers can't be printed on a raft."), object, "raft_layers" };
+        }
+        if (mode == NonplanarMode::Stress) {
+            needs_head = enabled = true;
+            const std::string &file = object->config().nonplanar_stress_file.value;
+            if (file.empty())
+                return { L("Stress-aligned layers need a stress result file (CalculiX .frd)."), object, "nonplanar_stress_file" };
+            if (!boost::nowide::ifstream(file))
+                return { Slic3r::format(_u8L("Can't open the stress result file %1%."), file), object, "nonplanar_stress_file" };
+            if (config.nonplanar_kinematics.value != RotaryLayout::None || config.spiral_mode || config.belt_printer)
+                return { L("Stress-aligned layers need a fixed 3-axis printer (no spiral vase or belt printing)."), object, "nonplanar_mode" };
+            if (object->num_printing_regions() != 1 || object->model_object()->is_mm_painted())
+                return { L("Stress-aligned layers need just one material and one set of part settings."), object, "nonplanar_mode" };
         }
         if (mode == NonplanarMode::SmoothMorph) {
             needs_head = enabled = true;

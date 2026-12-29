@@ -1,12 +1,13 @@
-import { getState, setState, subscribeStore, toast } from '../state/store';
+import { getState, recordNotice, setState, subscribeStore, toast } from '../state/store';
 import { documentGeneration, onLeaveDocument } from '../state/history';
 import { plateSignature } from '../slice-input';
 import { followJob, job, jobTerminal, type TrackedJob } from './job';
 import { project } from './project';
 import { probeEngine } from './engine-health';
-import { initialiseRecovery, readRecovery, recoverySignature, rememberRecovery } from './recovery';
-import { restorePrinterSend, printerSend } from './transfer';
+import { recoverySignature } from './recovery';
+import { printerSend } from './transfer';
 import { startSliceTracking } from './slice';
+import { startAutoSlice } from './auto-slice';
 import { loadSource } from './viewer';
 
 let adoptTracking = () => {};
@@ -20,25 +21,16 @@ export async function cancelTrackedJob() {
 export async function startFlows() {
   if (started) return;
   started = true;
-  try { await initialiseRecovery(); } catch (error) { started = false; toast('recovery_load_failed', { detail: error instanceof Error ? error.message : '' }); return; }
-  const recovery = readRecovery();
   let seenId: string | undefined, generation = documentGeneration();
-  const watch = (tracked: TrackedJob, seq = -1, restoring = false) => {
+  const watch = (tracked: TrackedJob) => {
     const api = getState().api;
     if (!api || api.mock) return;
     active?.stop(); seenId = tracked.id;
-    let recovering = restoring;
+    let recovering = false;
     adoptTracking = () => { recovering = true; };
     const ownGeneration = documentGeneration(), ownProject = tracked.projectId;
     const current = () => ownGeneration === documentGeneration() && project.get().context.id === ownProject;
-    active = followJob(api, tracked, { machine: job, seq,
-      checkpoint: (last, stage) => {
-        if (!current()) return;
-        const tracked = job.get().context.job;
-        if (!tracked) return;
-        seenId = tracked.id;
-        rememberRecovery({ job: { ...tracked, stage, seq: last } });
-      },
+    active = followJob(api, tracked, { machine: job,
       progress: (p) => {
         if (!current() || !recovering) return;
         const id = job.get().context.job?.id;
@@ -46,7 +38,6 @@ export async function startFlows() {
       },
       done: (status) => {
         if (!current()) return;
-        rememberRecovery({ job: undefined });
         if (!recovering) return;
         const signature = plateSignature(getState());
         setState({ job: { id: status.id, state: 'done', pct: 100, stage: 'done', status,
@@ -55,16 +46,11 @@ export async function startFlows() {
       failed: (message) => {
         if (!current()) return;
         if (recovering) setState((s) => ({ job: { ...s.job, state: 'failed', error: message } }));
+        if (['prepare', 'preview'].includes(getState().tab)) return recordNotice(message, 'error');
         toast('tracked_job_failed', { detail: message }, { action: { label: 'Retry', run: () => void retryTrackedJob() } });
       },
     });
   };
-  const saved = recovery.job;
-  if (saved && saved.projectId === project.get().context.id && getState().api && !getState().api?.mock) {
-    seenId = saved.id;
-    setState({ job: { id: saved.id, state: 'running', pct: 0, stage: `Reconnecting (${saved.stage})` } });
-    watch(saved, saved.seq, true);
-  }
   const observe = () => {
     const s = getState();
     if (generation !== documentGeneration()) { generation = documentGeneration(); seenId = undefined; active?.stop(); active = null; job.send({ type: 'RESET' }); }
@@ -83,8 +69,7 @@ export async function startFlows() {
     if (active && !jobTerminal(job.get().value)) void active.cancel().catch(() => {});
     active?.stop(); active = null; seenId = undefined;
     if (!jobTerminal(job.get().value)) job.send({ type: 'RESET' });
-    rememberRecovery({ job: undefined, send: undefined });
     printerSend.reset(); loadSource(null);
   });
-  startSliceTracking(); restorePrinterSend(); void probeEngine();
+  startSliceTracking(); startAutoSlice(); void probeEngine();
 }

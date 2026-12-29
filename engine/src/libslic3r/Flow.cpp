@@ -1,4 +1,5 @@
 #include "Flow.hpp"
+#include "I18N.hpp"
 #include "Exception.hpp"
 #include "Config.hpp"
 #include "Print.hpp"

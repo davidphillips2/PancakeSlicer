@@ -9,24 +9,19 @@
 #include "Geometry.hpp"
 #include "ObjectID.hpp"
 #include "Point.hpp"
-#include "AppConfig.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "Slicing.hpp"
 #include "SLA/SupportPoint.hpp"
 #include "SLA/Hollowing.hpp"
 #include "BrimEarsPoint.hpp"
 #include "TriangleMesh.hpp"
 #include "CustomGCode.hpp"
-#include "calib.hpp"
 #include "TextConfiguration.hpp"
 #include "EmbossShape.hpp"
 #include "TriangleSelector.hpp"
 #include "TextureDisplacement.hpp"
 
-#include "Format/bbs_3mf.hpp"
-#include "Format/STEP.hpp"
 #include "Format/STL.hpp"
-#include "Format/OBJ.hpp"
 
 #include <array>
 #include <cereal/access.hpp>
@@ -60,6 +55,7 @@ struct TexturedMesh;
 enum class ConversionType;
 
 class BuildVolume;
+class CalibPressureAdvancePattern;
 class Model;
 class ModelInstance;
 class ModelMaterial;
@@ -71,6 +67,47 @@ class SLAPrint;
 class TriangleSelector;
 class Preset;
 class BBLProject;
+class Step;
+struct PlateData;
+
+enum class LoadStrategy
+{
+    Default = 0,
+    AddDefaultInstances = 1,
+    CheckVersion = 2,
+    LoadModel = 4,
+    LoadConfig = 8,
+    LoadAuxiliary = 16,
+    Silence = 32,
+    ImperialUnits = 64,
+
+    Restore = 0x10000 | LoadModel | LoadConfig | LoadAuxiliary | Silence,
+};
+
+inline LoadStrategy operator | (LoadStrategy lhs, LoadStrategy rhs)
+{
+    using T = std::underlying_type_t <LoadStrategy>;
+    return static_cast<LoadStrategy>(static_cast<T>(lhs) | static_cast<T>(rhs));
+}
+
+inline bool operator & (LoadStrategy & lhs, LoadStrategy rhs)
+{
+    using T = std::underlying_type_t <LoadStrategy>;
+    return (static_cast<T>(lhs) & static_cast<T>(rhs)) == static_cast<T>(rhs);
+}
+
+typedef std::function<void(int import_stage, int current, int total, bool& cancel)> Import3mfProgressFn;
+typedef std::function<void(int load_stage, int current, int total, bool& cancel)> ImportStepProgressFn;
+typedef std::function<void(bool isUtf8)> StepIsUtf8Fn;
+typedef std::vector<PlateData*> PlateDataPtrs;
+
+extern void save_object_mesh(ModelObject& object);
+
+class SaveObjectGaurd {
+public:
+    SaveObjectGaurd(ModelObject& object);
+    ~SaveObjectGaurd();
+};
 
 class KeyStore;
 
@@ -375,6 +412,7 @@ public:
 
     ModelVolume*            add_volume(const TriangleMesh &mesh, bool modify_to_center_geometry = true);
     ModelVolume*            add_volume(TriangleMesh &&mesh, ModelVolumeType type = ModelVolumeType::MODEL_PART, bool modify_to_center_geometry = true);
+    ModelVolume*            add_volume(std::shared_ptr<const TriangleMesh> mesh);
     ModelVolume*            add_volume(const ModelVolume &volume, ModelVolumeType type = ModelVolumeType::INVALID);
     ModelVolume*            add_volume(const ModelVolume &volume, TriangleMesh &&mesh);
     ModelVolume*            add_volume_with_shared_mesh(const ModelVolume &other, ModelVolumeType type = ModelVolumeType::MODEL_PART);
@@ -815,7 +853,7 @@ public:
     void restore_painting(const std::optional<TriangleSelector::SavedPainting>& saved, bool keep_existing_paint = false);
 
     mutable std::vector<int> mmuseg_extruders;
-    mutable Timestamp        mmuseg_ts;
+    mutable Timestamp        mmuseg_ts{ 0 };
 
     std::optional<TextConfiguration> text_configuration;
 
@@ -872,8 +910,9 @@ public:
     void                center_geometry_after_creation(bool update_source_offset = true);
 
     void                calculate_convex_hull();
+    void                defer_convex_hull();
     const TriangleMesh& get_convex_hull() const;
-    const std::shared_ptr<const TriangleMesh>& get_convex_hull_shared_ptr() const { return m_convex_hull; }
+    const std::shared_ptr<const TriangleMesh>& get_convex_hull_shared_ptr() const;
     const Polygon& get_convex_hull_2d(const Transform3d &trafo_instance) const;
     void invalidate_convex_hull_2d()
     {
@@ -961,7 +1000,9 @@ private:
     std::shared_ptr<const TriangleMesh> m_mesh;
     ModelVolumeType                 	m_type;
     t_model_material_id             	m_material_id;
-    std::shared_ptr<const TriangleMesh> m_convex_hull;
+    struct ConvexHull;
+    std::shared_ptr<ConvexHull> m_convex_hull;
+    void set_convex_hull(std::shared_ptr<const TriangleMesh> hull);
     mutable Polygon                     m_convex_hull_2d;
     mutable Transform3d                 m_cached_trans_matrix;
     mutable Polygon                     m_cached_2d_polygon;
@@ -986,7 +1027,7 @@ private:
         assert(this->id() != this->mmu_segmentation_facets.id());
         assert(this->id() != this->fuzzy_skin_facets.id());
         if (mesh.facets_count() > 1)
-            calculate_convex_hull();
+            defer_convex_hull();
     }
     ModelVolume(ModelObject *object, const std::shared_ptr<const TriangleMesh> &mesh, ModelVolumeType type = ModelVolumeType::MODEL_PART) : m_mesh(mesh), m_type(type), object(object)
     {
@@ -1004,7 +1045,8 @@ private:
         assert(this->id() != this->fuzzy_skin_facets.id());
     }
     ModelVolume(ModelObject *object, TriangleMesh &&mesh, TriangleMesh &&convex_hull, ModelVolumeType type = ModelVolumeType::MODEL_PART) :
-		m_mesh(new TriangleMesh(std::move(mesh))), m_convex_hull(new TriangleMesh(std::move(convex_hull))), m_type(type), object(object) {
+		m_mesh(new TriangleMesh(std::move(mesh))), m_type(type), object(object) {
+        set_convex_hull(std::make_shared<TriangleMesh>(std::move(convex_hull)));
 		assert(this->id().valid());
         assert(this->config.id().valid());
         assert(this->supported_facets.id().valid());
@@ -1136,7 +1178,9 @@ private:
         cereal::load(ar, emboss_shape);
 		assert(m_mesh);
 		if (has_convex_hull) {
-			cereal::load_optional(ar, m_convex_hull);
+			std::shared_ptr<const TriangleMesh> hull;
+			cereal::load_optional(ar, hull);
+			set_convex_hull(std::move(hull));
 			if (! m_convex_hull && ! m_mesh->empty())
 				this->calculate_convex_hull();
 		} else
@@ -1159,7 +1203,7 @@ private:
         cereal::save(ar, text_configuration);
         cereal::save(ar, emboss_shape);
 		if (has_convex_hull)
-			cereal::save_optional(ar, m_convex_hull);
+			cereal::save_optional(ar, get_convex_hull_shared_ptr());
 	}
 };
 
@@ -1567,7 +1611,7 @@ public:
     bool          is_mm_painted() const;
     bool          is_fuzzy_skin_painted() const;
 
-    std::unique_ptr<CalibPressureAdvancePattern> calib_pa_pattern;
+    std::shared_ptr<CalibPressureAdvancePattern> calib_pa_pattern;
 
 private:
     explicit Model(int) : ObjectBase(-1)

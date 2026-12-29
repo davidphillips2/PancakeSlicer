@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"math"
-	"strconv"
 	"strings"
 )
 
@@ -28,11 +25,11 @@ type NozzleTemp struct {
 
 type bambuDevice struct {
 	Extruder *struct {
-		Info bambuList[struct {
+		Info []struct {
 			ID   int     `json:"id"`
 			Temp uint32  `json:"temp"`
 			Snow *uint32 `json:"snow"`
-		}] `json:"info"`
+		} `json:"info"`
 	} `json:"extruder"`
 	Airduct *struct {
 		ModeCur  int `json:"modeCur"`
@@ -49,40 +46,21 @@ type bambuDevice struct {
 	} `json:"airduct"`
 	Nozzle *struct {
 		Exist int `json:"exist"`
-		Info  bambuList[struct {
+		Info  []struct {
 			ID       int             `json:"id"`
 			Diameter json.RawMessage `json:"diameter"`
 			Type     string          `json:"type"`
 			Stat     *int            `json:"stat"`
-		}] `json:"info"`
+		} `json:"info"`
 	} `json:"nozzle"`
-}
-
-type bambuList[T any] []T
-
-func (l *bambuList[T]) UnmarshalJSON(raw []byte) error {
-	if text := bytes.TrimSpace(raw); len(text) == 0 || text[0] != '[' {
-		*l = nil
-		return nil
-	}
-	return bambuDecode(raw, (*[]T)(l))
-}
-
-func bambuDecode(raw []byte, v any) error {
-	var typeErr *json.UnmarshalTypeError
-	if err := json.Unmarshal(raw, v); err != nil && !errors.As(err, &typeErr) {
-		return err
-	}
-	return nil
 }
 
 func bambuNumber(raw json.RawMessage) *float64 {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	text := strings.Trim(string(raw), "\"")
-	v, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+	v, ok := looseFloat(strings.Trim(string(raw), "\""))
+	if !ok {
 		return nil
 	}
 	return &v

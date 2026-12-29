@@ -29,8 +29,3 @@ const ICONS = {
 };
 export type IconId = keyof typeof ICONS;
 
-const cache = new Map<IconId, string>();
-export function styleIcon(id: IconId, size = 24) {
-  if (!cache.has(id)) cache.set(id, ICONS[id]());
-  return `<svg class="ps-icon" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${cache.get(id)}</svg>`;
-}

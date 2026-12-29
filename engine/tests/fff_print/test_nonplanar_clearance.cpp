@@ -133,27 +133,3 @@ TEST_CASE("The processor retains stationary tip rotary moves for clearance check
     REQUIRE(report.per_move.back() < 0.);
     REQUIRE(report.worst.front().component == "heater_block");
 }
-
-TEST_CASE("Benchy clearance overhead is recorded when a local mesh is supplied", "[Nonplanar][Clearance][Benchmark]")
-{
-    const char *filename = std::getenv("NONPLANAR_BENCHY");
-    if (filename == nullptr || *filename == '\0') SKIP("Set NONPLANAR_BENCHY to an unmodified local Benchy STL to measure export overhead.");
-    const Model benchy = Model::read_from_file(filename);
-    REQUIRE_FALSE(benchy.objects.empty());
-    Print print; Model model;
-    Test::init_print({benchy.objects.front()->mesh()}, print, model, DynamicPrintConfig::full_print_config());
-    print.process();
-    GCodeProcessorResult result;
-    using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
-    Test::gcode(print, &result);
-    const double export_s = std::chrono::duration<double>(Clock::now() - start).count();
-    ClearanceParams params;
-    params.head = HeadLibrary::generic_conservative();
-    const auto check_start = Clock::now();
-    const auto report = verify_clearance(result, params, ThreeAxisKinematics());
-    const double check_s = std::chrono::duration<double>(Clock::now() - check_start).count();
-    std::cout << "Benchy export=" << export_s << " s clearance=" << check_s << " s overhead=" << 100. * check_s / export_s << "% hits=" << report.hit_moves << '\n';
-    REQUIRE(report.ran);
-    REQUIRE(report.per_move.size() == result.moves.size());
-}

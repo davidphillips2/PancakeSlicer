@@ -1,3 +1,6 @@
+import { selectionValues } from './profiles/view';
+import type { State } from './state/store';
+
 export interface EngineWarning { code: string; object?: string; params?: Record<string, unknown>; detail?: string }
 
 export const bareName = (name: string) => name.replace(/\.(stl|obj|3mf|amf|step|stp|drc|ply|off)$/i, '');
@@ -16,4 +19,20 @@ export function recordWarnings(record: Record<string, unknown> | undefined): Eng
     seen.add(key);
     return [warning];
   });
+}
+
+const SETTING_NOTES: Record<string, string[]> = {
+  acceleration_capped: ['machine_max_acceleration_extruding', 'machine_max_acceleration_travel'],
+  jerk_capped: ['machine_max_jerk_x', 'machine_max_jerk_y'],
+  jerk_low: [],
+  sublayer_walls_skipped: [],
+  junction_deviation_capped: ['machine_max_junction_deviation'],
+};
+const chosen = (s: State, key: string) => s.objects.some((o) => o.settings[key] !== undefined) || (['process', 'machine'] as const).some((type) => {
+  const layers = selectionValues(s, type).layers[key];
+  return layers?.record !== undefined || layers?.project !== undefined;
+});
+export function stockSetting(s: State, w: EngineWarning): boolean {
+  const option = w.code === 'sublayer_walls_skipped' ? 'nonplanar_sublayer_walls' : String(w.params?.option ?? ''), related = w.code === 'settings_warning' && option === 'precise_outer_wall' ? ['wall_sequence'] : SETTING_NOTES[w.code];
+  return !!option && !!related && ![option, ...related].some((key) => chosen(s, key));
 }

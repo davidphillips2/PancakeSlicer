@@ -4,6 +4,7 @@
 #ifndef UTILS_POLYLINE_STITCHER_H
 #define UTILS_POLYLINE_STITCHER_H
 
+#include <utility>
 #include <stddef.h>
 #include <stdint.h>
 #include <cassert>
@@ -34,7 +35,7 @@ public:
 
         for (size_t line_idx = 0; line_idx < lines.size(); line_idx++)
         {
-            const auto line = lines[line_idx];
+            const Path &line = lines[line_idx];
             grid.insert(PathsPointIndex<Paths>(&lines, line_idx, 0));
             grid.insert(PathsPointIndex<Paths>(&lines, line_idx, line.size() - 1));
         }
@@ -48,7 +49,7 @@ public:
                 continue;
             }
             processed[line_idx] = true;
-            const auto line = lines[line_idx];
+            const Path &line = lines[line_idx];
             bool should_close = isOdd(line);
 
             Path chain = line;
@@ -68,7 +69,6 @@ public:
                     PathsPointIndex<Paths> closest;
                     coord_t closest_distance = std::numeric_limits<coord_t>::max();
                     grid.processNearby(from, max_stitch_distance,
-                                       std::function<bool (const PathsPointIndex<Paths>&)> (
                                            [from, &chain, &closest, &closest_is_closing_polygon, &closest_distance, &processed, &chain_length, go_in_reverse_direction, max_stitch_distance, snap_distance, should_close]
                                            (const PathsPointIndex<Paths>& nearby)->bool
                                            {
@@ -120,7 +120,7 @@ public:
                                                    return false;
                                                }
                                                return true;
-                                           })
+                                           }
                     );
 
                     if (!closest.initialized()
@@ -171,7 +171,7 @@ public:
             }
             if (closest_is_closing_polygon)
             {
-                result_polygons.emplace_back(chain);
+                result_polygons.emplace_back(std::move(chain));
             }
             else
             {
@@ -180,7 +180,7 @@ public:
                 {
                     chain.reverse();
                 }
-                result_lines.emplace_back(chain);
+                result_lines.emplace_back(std::move(chain));
             }
         }
     }

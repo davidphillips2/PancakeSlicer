@@ -3,18 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
 )
-
-var jobResultGet func(*JobManager, *Job, []string) bool
-var jobResultPut func(*JobManager, *Job, []string, []byte)
-var jobResultStats func(*JobManager) any
-
-var jobResultWarm func(*JobManager)
 
 type queuedJob struct {
 	job    *Job
@@ -26,7 +19,7 @@ func batchJob(j *Job) bool { return j.Request.Priority == "low" || j.Request.Pri
 
 func (m *JobManager) dispatchLocked() {
 	m.queueOrderLocked()
-	for !m.closing && m.active < m.cfg.MaxJobs && len(m.pending) > 0 {
+	for !m.closing && m.active < m.cfg.live().MaxJobs && len(m.pending) > 0 {
 		q := m.pending[0]
 		m.pending = m.pending[1:]
 		j := q.job
@@ -61,6 +54,7 @@ func (m *JobManager) dispatchLocked() {
 			m.mu.Unlock()
 		}()
 	}
+	m.yieldLocked()
 	for i, q := range m.pending {
 		j := q.job
 		j.mu.Lock()
@@ -113,8 +107,8 @@ func (m *JobManager) queueOrderLocked() {
 	}
 	sort.SliceStable(m.pending, func(a, b int) bool {
 		qa, qb := m.pending[a], m.pending[b]
-		if batchJob(qa.job) != batchJob(qb.job) {
-			return !batchJob(qa.job)
+		if a, b := jobRank(qa.job), jobRank(qb.job); a != b {
+			return a < b
 		}
 		if rank[qa] != rank[qb] {
 			return rank[qa] < rank[qb]
@@ -125,19 +119,22 @@ func (m *JobManager) queueOrderLocked() {
 
 var jobMemoryLimit func(*exec.Cmd) error
 
-func limitJobMemory(cmd *exec.Cmd) error {
+func (c *Config) limitJobMemory(cmd *exec.Cmd) error {
 	if jobMemoryLimit != nil {
 		return jobMemoryLimit(cmd)
 	}
-	raw := os.Getenv("ORCA_WEB_JOB_MEMORY_MB")
-	if raw == "" {
-		return nil
+	if mb := c.live().JobMemoryMB; mb > 0 {
+		return limitProcessMemory(cmd, int64(mb), 0)
 	}
-	mb, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || mb < 64 || mb > 1<<30 {
-		return fmt.Errorf("invalid ORCA_WEB_JOB_MEMORY_MB")
+	return nil
+}
+
+func memoryCapSupported() bool {
+	if jobMemoryLimit != nil {
+		return true
 	}
-	return limitProcessMemory(cmd, mb, 0)
+	_, err := exec.LookPath("prlimit")
+	return runtime.GOOS == "linux" && err == nil
 }
 
 func limitProcessMemory(cmd *exec.Cmd, mb, outputMB int64) error {

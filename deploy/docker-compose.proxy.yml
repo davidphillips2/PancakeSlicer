@@ -1,5 +1,5 @@
 # PancakeSlicer behind Caddy with automatic HTTPS.
-#   PANCAKE_DOMAIN=slicer.example.com docker compose -f deploy/docker-compose.proxy.yml up -d
+#   PANCAKE_DOMAIN=slicer.example.com PANCAKE_TOKEN=<20+ random characters> docker compose -f deploy/docker-compose.proxy.yml up -d
 # The domain's DNS must point at this host and ports 80/443 must be reachable for certificates.
 name: pancakeslicer
 services:
@@ -10,10 +10,8 @@ services:
     expose:
       - "6868"
     environment:
-      ORCA_WEB_MAX_JOBS: "2"
-      ORCA_WEB_PRINTER_NETWORK: lan
       ORCA_WEB_TRUSTED_PROXIES: 172.16.0.0/12  # Docker bridge range; Caddy's X-Forwarded-For is trusted
-      ORCA_WEB_BEARER_TOKEN: ${PANCAKE_TOKEN:-}
+      ORCA_WEB_BEARER_TOKEN: ${PANCAKE_TOKEN:?set PANCAKE_TOKEN to an access token of 20+ characters}
     volumes:
       - pancakeslicer-data:/data
     security_opt:

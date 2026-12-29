@@ -236,6 +236,7 @@ public:
 	T&			top()								{ return m_heap[1]; }
 	void		remove(size_t idx);
 	void		update(size_t idx) 					{ assert(! address::is_padding(idx)); T item = m_heap[idx]; remove(idx); push(item); }
+	void		reposition(size_t idx);
 	size_t 		size() const noexcept 				{ return m_heap.size() - (m_heap.size() + address::block_size - 1) / address::block_size; }
 	bool		empty() const						{ return m_heap.empty(); }
 	T&			operator[](std::size_t idx) noexcept { assert(! address::is_padding(idx)); return m_heap[idx]; }
@@ -341,6 +342,23 @@ inline void MutableSkipHeapPriorityQueue<T, LessPredicate, IndexSetter, blocking
 	this->pop_back();
 	update_heap_down(idx, m_heap.size() - 1);
 	update_heap_up(1, idx);
+}
+
+template<class T, class LessPredicate, class IndexSetter, std::size_t blocking, const bool ResetIndexWhenRemoved>
+inline void MutableSkipHeapPriorityQueue<T, LessPredicate, IndexSetter, blocking, ResetIndexWhenRemoved>::reposition(size_t idx)
+{
+	assert(! address::is_padding(idx));
+	const T item = m_heap[idx];
+	size_t at = idx;
+	for (size_t up; at > 1 && m_less_predicate(item, m_heap[up = address::parent_of(at)]); at = up) {
+		m_heap[at] = m_heap[up];
+		m_index_setter(m_heap[at], at);
+	}
+	if (at != idx) {
+		m_heap[at] = item;
+		m_index_setter(m_heap[at], at);
+	} else
+		update_heap_down(idx, m_heap.size() - 1);
 }
 
 template<class T, class LessPredicate, class IndexSetter, std::size_t blocking, const bool ResetIndexWhenRemoved>

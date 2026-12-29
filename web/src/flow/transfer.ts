@@ -2,12 +2,12 @@ import { appUrl } from '../app-url';
 import { mutation, responseError } from '../api/access';
 import { getState, subscribeStore } from '../state/store';
 import { assertNever, createMachine, useMachine } from './fsm';
-import { readRecovery, rememberRecovery } from './recovery';
 export type Transfer = { id: string; job: string; printer: string; name: string; kind: string; start: boolean; filename: string;
   state: 'uploading' | 'starting' | 'done' | 'failed' | 'cancelled'; sent: number; total: number; message?: string; error?: string;
   outcome?: 'uploaded' | 'printing' | 'unconfirmed' | 'failed';
   reason?: string; recovery?: string; started: string; finished?: string;
-  job_end?: 'finished' | 'failed' | 'cancelled';
+  job_end?: 'finished' | 'failed' | 'cancelled'; layer?: number; project?: string; version?: number;
+  print?: string; running?: boolean;
   job_errors?: { code: string; message?: string }[] };
 export type TransferState = 'idle' | 'connecting' | 'sending' | 'sent' | 'failed';
 type TransferEvent = { type: 'START'; jobId: string; target: string } | { type: 'STATUS'; transfer: Transfer }
@@ -51,7 +51,7 @@ export function createPrinterSend() {
   const follow = (jobId: string, target: string, id: string) => {
     const mine = epoch;
     let last = '', live = getState().printerConnections.live;
-    unfollow = subscribeStore(() => {
+    const observe = () => {
       if (mine !== epoch) return;
       const c = getState().printerConnections, t = c.transfers.find((x) => x.id === id);
       if (c.live && !live) void connect(jobId, target);
@@ -59,14 +59,15 @@ export function createPrinterSend() {
       if (!t || JSON.stringify(t) === last) return;
       last = JSON.stringify(t);
       machine.send({ type: 'STATUS', transfer: t });
-      if (machine.get().value !== 'sending') { unfollow(); if (machine.get().value === 'sent') rememberRecovery({ send: undefined }); }
-    });
+      if (machine.get().value !== 'sending') unfollow();
+    };
+    unfollow = subscribeStore(observe);
+    observe();
   };
   const connect = async (jobId: string, target: string, body?: Record<string, unknown>) => {
     if (body !== undefined && !machine.can({ type: 'START', jobId, target })) return;
     stop(); const mine = epoch;
     if (body !== undefined || machine.get().value !== 'sending') machine.send({ type: 'START', jobId, target });
-    rememberRecovery({ send: { jobId, target } });
     try {
       const path = appUrl(`/api/jobs/${encodeURIComponent(jobId)}/send`);
       const r = body !== undefined ? await mutation(path, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -77,7 +78,6 @@ export function createPrinterSend() {
       if (mine !== epoch) return;
       machine.send({ type: 'STATUS', transfer });
       if (machine.get().value === 'sending') follow(jobId, target, transfer.id);
-      else if (machine.get().value === 'sent') rememberRecovery({ send: undefined });
     } catch (e) {
       if (mine === epoch) machine.send({ type: 'FAIL', error: e instanceof Error ? e.message : 'Oops! The connection dropped while sending your print. Reconnect to check if it went through.' });
     }
@@ -86,11 +86,11 @@ export function createPrinterSend() {
   transferEffects.set(machine, {
     cancel: () => {
       const { jobId } = machine.get().context, mine = epoch;
-      if (jobId) void mutation(appUrl(`/api/jobs/${encodeURIComponent(jobId)}/send/cancel`), { method: 'POST' }).then(async (r) => {
-        if (!r.ok && r.status !== 409) { const error = (await responseError(r)).message; if (mine === epoch) machine.send({ type: 'FAIL', error }); }
+      if (jobId) void mutation(appUrl(`/api/jobs/${encodeURIComponent(jobId)}/send/cancel`), { method: 'POST' }, false, undefined, undefined, true).catch((e: unknown) => {
+        if ((e as { status?: number }).status !== 409 && mine === epoch) machine.send({ type: 'FAIL', error: e instanceof Error ? e.message : String(e) });
       });
     },
-    reset: () => { stop(); rememberRecovery({ send: undefined }); },
+    reset: stop,
     retry: () => {
       const { jobId, target } = machine.get().context;
       if (jobId && target) retryRequest = connect(jobId, target);
@@ -105,17 +105,5 @@ export function createPrinterSend() {
   };
 }
 export const printerSend = createPrinterSend();
-export function restorePrinterSend() {
-  const send = readRecovery().send;
-  if (send) void printerSend.reconnect(send.jobId, send.target);
-}
-
 export const usePrinterSend = () => useMachine(printerSend.machine);
 
-export type SendSnapshot = { value: 'idle' } | { value: Exclude<TransferState, 'idle'>; jobId: string; target: string; transfer: Transfer | null; error: string };
-export function sendSnapshot(machine = printerSend.machine): SendSnapshot {
-  const { value, context: c } = machine.get();
-  if (value === 'idle') return { value };
-  if (!c.jobId || !c.target) throw new Error('Oops! Printer target details got out of sync.');
-  return { value, jobId: c.jobId, target: c.target, transfer: c.transfer, error: c.error };
-}

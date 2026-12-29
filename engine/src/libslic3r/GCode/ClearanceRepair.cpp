@@ -3,6 +3,7 @@
 #include "ClearanceRepair.hpp"
 #include "libslic3r/Nonplanar/ConformalLayers.hpp"
 #include "libslic3r/Nonplanar/StageCache.hpp"
+#include "libslic3r/ColourBands.hpp"
 #include "Point.hpp"
 #include <cstddef>
 #include <memory>
@@ -24,12 +25,16 @@
 #include "libslic3r/Nonplanar/HeadBoxLabel.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/Nonplanar/MultiplanarConfirm.hpp"
+#ifdef PANCAKE_ENABLE_RESEARCH_OPTIMIZERS
 #include "libslic3r/Nonplanar/OneShotField.hpp"
+#else
+#include "libslic3r/Nonplanar/OneShotState.hpp"
+#endif
 #include "libslic3r/Nonplanar/Rests.hpp"
 #include "libslic3r/Nonplanar/Wave.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintBase.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/format.hpp"
 #include "libslic3r/libslic3r.h"
 
@@ -107,7 +112,7 @@ std::vector<Box> verifier_boxes(const HeadEnvelope &head, bool allowance)
     return out;
 }
 
-struct Segment { size_t move; size_t run; Vec3d a, b; double half_width; };
+struct Segment { size_t move; size_t run; Vec3d a, b; double half_width; double top() const { return std::max(a.z(), b.z()); } };
 class SegmentGrid
 {
 public:
@@ -137,29 +142,34 @@ public:
                 visit(bounds(segment), [&](int64_t key) { in_reach = in_reach || cells.count(key) > 0; });
             if (!in_reach)
                 continue;
-            const size_t id = m_segments.size();
             m_segments.push_back(segment);
-            visit(bounds(segment), [&](int64_t key) { m_cells[key].push_back(id); });
         }
+        std::sort(m_segments.begin(), m_segments.end(), [](const Segment &l, const Segment &r) {
+            return l.top() > r.top() || (l.top() == r.top() && l.move > r.move);
+        });
+        for (size_t id = 0; id < m_segments.size(); ++id)
+            visit(bounds(m_segments[id]), [&](int64_t key) { m_cells[key].push_back(id); });
     }
     size_t run_of(size_t move) const { auto it = m_run_of.find(move); return it == m_run_of.end() ? size_t(-1) : it->second; }
     const std::vector<Segment> &segments() const { return m_segments; }
-    template<class Fn> void query(const BoundingBoxf &rect, Fn fn) const
+    template<class Below, class Fn> void query(const BoundingBoxf &rect, Below below, Fn fn) const
     {
         if (!rect.min.allFinite() || !rect.max.allFinite()) {
-            for (const Segment &s : m_segments) fn(s);
+            for (const Segment &s : m_segments) {
+                if (below(s)) break;
+                fn(s);
+            }
             return;
         }
-        std::vector<size_t> ids;
         visit(rect, [&](int64_t key) {
-            if (auto it = m_cells.find(key); it != m_cells.end())
-                ids.insert(ids.end(), it->second.begin(), it->second.end());
+            const auto it = m_cells.find(key);
+            if (it == m_cells.end()) return;
+            for (size_t id : it->second) {
+                const Segment &s = m_segments[id];
+                if (below(s)) break;
+                if (bounds(s).overlap(rect)) fn(s);
+            }
         });
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        for (size_t id : ids)
-            if (bounds(m_segments[id]).overlap(rect))
-                fn(m_segments[id]);
     }
 
 private:
@@ -209,10 +219,10 @@ Blame blame(const GCodeProcessorResult &result, const SegmentGrid &grid, size_t 
             if (box.inf_x) rect.min.x() = -Inf, rect.max.x() = Inf;
             if (box.inf_y) rect.min.y() = -Inf, rect.max.y() = Inf;
             const double floor = std::min(p0.z(), p1.z()) + box.min.z();
-            grid.query(rect, [&](const Segment &s) {
+            grid.query(rect, [&](const Segment &s) { return s.top() - floor < best.depth; }, [&](const Segment &s) {
                 if (s.move >= move_id || (box.nozzle && extruding && s.run == run))
                     return;
-                const double depth = std::max(s.a.z(), s.b.z()) - floor;
+                const double depth = s.top() - floor;
                 if (depth > best.depth || (depth == best.depth && best.culprit && s.move > best.culprit->move))
                     best = Blame { &s, depth, floor, box.min.z(), rect, p1 };
             });
@@ -402,6 +412,8 @@ void ClearanceRepair::check_export(Print &print, GCodeProcessorResult &result)
         check_export_clearance(print, result);
         return;
     }
+    if (self->steps_down(result))
+        return;
     const bool auto_only = std::any_of(print.objects().begin(), print.objects().end(),
                                        [](const PrintObject *o) { return o->config().nonplanar_mode.value == NonplanarMode::Auto; }) &&
                            std::all_of(print.objects().begin(), print.objects().end(), [](const PrintObject *o) {
@@ -456,6 +468,8 @@ void ClearanceRepair::check_export(Print &print, GCodeProcessorResult &result)
     mark_clearance_override(print, result);
     if (self->m_pass == 0 && hits == 0)
         return;
+    if (hits > 0)
+        refuse_colour_bands(print, self->summary(hits));
     if (params.contact_bar && hits > 0 && self->contact_guard(result, hits))
         return;
     std::string message = self->summary(hits);
@@ -737,6 +751,7 @@ bool ClearanceRepair::plan_upright(const GCodeProcessorResult &result, const Cle
     return discs > 0;
 }
 
+#ifdef PANCAKE_ENABLE_RESEARCH_OPTIMIZERS
 bool ClearanceRepair::oneshot_step(GCodeProcessorResult &result)
 {
     for (const PrintObject *object : m_print.m_objects)
@@ -867,6 +882,9 @@ bool ClearanceRepair::oneshot_step(GCodeProcessorResult &result)
     result.clearance        = result.clearance_report.per_move;
     return true;
 }
+#else
+bool ClearanceRepair::oneshot_step(GCodeProcessorResult &) { return false; }
+#endif
 
 namespace {
 std::mutex       morph_refused_mutex;
@@ -874,12 +892,14 @@ std::set<size_t> morph_refused;
 std::map<size_t, size_t> morph_struck;
 }
 
-size_t morph_struck_hits(const PrintObject &object)
+size_t morph_struck_hits(const PrintObject &object, NonplanarMode *requested)
 {
     const auto *set = object.model_object()->config.get().option<ConfigOptionEnum<NonplanarMode>>("nonplanar_mode");
-    const NonplanarMode requested = set ? set->value : object.print()->default_object_config().nonplanar_mode.value;
-    if (requested != NonplanarMode::SmoothMorph || object.config().nonplanar_mode.value != NonplanarMode::Off)
+    const NonplanarMode mode = set ? set->value : object.print()->default_object_config().nonplanar_mode.value;
+    if (!morph_mode(mode) || object.config().nonplanar_mode.value != NonplanarMode::Off)
         return 0;
+    if (requested != nullptr)
+        *requested = mode;
     const std::lock_guard<std::mutex> lock(morph_refused_mutex);
     const auto it = morph_struck.find(object.model_object()->id().id);
     return it == morph_struck.end() ? 0 : it->second;
@@ -1137,17 +1157,50 @@ bool ClearanceRepair::step_down_slant(const GCodeProcessorResult &result)
     return true;
 }
 
+bool ClearanceRepair::steps_down(GCodeProcessorResult &result) const
+{
+    if (m_pass > 0 || m_print.config().nonplanar_collision_check.value == NonplanarCollisionCheck::Block ||
+        research_switch("NP_CONFORMAL_NO_FALLBACK") != nullptr)
+        return false;
+    const bool ladder = std::any_of(m_print.objects().begin(), m_print.objects().end(), [this](const PrintObject *object) {
+        const auto *set = object->model_object()->config.get().option<ConfigOptionEnum<NonplanarMode>>("nonplanar_mode");
+        const NonplanarMode requested = set ? set->value : m_print.default_object_config().nonplanar_mode.value;
+        switch (object->config().nonplanar_mode.value) {
+        case NonplanarMode::SmoothMorph:
+            return requested == NonplanarMode::SmoothMorph || requested == NonplanarMode::Auto ||
+                   (requested == NonplanarMode::NonplanarTop && top_picks_morph());
+        case NonplanarMode::Stress:
+            return true;
+        case NonplanarMode::ConformalLayers:
+            return conformal_cap_step(*object->model_object()) < ConformalSteps;
+        case NonplanarMode::Slant:
+            return object->slant_choice() && object->slant_choice()->angle_deg > 0. && slant_step(*object->model_object()) < SlantSteps;
+        default:
+            return false;
+        }
+    });
+    if (!ladder)
+        return false;
+    const ClearanceParams params = clearance_params(m_print.config(), print_clearance_mode(m_print), true);
+    ClearanceReport report = verify(m_print, result, params, *make_tool_kinematics(m_print.config()));
+    if (report.hit_moves == 0)
+        return false;
+    result.clearance_report = std::move(report);
+    result.clearance        = result.clearance_report.per_move;
+    return true;
+}
+
 bool ClearanceRepair::refuse_struck_morph(const GCodeProcessorResult &result)
 {
     std::vector<PrintObject *> picked, chosen;
     for (PrintObject *object : m_print.m_objects) {
         const auto *set = object->model_object()->config.get().option<ConfigOptionEnum<NonplanarMode>>("nonplanar_mode");
         const NonplanarMode requested = set ? set->value : m_print.default_object_config().nonplanar_mode.value;
-        if (object->config().nonplanar_mode.value != NonplanarMode::SmoothMorph)
+        if (!morph_mode(object->config().nonplanar_mode.value))
             continue;
         if (requested == NonplanarMode::Auto || (requested == NonplanarMode::NonplanarTop && top_picks_morph()))
             picked.push_back(object);
-        else if (requested == NonplanarMode::SmoothMorph)
+        else if (morph_mode(requested))
             chosen.push_back(object);
     }
     if ((picked.empty() && chosen.empty()) || !result.nonplanar)
@@ -1178,12 +1231,14 @@ bool ClearanceRepair::refuse_struck_morph(const GCodeProcessorResult &result)
             const std::lock_guard<std::mutex> lock(morph_refused_mutex);
             morph_struck[object->model_object()->id().id] = hits;
         }
+        const bool stress = object->m_config.nonplanar_mode.value == NonplanarMode::Stress;
         object->m_config.nonplanar_mode.value = NonplanarMode::Off;
         object->invalidate_step(posSlice);
-        m_guard_warnings.push_back({ { "smooth_morph_flat", warning_object(object->model_object()->name), nlohmann::json{ { "moves", hits } }.dump() },
-                                     Slic3r::format(_u8L("%1%: Smooth morph would hit the part in %2% moves; printed flat."),
+        m_guard_warnings.push_back({ { stress ? "stress_flat" : "smooth_morph_flat", warning_object(object->model_object()->name), nlohmann::json{ { "moves", hits } }.dump() },
+                                     Slic3r::format(stress ? _u8L("%1%: Stress-aligned layers would hit the part in %2% moves; printed flat.") :
+                                                             _u8L("%1%: Smooth morph would hit the part in %2% moves; printed flat."),
                                                     object->model_object()->name, hits) });
-        BOOST_LOG_TRIVIAL(warning) << "Smooth morph struck: " << object->model_object()->name << ", " << hits << " contact-bar hits; printed flat";
+        BOOST_LOG_TRIVIAL(warning) << (stress ? "Stress layers" : "Smooth morph") << " struck: " << object->model_object()->name << ", " << hits << " contact-bar hits; printed flat";
     }
     return true;
 }
@@ -1378,6 +1433,7 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
             }
         std::set<SurfaceKey> ordered_now;
         std::set<SurfaceKey> roads_now;
+        std::set<PrintObject *> reshaped;
         for (const PrintObject *object : m_print.objects()) {
             std::vector<size_t> &ends = m_curved_disc_passes[object];
             const size_t         discs = object->m_nonplanar_repair ? object->m_nonplanar_repair->planar.size() : 0;
@@ -1414,6 +1470,7 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
                     return;
                 }
             }
+            reshaped.insert(owner);
             if (pass < disc_passes) {
                 int disc_pass = pass;
                 if (curved_tops_mode(owner->config().nonplanar_mode.value)) {
@@ -1490,8 +1547,11 @@ bool ClearanceRepair::curved_tops_step(GCodeProcessorResult &result)
                 }
             }
             hints.refill_tops = true;
+            reshaped.insert(owner);
             if (std::find(m_repick.begin(), m_repick.end(), owner) == m_repick.end()) m_repick.push_back(owner);
         }
+        for (PrintObject *object : m_repick)
+            if (reshaped.count(object) == 0) m_reordered.insert(object);
         m_curved_roads_last = roads_now;
         m_curved_hits_last  = std::move(surface_hits);
         if (m_repick.empty())
@@ -1533,6 +1593,7 @@ bool ClearanceRepair::restore_planar_remainders()
             changed |= object->m_curved_planar_surfaces.insert(surface.stable_id).second;
         if (changed) {
             restored = true;
+            m_reordered.erase(object);
             if (std::find(m_repick.begin(), m_repick.end(), object) == m_repick.end())
                 m_repick.push_back(object);
             const std::string warning = object->model_object()->name +
@@ -1548,7 +1609,9 @@ bool ClearanceRepair::apply()
 {
     if (!m_repick.empty()) {
         for (PrintObject *object : m_repick) {
-            if (curved_tops_mode(object->config().nonplanar_mode.value)) {
+            if (m_reordered.count(object) != 0)
+                m_print.invalidate_step(psGCodeExport);
+            else if (curved_tops_mode(object->config().nonplanar_mode.value)) {
                 auto &surfaces = object->m_nonplanar_surfaces;
                 surfaces.erase(std::remove_if(surfaces.begin(), surfaces.end(), [object](const NonplanarSurface &surface) {
                     return object->m_curved_planar_surfaces.count(surface.stable_id) != 0; }), surfaces.end());
@@ -1570,6 +1633,7 @@ bool ClearanceRepair::apply()
                 object->invalidate_step(posSlice);
         }
         m_repick.clear();
+        m_reordered.clear();
         return true;
     }
     if (m_planned.empty())

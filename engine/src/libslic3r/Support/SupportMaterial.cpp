@@ -1,9 +1,12 @@
 #include "ClipperUtils.hpp"
+#include "libslic3r/format.hpp"
+#include "libslic3r/SVG.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
 #include "Layer.hpp"
+#include "LayerGaps.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "Print.hpp"
@@ -12,6 +15,7 @@
 #include "libslic3r/Support/SupportLayer.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "SupportCommon.hpp"
+#include "SupportStrips.hpp"
 #include "BeltFloorContext.hpp"
 #include "Geometry.hpp"
 #include "Point.hpp"
@@ -339,6 +343,11 @@ PrintObjectSupportMaterial::PrintObjectSupportMaterial(const PrintObject *object
     m_slicing_params        (slicing_params),
     m_support_params        (*object)
 {
+    if (const double span = support_span(*m_object_config); span > 0.) {
+        m_strip_gaps.resize(object->layer_count());
+        tbb::parallel_for(size_t(0), m_strip_gaps.size(), [this, object, span](size_t i) { m_strip_gaps[i] = gaps_between_strips(*object->layers()[i], span); });
+        m_support_params.strips = std::any_of(m_strip_gaps.begin(), m_strip_gaps.end(), [](const Polygons &gaps) { return !gaps.empty(); });
+    }
 }
 
 inline SupportGeneratorLayer& layer_allocate(
@@ -593,8 +602,8 @@ Polygons collect_slices_outer(const Layer &layer)
 }
 
 struct SupportGridParams {
-    SupportGridParams(const PrintObjectConfig &object_config, const Flow &support_material_flow) :
-        style(object_config.support_style.value),
+    SupportGridParams(const PrintObjectConfig &object_config, const Flow &support_material_flow, bool strips) :
+        style(strips ? smsSnug : object_config.support_style.value),
         grid_resolution(object_config.support_base_pattern_spacing.value + support_material_flow.spacing()),
         support_angle(Geometry::deg2rad(object_config.support_angle.value)),
         extrusion_width(support_material_flow.spacing()),
@@ -1207,6 +1216,13 @@ struct SupportAnnotations
         object.project_and_append_custom_facets(false, EnforcerBlockerType::ENFORCER, enforcers_layers);
         object.project_and_append_custom_facets(false, EnforcerBlockerType::BLOCKER, blockers_layers);
 
+        if (object.config().support_skip_small_gaps.value && is_auto(object.config().support_type.value)) {
+            std::vector<Polygons> roofs = self_supporting_hole_roofs(object);
+            blockers_layers.resize(std::max(blockers_layers.size(), roofs.size()));
+            for (size_t i = 0; i < roofs.size(); ++i)
+                polygons_append(blockers_layers[i], std::move(roofs[i]));
+        }
+
         for (auto& blocker : blockers_layers) {
             if (!blocker.empty())
                 blocker = expand(union_(blocker), float(1000. * SCALED_EPSILON));
@@ -1621,14 +1637,15 @@ static inline void fill_contact_layer(
     const Polygons          &enforcer_polygons, 
     const Polygons          &lower_layer_polygons,
     const Flow              &support_material_flow,
-    float                    no_interface_offset
+    float                    no_interface_offset,
+    bool                     strips
 #ifdef SLIC3R_DEBUG
     , size_t                 iRun,
     const Layer             &layer
 #endif
     )
 {
-    const SupportGridParams grid_params(object_config, support_material_flow);
+    const SupportGridParams grid_params(object_config, support_material_flow, strips);
 
     Polygons lower_layer_polygons_for_dense_interface_cache;
     auto lower_layer_polygons_for_dense_interface = [&lower_layer_polygons_for_dense_interface_cache, &lower_layer_polygons, no_interface_offset]() -> const Polygons& {
@@ -1644,7 +1661,7 @@ static inline void fill_contact_layer(
         , "top_contact_polygons", iRun, layer_id, layer.print_z
 #endif
         ));
-    bool reduce_interfaces = object_config.support_style.value != smsSnug && layer_id > 0 && !slicing_params.zero_gap_interface_top;
+    bool reduce_interfaces = grid_params.style != smsSnug && layer_id > 0 && !slicing_params.zero_gap_interface_top;
     if (reduce_interfaces) {
         Polygons dense_interface_polygons = diff(overhang_polygons, lower_layer_polygons_for_dense_interface());
         if (! dense_interface_polygons.empty()) {
@@ -1864,6 +1881,8 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
                     , iRun
 #endif
                 );
+                if (const Layer *rested_on = layer_rested_on(layer); rested_on != layer.lower_layer)
+                    overhangs_per_layers[layer_id] = diff_ex(overhangs_per_layers[layer_id], offset_ex(rested_on->lslices, scaled<float>(0.4)));
 
                 if (!overhangs_per_layers[layer_id].empty() && !layer.wave_overhang_covered_polygons.empty()) {
                     bool wave_support_gate = false;
@@ -2039,6 +2058,9 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
 
     for (size_t layer_id = layer_id_start; layer_id < num_layers; layer_id++) {
         const Layer& layer = *object.layers()[layer_id];
+        const bool strips = m_support_params.strips && !m_strip_gaps[layer_id].empty();
+        if (strips)
+            overhangs_per_layers[layer_id] = diff_ex(overhangs_per_layers[layer_id], m_strip_gaps[layer_id]);
         Polygons            overhang_polygons = to_polygons(overhangs_per_layers[layer_id]);
         Polygons            lower_layer_polygons = (layer_id == 0) ? Polygons() : to_polygons(object.layers()[layer_id - 1]->lslices);
         SlicesMarginCache   slices_margin;
@@ -2055,7 +2077,7 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
             if (new_layer) {
                 fill_contact_layer(*new_layer, layer_id, m_slicing_params,
                     *m_object_config, slices_margin, overhang_polygons, contact_polygons, enforcer_polygons, lower_layer_polygons,
-                    m_support_params.support_material_flow, no_interface_offset
+                    m_support_params.support_material_flow, no_interface_offset, strips
 #ifdef SLIC3R_DEBUG
                     , iRun, layer
 #endif
@@ -2341,7 +2363,7 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::bottom_contact_layers_and_
     static size_t s_iRun = 0;
     size_t iRun = s_iRun ++;
 #endif
-    const SupportGridParams grid_params(*m_object_config, m_support_params.support_material_flow);
+    const SupportGridParams grid_params(*m_object_config, m_support_params.support_material_flow, m_support_params.strips);
     const bool buildplate_only = ! buildplate_covered.empty();
     const bool has_belt_floor  = std::abs(m_slicing_params.belt_floor_shear_factor) > EPSILON;
 
@@ -2762,6 +2784,59 @@ void PrintObjectSupportMaterial::generate_base_layers(
 
     this->trim_support_layers_by_object(object, intermediate_layers, m_slicing_params.gap_support_object, m_slicing_params.gap_object_support, m_support_params.gap_xy);
     trim_support_layers_by_belt_floor(m_slicing_params, *m_print_config, object, intermediate_layers);
+
+    if (m_support_params.support_style != smsGrid || std::abs(m_slicing_params.belt_floor_shear_factor) > EPSILON)
+        return;
+
+    const float half_spacing = 0.5f * m_support_params.support_material_interface_flow.scaled_spacing();
+    auto bridge_footprint = [half_spacing](const Polygons &polygons, coordf_t height) {
+        return opening(polygons, half_spacing, 0.5f * float(scale_(height)));
+    };
+    auto ground_islands = [&](SupportGeneratorLayer &layer, const SupportGeneratorLayer *below) {
+        if (layer.polygons.empty() || layer.bottom_print_z() < EPSILON)
+            return;
+        const coordf_t bottom = layer.bottom_print_z();
+        Polygons backing;
+        if (below && is_approx(below->print_z, bottom))
+            backing = below->polygons;
+        for (const auto *contacts : {&top_contacts, &bottom_contacts}) {
+            auto it = std::lower_bound(contacts->begin(), contacts->end(), bottom - EPSILON,
+                [](const SupportGeneratorLayer *contact, coordf_t z) { return contact->print_z < z; });
+            for (; it != contacts->end() && (*it)->print_z <= bottom + EPSILON; ++it) {
+                const SupportGeneratorLayer &contact = **it;
+                if (contact.bridging)
+                    polygons_append(backing, bridge_footprint(contact.polygons, contact.height));
+                else
+                    polygons_append(backing, contact.polygons);
+            }
+        }
+        const Layer *floor = layer.layer_type == SupporLayerType::BottomContact ?
+            object.get_layer(int(layer.idx_object_layer_below)) :
+            object.get_layer_at_printz(bottom - m_slicing_params.gap_object_support, EPSILON);
+        ExPolygons islands = union_ex(layer.polygons);
+        auto end = std::remove_if(islands.begin(), islands.end(), [&](const ExPolygon &island) {
+            Polygons footprint = to_polygons(island);
+            if (layer.bridging)
+                footprint = bridge_footprint(footprint, layer.height);
+            return footprint.empty() || (intersection_clipped(footprint, backing).empty() &&
+                (!floor || intersection(floor->lslices, footprint).empty()));
+        });
+        if (end != islands.end()) {
+            islands.erase(end, islands.end());
+            layer.polygons = to_polygons(std::move(islands));
+        }
+    };
+    auto contact = bottom_contacts.begin();
+    const SupportGeneratorLayer *below = nullptr;
+    for (SupportGeneratorLayer *layer : intermediate_layers) {
+        while (contact != bottom_contacts.end() && (*contact)->print_z <= layer->print_z + EPSILON) {
+            ground_islands(**contact, below);
+            ++contact;
+        }
+        if (below)
+            ground_islands(*layer, below);
+        below = layer;
+    }
 }
 
 static void trim_support_layers_by_belt_floor(

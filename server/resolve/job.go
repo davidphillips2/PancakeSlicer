@@ -325,7 +325,7 @@ func (c *Catalog) Job(lib *Library, in Request) (*SliceConfig, error) {
 		out.slots = append(out.slots, nil)
 		return nil
 	}
-	printed, standIn := printUsedSlots(in.UsedSlots, out.Config, len(in.Filaments)), ""
+	printed, standIn := printUsedSlots(printer, in, out.Config), ""
 	for _, id := range in.Filaments {
 		if f := lib.Filament(id); standIn == "" && f != nil && f.Live() {
 			standIn = id
@@ -484,7 +484,7 @@ func (c *Catalog) Job(lib *Library, in Request) (*SliceConfig, error) {
 			}
 		}
 		perNozzle, flows := map[int]map[string]json.RawMessage{}, slotFlows(out.Config, filamentConfigs, keptNozzle)
-		usedSlots := printUsedSlots(in.UsedSlots, out.Config, len(in.Filaments))
+		usedSlots := printUsedSlots(printer, in, out.Config)
 		for _, e := range used {
 			d := printer.Nozzles[e].Diameter
 			overrides, overrideSources := map[string]json.RawMessage{}, map[string]string{}
@@ -840,22 +840,29 @@ const GenericHead = "generic-conservative"
 
 var printFilamentKeys = []string{"wall_filament", "sparse_infill_filament", "solid_infill_filament", "support_filament", "support_interface_filament"}
 
-func printUsedSlots(plate []int, config map[string]json.RawMessage, slots int) map[int]bool {
+func printUsedSlots(printer *Printer, in Request, config map[string]json.RawMessage) map[int]bool {
 	used := map[int]bool{}
 	add := func(slot int) {
-		if slot >= 1 && slot <= slots {
+		if slot >= 1 && slot <= len(in.Filaments) {
 			used[slot-1] = true
 		}
 	}
-	for _, slot := range plate {
+	for _, slot := range in.UsedSlots {
 		add(slot)
 	}
-	if len(plate) == 0 {
+	if len(in.UsedSlots) == 0 {
 		add(1)
 	}
 	for _, key := range printFilamentKeys {
 		n, _ := strconv.Atoi(FirstConfigText(config[key]))
 		add(n)
+	}
+	for i, id := range in.Slots {
+		if mix := printer.MixByID(id); used[i] && mix != nil {
+			for _, component := range mix.Components {
+				add(slices.Index(in.Slots, component) + 1)
+			}
+		}
 	}
 	return used
 }

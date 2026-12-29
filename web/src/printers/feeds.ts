@@ -17,6 +17,9 @@ export function unitsOf(feed: Feed, setup: Pick<SlotSide, 'units' | 'slots'>): F
   return Array.from({ length: Math.min(feed.maxUnits, Math.ceil(Math.max(0, extra) / feed.slots)) }, () => ({ nozzle: 0 }));
 }
 
+export const nozzleFor = (feed: Feed, units: FeedUnit[]) => feed.external === 'perNozzle'
+  ? [...Array((feed.nozzles ?? ['']).length).keys()].sort((a, b) => units.filter((u) => u.nozzle === a).length - units.filter((u) => u.nozzle === b).length)[0] : 0;
+
 export function slotPositions(feed: Feed, units: FeedUnit[]): SlotPosition[] {
   let n = 0;
   const amsSlots = (unit: number) => Array.from({ length: feed.slots }, (_, s): SlotPosition => ({ tray: `ams${unit}.${s}`, label: `Slot ${++n}` }));

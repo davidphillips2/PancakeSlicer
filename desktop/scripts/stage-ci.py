@@ -138,6 +138,7 @@ def main():
     parser.add_argument('--dependency-prefix',type=Path)
     parser.add_argument('--reference-only', action='store_true', help='Generate the Linux x64 reference and stop before qualifying the payload')
     parser.add_argument('--native', action='store_true', help='Linux: run the engine directly instead of in a Docker image, as inside the root Dockerfile')
+    parser.add_argument('--skip-final-image', action='store_true', help='Linux: skip rebuilding the self-hosted image after qualification')
     parser.add_argument('--source-sha256', help='SHA-256 of the source archive served beside this build, compiled into the service')
     args = parser.parse_args()
     if args.native and args.os != 'linux':
@@ -173,7 +174,11 @@ def main():
     resources = engine / 'resources'
     for name in ['profiles', 'nonplanar', 'info', 'printers', 'filament_mixing', 'fonts', 'handy_models', 'calib', 'cert', 'flush']:
         shutil.copytree(ROOT / 'engine/resources' / name, resources / name)
-    run(native, '--flatten-catalog', resources / 'catalog', '--profiles', ROOT / 'engine/resources/profiles')
+    reference = args.reference.resolve()
+    if (reference / 'catalog').is_dir():
+        shutil.copytree(reference / 'catalog', resources / 'catalog')
+    else:
+        run(native, '--flatten-catalog', resources / 'catalog', '--profiles', ROOT / 'engine/resources/profiles')
     run(sys.executable, ROOT / 'desktop/scripts/compact-profiles.py', resources)
     shutil.copy2(ROOT / 'LICENSE', web / 'licence.txt')
     run(sys.executable, ROOT / 'desktop/scripts/bundle-native-notices.py', '--root', ROOT, '--web', web, '--prefix', prefix)
@@ -194,6 +199,15 @@ def main():
         + (f' -X main.buildSourceSHA256={args.source_sha256}' if args.source_sha256 else ''),
         '-o', server, '.', cwd=ROOT / 'server', env=env)
     server.chmod(0o755)
+    cli = build / f'cli-{args.os}-{args.arch}'
+    if cli.exists():
+        shutil.rmtree(cli)
+    cli.mkdir()
+    pancake = cli / ('pancake' + suffix)
+    version = os.environ.get('TAG', '').removeprefix('v') if os.environ.get('PUBLISH') == 'true' else revision[:12]
+    run('go', 'build', '-trimpath', '-mod=vendor', '-ldflags', f'-s -w -X main.version={version}',
+        '-o', pancake, './cmd/pancake', cwd=ROOT / 'server', env=env)
+    payload_modes(cli, {pancake})
     executables = {native, server}
     guard = None
     if args.os == 'win':
@@ -205,6 +219,7 @@ def main():
     shutil.copy2(ROOT / 'server/schemas.json', engine / 'schemas.json')
     if args.os == 'mac':
         run('codesign', '--force', '--sign', '-', server)
+        run('codesign', '--force', '--sign', '-', pancake)
     payload_modes(engine, executables)
     payload_modes(web, set())
     resource_hash, count = resource_identity(resources)
@@ -212,7 +227,6 @@ def main():
     if qualification.exists():
         shutil.rmtree(qualification)
     qualification.mkdir(parents=True)
-    reference = args.reference.resolve()
     reference.mkdir(parents=True, exist_ok=True)
     command_prefix = []
     image = args.image or f'pancakeslicer:{revision[:10]}'
@@ -231,6 +245,7 @@ def main():
             '--resources', resources, '--engine-source', engine_source, '--output', reference)
         if not json.loads((reference / 'qualification.json').read_text())['audits_passed']:
             raise RuntimeError('The engine reference failed its audits')
+        shutil.copytree(resources / 'catalog', reference / 'catalog', dirs_exist_ok=True)
     if args.reference_only:
         return
     run(sys.executable, ROOT / 'engine/scripts/qualification/qualify.py', '--command-prefix', json.dumps(command_prefix), '--tool', native,
@@ -252,7 +267,7 @@ def main():
     payload_modes(engine, {native, server})
     payload_modes(web, set())
     if args.os == 'linux':
-        if args.native:
+        if args.native or args.skip_final_image:
             print(f'Staged {revision}: {count} resources for linux/{args.arch}')
             return
         run('docker', 'build', '--file', ROOT / 'server/Dockerfile', '--build-arg', f'ENGINE={engine.name}', '--tag', image, build)

@@ -7,13 +7,13 @@
 #include <catch2/catch_message.hpp>
 #include "test_utils.hpp"
 #include "libslic3r/Model.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/Format/3mf.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/miniz_extension.hpp"
-#include "libslic3r/Zipper.hpp"
+#include "Zipper.hpp"
 
 #include <algorithm>
 #include <array>

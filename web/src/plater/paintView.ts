@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { instanceMatrix, volumeWorld } from './geometry';
 import { gapFill, isPaint, overhangFacets, overhangGeometry, overlayGeometry, paintOf, paintTool, type Paintable, type Painting } from './paint';
-import type { PlateObject, State } from '../state/store';
+import type { State } from '../state/store';
 import { filamentColor } from './filamentColor';
 import { slotFilaments } from '../profiles/slots';
 
@@ -110,4 +110,3 @@ export class PaintView {
   }
 }
 
-export const meshScale = (o: PlateObject, inst: PlateObject['instances'][number]) => instanceMatrix(o, inst).getMaxScaleOnAxis();

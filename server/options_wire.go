@@ -12,7 +12,7 @@ import (
 
 const optionsWireSchema = "orca.options.v2"
 
-func registerOptions(mux *http.ServeMux, dump *cachedResponse, catalog *resolve.Catalog, devReset bool) {
+func registerOptions(mux router, dump *cachedResponse, catalog *resolve.Catalog, devReset bool) {
 	var defs map[string]map[string]json.RawMessage
 	if err := json.Unmarshal(dump.plain, &defs); err != nil {
 		panic("option dictionary: " + err.Error())

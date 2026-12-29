@@ -53,11 +53,18 @@ func stripExtendedMoves(src, dst string) error {
 		if err == nil {
 			_, err = io.CopyN(w, r, int64(headerSize-movesHeaderMin)+int64(states)*int64(stateStride))
 		}
-		move := make([]byte, extMoveStride)
-		for i := uint64(0); err == nil && i < moves; i++ {
-			if _, err = io.ReadFull(r, move); err == nil {
-				err = writeAll(w, move[:plainMoveStride])
+		const batch = 16384
+		inBuf := make([]byte, batch*extMoveStride)
+		outBuf := make([]byte, batch*plainMoveStride)
+		for rem := moves; err == nil && rem > 0; {
+			n := int(min(rem, uint64(batch)))
+			if _, err = io.ReadFull(r, inBuf[:n*extMoveStride]); err == nil {
+				for i := 0; i < n; i++ {
+					copy(outBuf[i*plainMoveStride:(i+1)*plainMoveStride], inBuf[i*extMoveStride:i*extMoveStride+plainMoveStride])
+				}
+				err = writeAll(w, outBuf[:n*plainMoveStride])
 			}
+			rem -= uint64(n)
 		}
 		if err == nil {
 			_, err = io.Copy(w, r)

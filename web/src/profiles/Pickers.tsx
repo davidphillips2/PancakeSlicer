@@ -11,6 +11,7 @@ import { pickerStatus } from '../printers/connections';
 import { findProfile } from './identity';
 import { SEP } from '../separator';
 import { slotFilaments } from './slots';
+import { shownForPrinter } from './printer-scope';
 
 const first = (v: unknown) => String([v].flat()[0] ?? '');
 const shortName = (name: string) => name.replace(/\s*@.*$/, '') || name;
@@ -34,6 +35,7 @@ export function currentEntry(type: PresetType, key: string | undefined, entries:
   return r.name ? { key, name: r.name, vendor: r.base?.vendor ?? '', material: '', mine: true } : undefined;
 }
 export const UNAVAILABLE = 'Unavailable';
+export const hiddenMeta = (type: PresetType, key: string) => shownForPrinter(getState(), type, key) ? UNAVAILABLE : 'Other printer';
 
 export function usePickerPending(resolved: boolean): boolean {
   const load = useStore((s) => s.profileLibraryLoad.state), api = useStore((s) => !!s.api);
@@ -67,7 +69,7 @@ function filamentGroups(slot: number | null): PickerGroup[] {
   const types = new Map<string, PickerItem[]>(), loaded: PickerItem[] = [];
   for (const e of entries) {
     const it = item(e), at = e.name.match(/@\s*(.+)$/)?.[1];
-    if (e === hidden) it.meta = UNAVAILABLE;
+    if (e === hidden) it.meta = hiddenMeta('filament', e.key);
     if (!e.mine && at && !/system/i.test(at) && seen.get(it.label + e.vendor)! > 1) it.label += `${SEP}${at.replace(/^BBL\s+/, '')}`;
     const type = material(e.material);
     types.set(type, [...(types.get(type) ?? []), it]);

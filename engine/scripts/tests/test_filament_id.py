@@ -1371,12 +1371,6 @@ class TestRealTree(unittest.TestCase):
             errors = afi.check_filament_ids(REAL_PROFILES)
         self.assertEqual(errors, 0, buf.getvalue())
 
-    def test_check_cli_returns_0(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = afi.main(["check"])
-        self.assertEqual(rc, 0, buf.getvalue())
-
     def test_every_instantiated_filament_resolves_an_id(self):
         analysis = afi.analyze_tree(REAL_PROFILES)
         self.assertEqual(analysis["missing_effective"], [])

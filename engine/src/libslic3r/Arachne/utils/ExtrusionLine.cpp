@@ -33,12 +33,9 @@ int64_t ExtrusionLine::getLength() const
     if (junctions.empty())
         return 0;
 
-    int64_t           len  = 0;
-    ExtrusionJunction prev = junctions.front();
-    for (const ExtrusionJunction &next : junctions) {
-        len += (next.p - prev.p).cast<int64_t>().norm();
-        prev = next;
-    }
+    int64_t len = 0;
+    for (size_t i = 1; i < junctions.size(); ++i)
+        len += (junctions[i].p - junctions[i - 1].p).cast<int64_t>().norm();
     if (is_closed)
         len += (front().p - back().p).cast<int64_t>().norm();
 
@@ -52,6 +49,7 @@ void ExtrusionLine::simplify(const int64_t smallest_line_segment_squared, const 
         return;
 
     std::vector<ExtrusionJunction> new_junctions;
+    new_junctions.reserve(junctions.size() + 1);
     new_junctions.emplace_back(junctions.front());
 
     ExtrusionJunction previous = junctions.front();
@@ -154,10 +152,10 @@ void ExtrusionLine::simplify(const int64_t smallest_line_segment_squared, const 
         new_junctions.emplace_back(junctions.back());
     }
 
-    junctions = new_junctions;
+    junctions.assign(new_junctions.begin(), new_junctions.end());
 }
 
-int64_t ExtrusionLine::calculateExtrusionAreaDeviationError(ExtrusionJunction A, ExtrusionJunction B, ExtrusionJunction C) {
+int64_t ExtrusionLine::calculateExtrusionAreaDeviationError(const ExtrusionJunction &A, const ExtrusionJunction &B, const ExtrusionJunction &C) {
     const int64_t ab_length = (B.p - A.p).cast<int64_t>().norm();
     const int64_t bc_length = (C.p - B.p).cast<int64_t>().norm();
     if (const coord_t width_diff = std::max(std::abs(B.w - A.w), std::abs(C.w - B.w)); width_diff > 1) {

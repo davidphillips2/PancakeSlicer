@@ -9,7 +9,7 @@
 namespace Slic3r {
 
 struct TriangleSetSamples {
-    float total_area;
+    float total_area = 0.f;
     std::vector<Vec3f> positions;
     std::vector<Vec3f> normals;
     std::vector<size_t> triangle_indices;

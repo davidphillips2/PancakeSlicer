@@ -11,9 +11,6 @@
 #include <libslic3r/Point.hpp>
 #include <libslic3r/TriangleMesh.hpp>
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-  #include "libslic3r/SLA/Hollowing.hpp"
-#endif
 
 struct indexed_triangle_set;
 
@@ -30,9 +27,6 @@ class AABBMesh {
     VertexFaceIndex m_vfidx;
     std::vector<Vec3i32> m_fnidx;
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-    std::vector<sla::DrainHole> m_holes;
-#endif
 
     template<class M> void init(const M &mesh, bool calculate_epsilon);
 
@@ -87,13 +81,6 @@ public:
         }
     };
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-    void load_holes(const std::vector<sla::DrainHole>& holes) {
-        m_holes = holes;
-    }
-
-    hit_result filter_hits(const std::vector<AABBMesh::hit_result>& obj_hits) const;
-#endif
 
     hit_result query_ray_hit(const Vec3d &s, const Vec3d &dir) const;
     

@@ -5,7 +5,7 @@ import type { Config } from '../api/types';
 import { responseError } from '../api/access';
 import { getState, newId, type Instance, type LayerEvent, type LayerRange, type NativeObject, type PlateObject, type SeamMode, type Volume, type VolumeType } from '../state/store';
 import type { PlateJson } from '../api/types';
-import { instanceBox, instanceMatrix, setNativePlate } from './geometry';
+import { engineSettings, instanceBox, instanceMatrix, setNativePlate } from './geometry';
 import { archivePainting, paintJson, type PaintKind } from './paint';
 import { appendLibrary } from '../slice-input';
 import { attachFiles, postJob, type SliceInput } from '../api/blobs';
@@ -54,6 +54,9 @@ function rawGeometry(mesh: THREE.BufferGeometry, frame: THREE.Matrix4, transform
   return markPristine(g);
 }
 
+
+
+
 function worldBox(mesh: THREE.BufferGeometry, inst: Json, transform: Rows): THREE.Box3 {
   return new THREE.Box3().setFromBufferAttribute(mesh.clone().applyMatrix4(fromRows(inst.transform as Rows).multiply(fromRows(transform))).attributes.position as THREE.BufferAttribute);
 }
@@ -101,18 +104,6 @@ function plateObject(entry: Json, group: Json[], meshes: THREE.BufferGeometry[],
   };
 }
 
-export async function nativeGeometry(n: NativeObject): Promise<THREE.BufferGeometry> {
-  const v = (n.entry.volumes as Json[])[n.main];
-  return rawGeometry(await volumeMesh(n.files[String(v.file)]), new THREE.Matrix4().fromArray(n.frame), v.transform as Rows);
-}
-
-function volumeType(v: Json): { type: VolumeType; seamMode?: SeamMode } {
-  const t = String(v.type);
-  const m = /^precise_seam_(center|left|right|enforced|blocked|neutral)$/.exec(t);
-  if (m) return { type: 'seam', seamMode: m[1] as SeamMode };
-  return t === 'seam' ? { type: 'seam', seamMode: (String(v.seam_mode ?? 'center') as SeamMode) } : { type: t as VolumeType };
-}
-
 export async function explodeProject(file: File): Promise<{ settings: Config; plates: { index: number; name: string; settings: Config; locked?: boolean; objects: PlateObject[]; events: LayerEvent[] }[] }> {
   const s = getState();
   const fd = {} as SliceInput;
@@ -155,6 +146,20 @@ export async function explodeProject(file: File): Promise<{ settings: Config; pl
     await s.api!.cancel(id);
   }
 }
+
+function volumeType(v: Json): { type: VolumeType; seamMode?: SeamMode } {
+  const t = String(v.type);
+  const m = /^precise_seam_(center|left|right|enforced|blocked|neutral)$/.exec(t);
+  if (m) return { type: 'seam', seamMode: m[1] as SeamMode };
+  return t === 'seam' ? { type: 'seam', seamMode: (String(v.seam_mode ?? 'center') as SeamMode) } : { type: t as VolumeType };
+}
+
+export async function nativeGeometry(n: NativeObject): Promise<THREE.BufferGeometry> {
+  const v = (n.entry.volumes as Json[])[n.main];
+  return rawGeometry(await volumeMesh(n.files[String(v.file)]), new THREE.Matrix4().fromArray(n.frame), v.transform as Rows);
+}
+
+
 
 const KINDS: PaintKind[] = ['support', 'seam', 'fuzzy', 'color'];
 function nativePaint(target: { geometry: THREE.BufferGeometry; paint?: PlateObject['paint'] }, original: unknown) {
@@ -211,7 +216,7 @@ function nativeEntry(o: PlateObject, settings: (c: Config) => Record<string, str
   const lh = profile();
   return {
     entry: {
-      ...rest, name: o.name, extruder: o.extruder, settings: settings(o.settings), volumes: out, instances,
+      ...rest, name: o.name, extruder: o.extruder, settings: settings(engineSettings(o, inverse)), volumes: out, instances,
       ...(o.ranges?.length ? { ranges: o.ranges.map((r) => ({ z: r.z, layer_height: r.layer_height, settings: settings(r.settings) })) } : {}),
       ...(lh ? { layer_height_profile: lh } : {}),
     } as unknown as PlateJson['objects'][number],
@@ -232,4 +237,4 @@ function rawStl(g: THREE.BufferGeometry): Blob {
   return new Blob([buf]);
 }
 
-setNativePlate(nativeEntry);
+setNativePlate(nativeEntry, (o) => o.native && pristine.has(o.geometry) ? new THREE.Matrix4().fromArray(o.native.frame).invert() : null);

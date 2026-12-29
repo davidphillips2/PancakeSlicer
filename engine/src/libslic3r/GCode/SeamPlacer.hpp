@@ -47,10 +47,24 @@ struct Perimeter {
   float flow_width{};
 
   bool finalized = false;
+  bool in_thread = false;
   Vec3f final_seam_position = Vec3f::Zero();
 
   std::optional<Vec3f> precise_seam_point;
   size_t precise_seam_index{};
+
+  Vec3f seam_candidate_pos = Vec3f::Zero();
+  Vec3f seam_prev_pos = Vec3f::Zero();
+  Vec3f seam_next_pos = Vec3f::Zero();
+  float seam_unsupported_dist = 0.f;
+  float seam_local_ccw_angle = 0.f;
+  bool seam_enforced = false;
+};
+
+struct CompactSeamPoint {
+  Vec3f position;
+  uint32_t perimeter_idx : 31;
+  uint32_t blocked : 1;
 };
 
 struct SeamCandidate {
@@ -72,12 +86,12 @@ struct SeamCandidate {
 };
 
 struct SeamCandidateCoordinateFunctor {
-  SeamCandidateCoordinateFunctor(const std::vector<SeamCandidate> &seam_candidates) :
-                                                                                      seam_candidates(seam_candidates) {
-  }
-  const std::vector<SeamCandidate> &seam_candidates;
+  SeamCandidateCoordinateFunctor(const std::vector<SeamCandidate> &seam_candidates)
+      : seam_candidates(&seam_candidates), compact_points(nullptr) {}
+  const std::vector<SeamCandidate> *seam_candidates;
+  const CompactSeamPoint *compact_points;
   float operator()(size_t index, size_t dim) const {
-    return seam_candidates[index].position[dim];
+    return compact_points != nullptr ? compact_points[index].position[dim] : (*seam_candidates)[index].position[dim];
   }
 };
 }
@@ -90,6 +104,7 @@ struct PrintObjectSeamData
   {
     Slic3r::deque<SeamPlacerImpl::Perimeter> perimeters;
     std::vector<SeamPlacerImpl::SeamCandidate> points;
+    std::vector<SeamPlacerImpl::CompactSeamPoint> compact_points;
     std::unique_ptr<SeamCandidatesTree> points_tree;
   };
   std::vector<LayerSeams> layers;
@@ -126,6 +141,7 @@ public:
   const std::string &precise_seam_warning() const { return m_precise_seam_warning; }
 
   void place_seam(const Layer *layer, ExtrusionLoop &loop, const Point &last_pos, float& overhang) const;
+  void release_printed(const Layer &layer);
 private:
   std::string m_precise_seam_warning;
 

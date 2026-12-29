@@ -1,5 +1,5 @@
 import type { Config, ConfigValue, PresetType } from '../api/types';
-import { getState, markStale, resolvePreset, setState, type State } from '../state/store';
+import { getState, resolvePreset, setState, type State } from '../state/store';
 import { librarySync } from '../flow/library-sync';
 import type { SettingMove } from '../flow/profile-save';
 import { plateLabel, plateSetup } from './plate-setup';
@@ -7,12 +7,11 @@ import { MAX_FLUSH_VOLUME } from '../flush-state';
 import { slotFilaments } from './slots';
 import { createMachine, type Machine } from '../flow/fsm';
 import { encodeLibraryWrite, putLibrary, readLibrary } from '../persist/profile-library';
-import { holdReloadWhile } from '../build-update';
 import { draftChanges, draftStorageKey, rebasedProfileDraft, removedInUseDrafts } from './shared-draft';
 import { valueBelow } from './view';
 import { profileSaveFor } from '../flow/profile-save';
 import type { ProfileDraft } from './ProfileEditor';
-import { configureLibraryWrites, knowLibrary, libraryWritesPending, LibraryWriteError, submitLibraryWrite,
+import { configureLibraryWrites, knowLibrary, libraryWritesIdle, libraryWritesPending, LibraryWriteError, submitLibraryWrite,
   type EntityKey, type LibraryChange, type LibraryWriteIntent } from './library-writes';
 import { getRecord, recordKey, sameRecord, setRecord, type AnyRecord, type FilamentRecord, type LibraryRecords, type PrinterRecord, type ProcessRecord, type RecordKind } from './records';
 import { uniqueName } from './catalog';
@@ -22,7 +21,6 @@ const conflict=(message:string)=>new LibraryWriteError(message,'revision_conflic
 const kindOf=(type:PresetType):RecordKind=>type==='machine'?'printer':type==='filament'?'filament':'process';
 
 configureLibraryWrites({read:readLibrary,encode:encodeLibraryWrite,put:putLibrary,adopt:adoptLibrary,loading:()=>getState().profileLibraryLoad.state==='loading'});
-holdReloadWhile(libraryWritesPending);
 
 let adopting=false;
 function settingChanges(a:AnyRecord|undefined,b:AnyRecord|undefined):[string,ConfigValue|undefined,ConfigValue|undefined][]{
@@ -98,7 +96,7 @@ function adoptLibrary(doc:LibraryRecords,published:LibraryWriteIntent[],written:
   adopting=true;
   try{
     setState(s=>{
-      let patch:Partial<State>={records:library,profileLibraryRevision:doc.revision,job:markStale(s.job),...removedInUseDrafts(s,library,(type,id)=>written.has(recordKey(kindOf(type),id)))};
+      let patch:Partial<State>={records:library,profileLibraryRevision:doc.revision,job:s.job.state==='done' ? {...s.job,stale:true} : s.job,...removedInUseDrafts(s,library,(type,id)=>written.has(recordKey(kindOf(type),id)))};
       for(const [type,list] of [['machine',s.records.printers],['filament',s.records.filaments],['process',s.records.processes]] as [PresetType,{id:string;archived?:unknown}[]][])for(const r of list){
         const id=r.id,rk=recordKey(kindOf(type),id),k=draftStorageKey(type,id,s.printer);
         if(r.archived || written.has(rk) || !(getRecord(library,rk) as {archived?:unknown}|undefined)?.archived || (patch.libraryDrafts ?? s.libraryDrafts)[k] || profileSaveFor(JSON.stringify([type,id])).get().value!=='naming')continue;
@@ -228,12 +226,14 @@ export async function restoreRecords(removal:RecordRemoval):Promise<void>{
   await commitRecords(records,{label:'Restore'});
 }
 
-let following:Promise<void>=Promise.resolve();
-export function followLibraryRevision(revision:number):Promise<void>{
-  return following=following.then(async()=>{
-    if(getState().profileLibraryLoad.state!=='ready' || revision<=getState().profileLibraryRevision || libraryWritesPending())return;
+let refreshing:Promise<void>=Promise.resolve();
+export function refreshLibrary(fresh = false):Promise<void>{
+  return refreshing=refreshing.then(async()=>{
+    if(fresh)await libraryWritesIdle();
+    if(getState().profileLibraryLoad.state!=='ready' || libraryWritesPending())return;
     const document=await readLibrary();
-    if(libraryWritesPending() || document.revision<=getState().profileLibraryRevision)return;
+    const current=getState();
+    if(libraryWritesPending() || (!fresh && document.epoch===current.records.epoch && document.revision<=current.profileLibraryRevision))return;
     knowLibrary(document);adoptLibrary(document,[],new Set(),[]);
   }).catch(()=>{});
 }

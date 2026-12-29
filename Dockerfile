@@ -1,12 +1,9 @@
 FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289 AS engine
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential cmake ninja-build autoconf automake libtool texinfo pkgconf nasm yasm gettext ccache \
-      libcurl4-openssl-dev libssl-dev libgl-dev libdbus-1-dev libfontconfig1-dev libfreetype-dev libx11-dev libudev-dev \
-      libva-dev libjpeg-turbo8-dev liblzma-dev libxkbcommon-dev libwayland-dev wayland-protocols extra-cmake-modules \
-      libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libegl-dev ca-certificates git python3 \
+      build-essential cmake ninja-build pkgconf autoconf automake libtool texinfo nasm \
+      libfontconfig1-dev libfreetype-dev libx11-dev libjpeg-turbo8-dev liblzma-dev ca-certificates git python3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-ENV CCACHE_DISABLE=1
 COPY engine/deps engine/deps
 COPY engine/cmake engine/cmake
 COPY .github/scripts/build .github/scripts/build
@@ -23,7 +20,7 @@ RUN npm ci --prefix web --no-audit --no-fund
 COPY . .
 RUN npm run build --prefix web
 
-FROM golang:1.27.2-trixie@sha256:47667934874913a449b96faa7ef4777fa285d9ec29126ee80ed61c45b7cccf0e AS go
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS go
 
 FROM ubuntu:26.10@sha256:262df65c0ec6bf8d9dcc87454f4330a05fae4b97825f45854af3b136666584c2 AS stage
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git \
@@ -77,7 +74,7 @@ COPY --from=stage /out/engine/ /app/engine/
 COPY --from=stage /out/web/ /app/web/
 USER 65532:65532
 WORKDIR /app
-ENV PATH=/usr/bin:/bin HOME=/data TZ=UTC ORCA_WEB_LISTEN=0.0.0.0:6868 ORCA_WEB_DATA_DIR=/data/library ORCA_WEB_JOB_ROOT=/data/jobs ORCA_WEB_STATIC=/app/web ORCA_WEB_TOOL=/app/engine/nonplanar_slice_tool ORCA_WEB_SUPPORT_FINS_NODE=/usr/bin/node ORCA_WEB_SUPPORT_FINS_CLI=/app/engine/support-fins/support-fins.mjs ORCA_WEB_RESOURCES=/app/engine/resources ORCA_WEB_SURFACE_MANIFEST=/app/engine/surface-manifest.json ORCA_WEB_ARTIFACT_QUALIFICATION=/app/engine/artifact-qualification.ready ORCA_WEB_SOURCE_ARCHIVE=/app/engine/source.tar.gz ORCA_WEB_SOURCE_URL= ORCA_BUILD_IMAGE=pancakeslicer:${VERSION}
+ENV PATH=/usr/bin:/bin HOME=/data TZ=UTC ORCA_WEB_LISTEN=0.0.0.0:6868 ORCA_WEB_DATA_DIR=/data/library ORCA_WEB_SETTINGS=/data/settings.json ORCA_WEB_JOB_ROOT=/data/jobs ORCA_WEB_STATIC=/app/web ORCA_WEB_TOOL=/app/engine/nonplanar_slice_tool ORCA_WEB_SUPPORT_FINS_NODE=/usr/bin/node ORCA_WEB_SUPPORT_FINS_CLI=/app/engine/support-fins/support-fins.mjs ORCA_WEB_RESOURCES=/app/engine/resources ORCA_WEB_SURFACE_MANIFEST=/app/engine/surface-manifest.json ORCA_WEB_ARTIFACT_QUALIFICATION=/app/engine/artifact-qualification.ready ORCA_WEB_SOURCE_ARCHIVE=/app/engine/source.tar.gz ORCA_WEB_SOURCE_URL= ORCA_BUILD_IMAGE=pancakeslicer:${VERSION}
 EXPOSE 6868
 VOLUME ["/data"]
 ENTRYPOINT ["/app/engine/orca-webapp-server"]

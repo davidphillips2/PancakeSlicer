@@ -1,6 +1,7 @@
 #include "LayerSources.hpp"
 
 #include "DeformSlice.hpp"
+#include "GrainField.hpp"
 #include "HeadEnvelope.hpp"
 #include "HeightField.hpp"
 #include "LayerField.hpp"
@@ -9,8 +10,12 @@
 #include "PatchTools.hpp"
 #include "SurfaceClip.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Geometry.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/SLA/IndexedMesh.hpp"
@@ -25,12 +30,15 @@
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iomanip>
 #include <sstream>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <utility>
@@ -57,17 +65,7 @@ double sample_clamped(const HeightField &f, const Vec2d &xy)
     return (1. - ty) * ((1. - tx) * f.at(ix, iy) + tx * f.at(jx, iy)) + ty * ((1. - tx) * f.at(ix, jy) + tx * f.at(jx, jy));
 }
 
-struct SourceParams
-{
-    double h, first, nozzle;
-    double z0;
-    double cap;
-    double min_ratio;
-    double max_ratio;
-    int    morph_layers;
-    double ka() const { return 1. / min_ratio - 1.; }
-    double kb() const { return 1. - 1. / max_ratio; }
-};
+}
 
 SourceParams source_params(const PrintObject &object)
 {
@@ -83,6 +81,8 @@ SourceParams source_params(const PrintObject &object)
     P.morph_layers = object.config().nonplanar_morph_layers.value;
     return P;
 }
+
+namespace {
 
 HeightField top_of(const indexed_triangle_set &mesh, double margin)
 {
@@ -450,12 +450,17 @@ std::unique_ptr<LayerField> build_optimized(const PrintObject &object, const ind
 
 namespace {
 
+constexpr double MorphMargin = 4.;
+constexpr double SupportRoom = 0.05;
+
 struct MorphPatch
 {
     HeightField top, bottom, weight;
+    std::vector<float> away;
     double level = 0., begin = 0., end = 0., depth = 0.;
     bool flat = false;
     bool blocked = false;
+    bool followed = false;
 };
 
 class SmoothMorphField final : public LayerField
@@ -478,11 +483,133 @@ public:
     double identity_below() const override { return m_base; }
     double max_slope_near(const Vec2d &, double level) const override { return level <= m_base ? 0. : m_slope; }
     bool   whole_levels() const override { return m_whole_levels; }
+    bool   level_per_layer() const override { return m_level_per_layer; }
+    void   print_level_per_layer() { m_level_per_layer = true; }
+    void   keep_tops(std::vector<MorphPatch> tops, double height) { m_tops = std::move(tops); m_height = height; }
+    std::optional<double> top_level(const Vec3d &p, double facing) const override
+    {
+        if (p.z() <= m_base || facing < 1. / std::sqrt(1. + m_slope * m_slope) - 1e-4)
+            return std::nullopt;
+        const double          level = this->phi(p);
+        std::optional<double> out;
+        double                nearest = 2. * m_height;
+        for (const MorphPatch &top : m_tops) {
+            if (!top.followed || std::abs(top.level - level) >= nearest)
+                continue;
+            const HeightField &T = top.top;
+            const Vec2d        q = (p.head<2>() - T.node(0, 0)) / T.pitch();
+            const int          x = std::clamp(int(std::lround(q.x())), 0, T.nx() - 1), y = std::clamp(int(std::lround(q.y())), 0, T.ny() - 1);
+            const size_t       n = size_t(y) * T.nx() + x;
+            if (top.away[n] > 1.5 * T.pitch() || std::abs(double(T.data()[n]) - p.z()) > T.pitch() * m_slope + 0.5 * m_height)
+                continue;
+            nearest = std::abs(top.level - level);
+            out     = top.level;
+        }
+        return out;
+    }
 private:
     StackLayerField m_field;
     double m_base, m_offset, m_slope;
     bool   m_whole_levels;
+    bool   m_level_per_layer = false;
+    std::vector<MorphPatch> m_tops;
+    double m_height = 0.;
 };
+
+std::vector<float> distance_to(const std::vector<char> &from, int nx, int ny, double pitch)
+{
+    const int          n_max = std::max(nx, ny);
+    const double       far_dist = 4. * double(n_max) * n_max;
+    std::vector<double> d2(from.size()), f(static_cast<size_t>(n_max)), edge(static_cast<size_t>(n_max) + 1);
+    std::vector<int>    site(static_cast<size_t>(n_max));
+    for (size_t n = 0; n < from.size(); ++n)
+        d2[n] = from[n] ? 0. : far_dist;
+    auto pass = [&](size_t first, size_t stride, int count) {
+        for (int i = 0; i < count; ++i)
+            f[size_t(i)] = d2[first + size_t(i) * stride];
+        auto cross = [&](int q, int p) { return ((f[size_t(q)] + double(q) * q) - (f[size_t(p)] + double(p) * p)) / (2. * (q - p)); };
+        int k   = 0;
+        site[0] = 0;
+        edge[0] = -Inf;
+        edge[1] = Inf;
+        for (int q = 1; q < count; ++q) {
+            double s = cross(q, site[size_t(k)]);
+            while (s <= edge[size_t(k)]) {
+                --k;
+                s = cross(q, site[size_t(k)]);
+            }
+            ++k;
+            site[size_t(k)]     = q;
+            edge[size_t(k)]     = s;
+            edge[size_t(k) + 1] = Inf;
+        }
+        k = 0;
+        for (int i = 0; i < count; ++i) {
+            while (edge[size_t(k) + 1] < i)
+                ++k;
+            const double d                  = i - site[size_t(k)];
+            d2[first + size_t(i) * stride] = d * d + f[size_t(site[size_t(k)])];
+        }
+    };
+    for (int x = 0; x < nx; ++x)
+        pass(size_t(x), size_t(nx), ny);
+    for (int y = 0; y < ny; ++y)
+        pass(size_t(y) * nx, 1, nx);
+    std::vector<float> out(from.size());
+    for (size_t n = 0; n < out.size(); ++n)
+        out[n] = float(std::sqrt(d2[n]) * pitch);
+    return out;
+}
+
+void extend_surface(HeightField &surface, std::vector<int> &targets, const std::vector<char> &taken, double margin, double cap)
+{
+    const int          nx = surface.nx(), ny = surface.ny();
+    const double       pitch = surface.pitch(), blend = 3.;
+    std::vector<char>  known(targets.size(), 0);
+    for (size_t n = 0; n < known.size(); ++n)
+        known[n] = targets[n] >= 0;
+    const std::vector<float> away = distance_to(known, nx, ny, pitch);
+    const HeightField        from = surface;
+    tbb::parallel_for(tbb::blocked_range<int>(0, ny), [&](const tbb::blocked_range<int> &range) {
+        for (int y = range.begin(); y < range.end(); ++y)
+            for (int x = 0; x < nx; ++x) {
+                const size_t n = size_t(y) * nx + x;
+                if (known[n] || taken[n] || away[n] > margin)
+                    continue;
+                const double    reach = away[n] + blend;
+                const int       r     = int(std::ceil(reach / pitch));
+                Eigen::Matrix3d A     = Eigen::Matrix3d::Zero();
+                Eigen::Vector3d b     = Eigen::Vector3d::Zero();
+                for (int j = std::max(0, y - r); j <= std::min(ny - 1, y + r); ++j)
+                    for (int i = std::max(0, x - r); i <= std::min(nx - 1, x + r); ++i) {
+                        const size_t m = size_t(j) * nx + i;
+                        if (!known[m])
+                            continue;
+                        const double u = (i - x) * pitch, v = (j - y) * pitch, d = std::hypot(u, v);
+                        if (d >= reach)
+                            continue;
+                        const double          w = (1. - d / reach) * (1. - d / reach);
+                        const Eigen::Vector3d q(1., u, v);
+                        A += w * q * q.transpose();
+                        b += w * double(from.data()[m]) * q;
+                    }
+                if (A(0, 0) <= 0.)
+                    continue;
+                const Eigen::Vector3d mean = A.col(0) / A(0, 0);
+                const double          z    = b[0] / A(0, 0);
+                Eigen::Matrix2d       C    = A.block<2, 2>(1, 1) / A(0, 0) - mean.tail<2>() * mean.tail<2>().transpose();
+                const Eigen::Vector2d c    = b.tail<2>() / A(0, 0) - z * mean.tail<2>();
+                C.diagonal().array() += 0.01 * blend * pitch;
+                Eigen::Vector2d g = C.inverse() * c;
+                if (const double s = g.norm(); s > cap)
+                    g *= cap / s;
+                surface.data()[n] = float(z - g.dot(mean.tail<2>()));
+                targets[n]        = 0;
+            }
+    });
+}
+
+}
 
 HeadEnvelope morph_body(const HeadEnvelope &head, double inflation, bool mirror)
 {
@@ -500,6 +627,25 @@ HeadEnvelope morph_body(const HeadEnvelope &head, double inflation, bool mirror)
     out.lateral_margin += inflation;
     return out;
 }
+
+double banded_slope_cap(const HeadEnvelope &head, double inflation, double cap)
+{
+    for (const HeadBox &box : head.boxes) {
+        if (box.infinite_x || box.infinite_y) continue;
+        const double grow = box.nozzle ? 0. : head.lateral_margin;
+        const double radius = std::hypot(std::max(std::abs(box.min.x()), std::abs(box.max.x())) + grow,
+                                         std::max(std::abs(box.min.y()), std::abs(box.max.y())) + grow);
+        double floor = box.min.z();
+        if (box.nozzle && radius <= head.tip_allowance.radius) {
+            floor = std::max(floor, head.tip_allowance.height);
+            if (floor >= box.max.z()) continue;
+        }
+        cap = std::min(cap, std::max(0., floor + head.contact_tolerance - (box.nozzle ? 0. : head.margin)) / (radius + inflation));
+    }
+    return cap;
+}
+
+namespace {
 
 std::vector<MorphPatch> morph_patches(const indexed_triangle_set &mesh, const HeightField &grid,
                                      const SourceParams &P, double cap, const HeadEnvelope &body)
@@ -613,6 +759,10 @@ std::vector<MorphPatch> morph_patches(const indexed_triangle_set &mesh, const He
     for (auto &p : patches) {
         std::queue<size_t> queue;
         std::vector<int> distance(grid.data().size(), -1);
+        std::vector<char> foot(grid.data().size(), 0);
+        for (size_t n = 0; n < foot.size(); ++n)
+            foot[n] = p.weight.data()[n] > 0.f;
+        p.away = distance_to(foot, grid.nx(), grid.ny(), grid.pitch());
         const HeightField measured = p.top;
         std::vector<float> heights;
         for (size_t n = 0; n < measured.data().size(); ++n)
@@ -662,7 +812,10 @@ std::vector<MorphPatch> morph_patches(const indexed_triangle_set &mesh, const He
         } else {
             const std::vector<double> fixed{ 0. };
             std::vector<double> offsets;
-            p.top = solve_surface(core, targets, 1, &fixed, offsets);
+            HeightField extended = core;
+            std::vector<int> held = targets;
+            extend_surface(extended, held, foot, MorphMargin, cap);
+            p.top = solve_surface(extended, held, 1, &fixed, offsets);
             const HeightField lift = min_safe_tip_height(core, body, grid);
             for (size_t n = 0; n < targets.size(); ++n)
                 p.top.data()[n] = targets[n] >= 0                                    ? core.data()[n] :
@@ -686,9 +839,14 @@ std::vector<MorphPatch> morph_patches(const indexed_triangle_set &mesh, const He
         double deficit = 0.;
         for (size_t n = 0; n < targets.size(); ++n)
             if (targets[n] >= 0) deficit = std::max(deficit, double(core.data()[n] - p.top.data()[n]));
+        p.followed = !p.blocked && deficit < 0.5 * P.h;
+        for (size_t n = 0; n < targets.size(); ++n)
+            p.followed = p.followed && (!foot[n] || targets[n] >= 0);
         BOOST_LOG_TRIVIAL(debug) << "Smooth morph patch: top " << high << ", followed down to " << c << ", targets lowered at most "
                                  << deficit << " mm";
-        const double highest_fit = *std::max_element(p.top.data().begin(), p.top.data().end());
+        double highest_fit = -Inf;
+        for (size_t n = 0; n < foot.size(); ++n)
+            if (foot[n]) highest_fit = std::max(highest_fit, double(p.top.data()[n]));
         p.level = P.first + P.h * std::ceil((highest_fit - P.first - 1e-5) / P.h);
         p.level = std::max(p.level, P.z0 + P.h);
         const double relief = p.level - *std::min_element(p.top.data().begin(), p.top.data().end());
@@ -699,11 +857,12 @@ std::vector<MorphPatch> morph_patches(const indexed_triangle_set &mesh, const He
             if (distance[n] == 0)
                 p.end = std::max(p.end, p.level + double(measured.data()[n] - p.top.data()[n]));
         p.depth = std::max(p.depth, 2. * relief);
+        const double fade = std::max(1.5, 3. * relief / cap);
         for (size_t n = 0; n < distance.size(); ++n) {
             const double base = std::max(p.begin, std::min(double(p.bottom.data()[n]), p.level - P.h));
             p.bottom.data()[n] = float(base);
             p.top.data()[n] = float(std::max(double(p.top.data()[n]), base + 0.25 * (p.level - base)));
-            const double t = std::clamp((distance[n] * grid.pitch() - grid.pitch()) / 1.5, 0., 1.);
+            const double t = std::clamp((p.away[n] - MorphMargin) / fade, 0., 1.);
             p.weight.data()[n] = float(1. - t * t * (3. - 2. * t));
         }
     }
@@ -711,43 +870,122 @@ std::vector<MorphPatch> morph_patches(const indexed_triangle_set &mesh, const He
     return patches;
 }
 
+HeightField top_of_grid(const indexed_triangle_set &mesh, const HeightField &grid)
+{
+    double highest = 0.;
+    for (const stl_vertex &v : mesh.vertices)
+        highest = std::max(highest, double(v.z()));
+    HeightField      T = grid;
+    sla::IndexedMesh imesh(mesh);
+    tbb::parallel_for(tbb::blocked_range<int>(0, T.ny()), [&](const tbb::blocked_range<int> &range) {
+        for (int iy = range.begin(); iy < range.end(); ++iy)
+            for (int ix = 0; ix < T.nx(); ++ix)
+                T.at(ix, iy) = float(vertical_ray_hit(imesh, T.node(ix, iy), highest + 1., -1.));
+    });
+    return T;
 }
 
-std::unique_ptr<LayerField> build_smooth_morph(const PrintObject &object, std::string *limit)
+HeightField support_tops(const PrintObject &object, const indexed_triangle_set &mesh, const HeightField &grid, const SourceParams &P)
 {
-    const SourceParams P = source_params(object);
-    const indexed_triangle_set mesh = slicing_frame_mesh(object);
-    BoundingBoxf3 bbox;
-    for (const auto &v : mesh.vertices) bbox.merge(v.cast<double>());
-    const double pitch = std::clamp(std::max(bbox.size().x(), bbox.size().y()) / 250., 0.5, 1.);
-    const HeightField grid(BoundingBoxf(bbox.min.head<2>() - Vec2d(3., 3.), bbox.max.head<2>() + Vec2d(3., 3.)), pitch, 0.f);
-    const HeadEnvelope head = resolve_head_envelope(object.print()->config());
-    const double inflation = 0.6 * P.nozzle + 0.25 + 0.3 + 0.5 * pitch;
-    HeadEnvelope body = morph_body(head, inflation, false), body_mirror = morph_body(head, inflation, true);
-    double cap = P.cap;
-    const bool banded = object.has_support() || object.print()->objects().size() > 1 || object.instances().size() > 1;
-    if (banded)
-        for (const HeadBox &box : head.boxes) {
-            if (box.infinite_x || box.infinite_y) continue;
-            const double grow = box.nozzle ? 0. : head.lateral_margin;
-            const double radius = std::hypot(std::max(std::abs(box.min.x()), std::abs(box.max.x())) + grow,
-                                             std::max(std::abs(box.min.y()), std::abs(box.max.y())) + grow);
-            double floor = box.min.z();
-            if (box.nozzle && radius <= head.tip_allowance.radius) {
-                floor = std::max(floor, head.tip_allowance.height);
-                if (floor >= box.max.z()) continue;
-            }
-            cap = std::min(cap, std::max(0., floor + head.contact_tolerance - (box.nozzle ? 0. : head.margin)) / (radius + inflation));
-        }
-    if (limit != nullptr && cap < P.cap - 1e-9) {
-        std::ostringstream why;
-        why << std::fixed << std::setprecision(1) << "Smooth morph followed tops up to " << Geometry::rad2deg(std::atan(cap))
-            << " deg (your Max curved top angle is " << object.config().nonplanar_curved_max_angle.value << " deg): with "
-            << (object.has_support() ? "support" : "other objects or copies on the plate")
-            << " it prints in height bands, and a steeper level would hit the print head over the neighbouring band; steeper "
-               "tops print flat there";
-        *limit = why.str();
+    const PrintObjectConfig &cfg = object.config();
+    std::vector<char>        wanted(grid.data().size(), 1);
+    if (!is_auto(cfg.support_type.value) && cfg.enforce_support_layers.value == 0) {
+        std::vector<Polygons> enforcers = object.slice_support_enforcers();
+        object.project_and_append_custom_facets(false, EnforcerBlockerType::ENFORCER, enforcers);
+        Polygons all;
+        for (const Polygons &layer : enforcers)
+            polygons_append(all, layer);
+        const Mask in = rasterize(union_ex(all), grid);
+        for (size_t n = 0; n < wanted.size(); ++n)
+            wanted[n] = in[n] != 0;
     }
+    double highest = 0.;
+    for (const stl_vertex &v : mesh.vertices)
+        highest = std::max(highest, double(v.z()));
+    const double     steep = std::cos(Geometry::deg2rad(std::max(60., double(cfg.support_threshold_angle.value))));
+    HeightField      tops  = grid;
+    sla::IndexedMesh rays(mesh);
+    tbb::parallel_for(tbb::blocked_range<int>(0, grid.ny()), [&](const tbb::blocked_range<int> &range) {
+        for (int y = range.begin(); y < range.end(); ++y)
+            for (int x = 0; x < grid.nx(); ++x) {
+                const size_t n  = size_t(y) * grid.nx() + x;
+                tops.data()[n]  = HeightField::NoData;
+                if (!wanted[n])
+                    continue;
+                const Vec2d xy = grid.node(x, y) + Vec2d(1e-5, 0.618e-5);
+                for (const auto &hit : rays.query_ray_hits(Vec3d(xy.x(), xy.y(), highest + 1.), -Vec3d::UnitZ()))
+                    if (hit.normal().normalized().z() < -steep && hit.position().z() > P.z0) {
+                        tops.data()[n] = float(hit.position().z());
+                        break;
+                    }
+            }
+    });
+    const int   r   = int(std::ceil((1.5 + std::max(0., cfg.support_expansion.value)) / grid.pitch()));
+    HeightField out = tops;
+    for (int y = 0; y < grid.ny(); ++y)
+        for (int x = 0; x < grid.nx(); ++x)
+            for (int j = std::max(0, y - r); j <= std::min(grid.ny() - 1, y + r); ++j)
+                for (int i = std::max(0, x - r); i <= std::min(grid.nx() - 1, x + r); ++i)
+                    if (const float z = tops.at(i, j); !std::isnan(z) && !(out.at(x, y) >= z))
+                        out.at(x, y) = z;
+    return out;
+}
+
+struct SupportLevels
+{
+    HeightField tops, part;
+    int         count = 0;
+};
+
+using LevelHeight = GrainParams::LevelHeight;
+
+std::optional<SupportLevels> support_levels(const PrintObject &object, const indexed_triangle_set &mesh, const HeightField &grid,
+                                            const SourceParams &P)
+{
+    if (!object.has_support() || is_tree(object.config().support_type.value) || object.has_raft())
+        return std::nullopt;
+    SupportLevels support{ support_tops(object, mesh, grid, P), top_of_grid(mesh, grid) };
+    double        highest = -Inf;
+    for (const float z : support.tops.data())
+        if (!std::isnan(z))
+            highest = std::max(highest, double(z));
+    support.count = highest > P.z0 ? int(std::ceil((highest - P.z0) / P.h)) : 0;
+    return support;
+}
+
+bool levels_clear_support(const SupportLevels &support, const HeightField &grid, const SourceParams &P, const HeadEnvelope &head,
+                          const LevelHeight &height, const LevelHeight &slack, bool tip_allowance = true, int every = 1)
+{
+    std::atomic<bool> clear{ true };
+    tbb::parallel_for(tbb::blocked_range<int>(0, support.count / every + 1), [&](const tbb::blocked_range<int> &range) {
+        for (int i = range.begin(); i < range.end() && clear; ++i) {
+            const int k = i * every;
+            if (k == 0) continue;
+            const double level    = P.z0 + k * P.h;
+            HeightField  material = support.tops;
+            for (float &z : material.data())
+                z = z >= level - P.h ? float(level) : HeightField::NoData;
+            const HeightField safe = min_safe_tip_height(material, head, grid, tip_allowance);
+            for (int y = 0; y < grid.ny() && clear; ++y)
+                for (int x = 0; x < grid.nx(); ++x) {
+                    const size_t n = size_t(y) * grid.nx() + x;
+                    const double z = height(n, level);
+                    if (z <= support.part.at(x, y) + P.h && safe.at(x, y) > z + slack(n, level)) {
+                        clear = false;
+                        break;
+                    }
+                }
+        }
+    });
+    return clear;
+}
+
+std::unique_ptr<SmoothMorphField> morph_field(const PrintObject &object, const indexed_triangle_set &mesh, const HeightField &grid,
+                                              const SourceParams &P, const HeadEnvelope &head, double inflation, double cap, bool banded,
+                                              const SupportLevels *support, std::string *grain_note)
+{
+    const double pitch = grid.pitch();
+    HeadEnvelope body = morph_body(head, inflation, false), body_mirror = morph_body(head, inflation, true);
     auto patches = morph_patches(mesh, grid, P, cap, body);
     const bool whole_levels = std::none_of(patches.begin(), patches.end(), [](const MorphPatch &p) { return p.blocked; });
     if (!whole_levels) {
@@ -756,7 +994,8 @@ std::unique_ptr<LayerField> build_smooth_morph(const PrintObject &object, std::s
         patches = morph_patches(mesh, grid, P, cap, body);
     }
     const double offset = P.first - P.h;
-    double highest = bbox.max.z();
+    double highest = 0.;
+    for (const auto &v : mesh.vertices) highest = std::max(highest, double(v.z()));
     for (const auto &p : patches) highest = std::max(highest, p.end + p.depth);
     const int nk = int(std::ceil((highest - offset) / P.h)) + 2;
     StackLayerField field;
@@ -768,25 +1007,36 @@ std::unique_ptr<LayerField> build_smooth_morph(const PrintObject &object, std::s
             const double level = offset + k * P.h;
             if (level <= P.z0) continue;
             HeightField slice = grid, pins = grid;
-            std::vector<double> sum(N, 0.), weights(N, 0.);
+            std::vector<double> sum(N, 0.), weights(N, 0.), reach(N, 0.);
+            std::vector<float> nearest(N, float(Inf));
+            double below_top = 1.;
+            for (const auto &p : patches)
+                if (level > p.begin && level <= p.end + 1e-5)
+                    below_top = std::min(below_top, std::clamp((p.level - level) / (10. * P.h), 0., 1.));
+            const double soft = 0.25 + below_top * MorphMargin / pitch;
             std::fill(pins.data().begin(), pins.data().end(), float(Inf));
             for (const auto &p : patches) {
                 if (level <= p.begin || level > p.end + p.depth) continue;
                 const double fade = std::clamp(1. - (level - p.end) / p.depth, 0., 1.);
+                const double present = level > p.end + 1e-5 ? 1e-4 : 1.;
                 for (size_t n = 0; n < N; ++n) {
-                    const double w = p.weight.data()[n];
-                    if (w <= 0.) continue;
+                    if (p.weight.data()[n] <= 0.f) continue;
+                    reach[n] = std::max(reach[n], double(p.weight.data()[n]));
+                    const double away = p.away[n] / pitch + soft;
+                    const double w = present / (away * away);
                     const double base = p.bottom.data()[n];
                     const double t = std::clamp((level - base) / (p.level - base), 0., 1.) * fade;
                     const double delta = p.top.data()[n] - p.level;
                     sum[n] += w * t * delta; weights[n] += w;
-                    if (w >= 0.999 && ((p.flat && level >= p.level - 4. * P.h && level <= p.level + 1e-5) ||
-                                       std::abs(level - p.level) < 1e-5))
+                    if (p.away[n] <= 1.001 * pitch && p.away[n] <= nearest[n] &&
+                        ((p.flat && level >= p.level - 4. * P.h && level <= p.level + 1e-5) || std::abs(level - p.level) < 1e-5)) {
                         pins.data()[n] = float(-(p.flat ? level + delta : p.top.data()[n]));
+                        nearest[n] = p.away[n];
+                    }
                 }
             }
             for (size_t n = 0; n < N; ++n)
-                slice.data()[n] = float(level + sum[n] / std::max(1., weights[n]));
+                slice.data()[n] = float(weights[n] > 0. ? level + reach[n] * sum[n] / weights[n] : level);
             slice = slope_cap_minorant(head_lipschitz_minorant(slice, body, 8), std::atan(cap));
             pins = slope_cap_minorant(head_lipschitz_minorant(pins, body_mirror, 8), std::atan(cap));
             auto &z = levels[size_t(k)];
@@ -810,7 +1060,84 @@ std::unique_ptr<LayerField> build_smooth_morph(const PrintObject &object, std::s
     BOOST_LOG_TRIVIAL(info) << "Smooth morph " << object.model_object()->name << ": " << patches.size()
                             << " local top patches, " << nk << " field levels, head " << head.id
                             << ", shell slope cap " << Geometry::rad2deg(std::atan(cap)) << " deg";
-    return std::make_unique<SmoothMorphField>(std::move(field), P.z0, offset, cap, whole_levels);
+    if (const PrintObjectConfig &cfg = object.config(); cfg.nonplanar_grain.value != NonplanarGrain::Off) {
+        GrainParams grain;
+        grain.kind      = cfg.nonplanar_grain.value;
+        grain.size      = cfg.nonplanar_grain_scale.value;
+        grain.strength  = 0.01 * cfg.nonplanar_grain_strength.value;
+        grain.seed      = cfg.nonplanar_grain_seed.value;
+        grain.base      = P.z0;
+        grain.offset    = offset;
+        grain.max_ratio = P.max_ratio;
+        grain.slope_cap = cap;
+        grain.inflation = inflation;
+        grain.head      = whole_levels && !banded ? &head : nullptr;
+        if (support != nullptr && grain.head != nullptr)
+            grain.clears_support = [&](const LevelHeight &bent, const LevelHeight &plain) {
+                return levels_clear_support(*support, grid, P, head, bent,
+                                            [&](size_t n, double level) { return bent(n, level) < plain(n, level) - 1e-4 ? -SupportRoom : Inf; },
+                                            false, std::max(1, int(std::lround(0.4 / P.h))));
+            };
+        const GrainReport bent = bend_to_grain(field, mesh, grain);
+        BOOST_LOG_TRIVIAL(info) << "Layer grain " << object.model_object()->name << ": " << cfg.nonplanar_grain.serialize() << ", " << bent.knots
+                                << " knots, size " << bent.size << " mm, applied " << bent.applied << ", shift " << bent.max_shift
+                                << " mm, slope " << Geometry::rad2deg(std::atan(bent.max_slope)) << " deg, layer ratio " << bent.min_ratio
+                                << ".." << bent.max_ratio;
+        if (grain_note != nullptr && grain.strength > 0.) {
+            if (grain.kind == NonplanarGrain::Wood && bent.knots == 0)
+                *grain_note = "No wall tall enough for a wood knot—grain skipped";
+            else if (bent.applied < 0.75)
+                *grain_note = "Lowered grain to " + std::to_string(int(std::lround(100. * bent.applied * grain.strength))) +
+                              "% for clearance";
+        }
+    }
+    auto out = std::make_unique<SmoothMorphField>(std::move(field), P.z0, offset, cap, whole_levels);
+    out->keep_tops(std::move(patches), P.h);
+    return out;
+}
+
+}
+
+std::unique_ptr<LayerField> build_smooth_morph(const PrintObject &object, std::string *limit)
+{
+    const SourceParams P = source_params(object);
+    const indexed_triangle_set mesh = slicing_frame_mesh(object);
+    BoundingBoxf3 bbox;
+    for (const auto &v : mesh.vertices) bbox.merge(v.cast<double>());
+    const double pitch = std::clamp(std::max(bbox.size().x(), bbox.size().y()) / 250., 0.5, 1.);
+    const HeightField grid(BoundingBoxf(bbox.min.head<2>() - Vec2d(3., 3.), bbox.max.head<2>() + Vec2d(3., 3.)), pitch, 0.f);
+    const HeadEnvelope head = resolve_head_envelope(object.print()->config());
+    const double inflation = 0.6 * P.nozzle + 0.25 + 0.3 + 0.5 * pitch;
+    double cap = P.cap;
+    const bool shared_plate = object.print()->objects().size() > 1 || object.instances().size() > 1;
+    if (!shared_plate) {
+        const std::optional<SupportLevels> support = support_levels(object, mesh, grid, P);
+        auto field = morph_field(object, mesh, grid, P, head, inflation, cap, false, support ? &*support : nullptr, limit);
+        if (!object.has_support())
+            return field;
+        const LevelHeight height = [&](size_t n, double level) { return field->z_at(grid.node(int(n % grid.nx()), int(n / grid.nx())), level); };
+        const bool   grained = object.config().nonplanar_grain.value != NonplanarGrain::Off;
+        const double slack   = grained ? 0. : 0.5 * P.h;
+        if (support && field->whole_levels() && levels_clear_support(*support, grid, P, head, height, [slack](size_t, double) { return slack; }, !grained)) {
+            field->print_level_per_layer();
+            return field;
+        }
+    }
+    if (limit != nullptr)
+        limit->clear();
+    cap = banded_slope_cap(head, inflation, cap);
+    if (limit != nullptr && cap < P.cap - 1e-9) {
+        std::ostringstream why;
+        why << std::fixed << std::setprecision(1) << "Smooth morph capped tops at " << Geometry::rad2deg(std::atan(cap))
+            << " deg (Max curved top angle: " << object.config().nonplanar_curved_max_angle.value << " deg) to clear "
+            << (object.has_support() ? "support" : "other objects or copies") << " between bands";
+        *limit = why.str();
+    }
+    std::string grain_note;
+    auto        field = morph_field(object, mesh, grid, P, head, inflation, cap, true, nullptr, &grain_note);
+    if (limit != nullptr && !grain_note.empty())
+        *limit += limit->empty() ? grain_note : ". " + grain_note;
+    return field;
 }
 
 OffsetLayerField::OffsetLayerField(HeightField S, double z0, double ramp) : m_S(std::move(S)), m_z0(z0), m_ramp(ramp) {}

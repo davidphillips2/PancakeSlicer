@@ -15,20 +15,15 @@ function scrolls(e: KeyboardEvent) {
   return false;
 }
 
-export const ownsKeys = (e: KeyboardEvent) =>
+const TEXT = 'input:not([type=checkbox],[type=radio],[type=range]),textarea,[contenteditable="true"]';
+const LAYER = '[role="menu"],[role="listbox"],[role="dialog"],dialog';
+const APP_CHORDS = /^[songp\\]$/i;
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+
+export const inText = (e: KeyboardEvent) => e.target instanceof HTMLElement ? e.target.closest<HTMLElement>(TEXT) : null;
+
+const ownsChord = (e: KeyboardEvent) => e.defaultPrevented || e.target instanceof Element && !!e.target.closest(LAYER) || !!inText(e) && (!APP_CHORDS.test(e.key) || MAC && !e.metaKey);
+
+export const ownsKeys = (e: KeyboardEvent) => (e.ctrlKey || e.metaKey) && !e.altKey ? ownsChord(e) :
   e.target instanceof Element && !!e.target.closest('input,select,textarea,[contenteditable="true"],[role="slider"],[role="menu"],[role="listbox"],[aria-haspopup="listbox"],[role="dialog"],dialog') || scrolls(e);
 
-export function menuKeys(e: { key: string; preventDefault(): void; stopPropagation(): void }, menu: HTMLElement | null, close: () => void, back?: HTMLElement | null): boolean {
-  if (!menu) return false;
-  const items = [...menu.querySelectorAll<HTMLButtonElement>('.menu-item:not(:disabled)')];
-  const at = items.indexOf(document.activeElement as HTMLButtonElement);
-  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') items[(at + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
-  else if (e.key === 'Home' || e.key === 'End') items[e.key === 'Home' ? 0 : items.length - 1]?.focus();
-  else if (e.key === 'Escape') {
-    close();
-    back?.focus();
-  } else return false;
-  e.preventDefault();
-  e.stopPropagation();
-  return true;
-}

@@ -44,7 +44,9 @@ type SliceSpec struct {
 	Normal                 string                     `json:"normal,omitempty"`
 	Up                     string                     `json:"up,omitempty"`
 	ForcePlanar            bool                       `json:"force_planar,omitempty"`
+	LowMemory              bool                       `json:"low_memory,omitempty"`
 	Floating               bool                       `json:"floating,omitempty"`
+	Stiffness              bool                       `json:"stiffness,omitempty" doc:"Also report how stiff each part is next to a solid one"`
 	AllowMixedTemperatures bool                       `json:"allow_mixed_temperatures,omitempty"`
 	UseSurface             bool                       `json:"use_surface,omitempty"`
 	CutPlaceLower          bool                       `json:"cut_place_lower,omitempty"`
@@ -60,6 +62,9 @@ type SliceSpec struct {
 	SimplifyMaxError       float64                    `json:"simplify_max_error,omitempty"`
 	DracoBits              int                        `json:"draco_bits,omitempty"`
 	SimplifyTriangles      int                        `json:"simplify_triangles,omitempty"`
+	StepLinearDeflection   *float64                   `json:"step_linear_deflection,omitempty"`
+	StepAngleDeflection    *float64                   `json:"step_angle_deflection,omitempty"`
+	StepSplitCompound      bool                       `json:"step_split_compound,omitempty"`
 	Budget                 *float64                   `json:"budget,omitempty"`
 	Angle                  *float64                   `json:"angle,omitempty"`
 	DepthValue             *float64                   `json:"depth,omitempty"`
@@ -83,6 +88,8 @@ type SliceSpec struct {
 	Plate                  json.RawMessage            `json:"plate,omitempty"`
 	ProjectEdits           json.RawMessage            `json:"project_edits,omitempty"`
 	ProjectSettings        json.RawMessage            `json:"project_settings,omitempty"`
+	Live                   bool                       `json:"live,omitempty" doc:"Keep an engine warm for this session so the next slice with other settings is faster"`
+	Focus                  *float64                   `json:"focus,omitempty" doc:"Height in mm of the layer on screen. A live slice sends that layer first, as a frame event"`
 }
 
 type SpecFile struct {
@@ -106,14 +113,13 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	controller := http.NewResponseController(w)
-	deadline := time.Now().Add(uploadIdleTimeout)
-	if err := controller.SetReadDeadline(deadline); err != nil {
+	body, err := newUploadBody(http.MaxBytesReader(w, r.Body, maxSpecBytes), controller, s.cfg.UploadMinRate)
+	if err != nil {
 		fail(w, 500, "couldnt_set_upload_timeout")
 		return
 	}
 	defer controller.SetReadDeadline(time.Time{})
-	r.Body = &uploadBody{ReadCloser: http.MaxBytesReader(w, r.Body, maxSpecBytes),
-		controller: controller, rate: s.cfg.UploadMinRate, rateDeadline: deadline}
+	r.Body = body
 	var spec SliceSpec
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -147,6 +153,10 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	}
 	controller.SetReadDeadline(time.Time{})
 	if j := s.submitSpec(w, r, &spec); j != nil {
+		if r.Header.Get("Accept") == "text/event-stream" {
+			s.followJob(w, r, j, 0, false, true)
+			return
+		}
 		s.writeSliceAccepted(w, r, j)
 	}
 }
@@ -158,11 +168,26 @@ func (s *Server) fetchSpecURL(r *http.Request, link string) ([]byte, string, boo
 		return nil, "", true, nil
 	}
 	defer func() { <-urlImportSlots }()
-	data, name, err := urlFetch(r.Context(), urlImportClient(), link, "", min(s.cfg.MaxUploadSize, urlImportLimit))
+	data, name, err := urlFetch(r.Context(), urlImportClient(), link, "", min(s.cfg.live().MaxUploadSize, urlImportLimit))
 	return data, name, false, err
 }
 
 func jobUsedSlots(spec *SliceSpec, slots int, sent []int) ([]int, error) {
+	used, err := modelUsedSlots(spec, slots, sent)
+	if err != nil {
+		return nil, err
+	}
+	used = slices.Clone(used)
+	for _, event := range spec.Events {
+		_, change, ok := strings.Cut(event, ":change:")
+		if slot, err := strconv.Atoi(strings.TrimSpace(change)); ok && err == nil && slot >= 1 && slot <= slots && !slices.Contains(used, slot) {
+			used = append(used, slot)
+		}
+	}
+	return used, nil
+}
+
+func modelUsedSlots(spec *SliceSpec, slots int, sent []int) ([]int, error) {
 	if plate := spec.Plate; len(plate) > 0 {
 		used, err := resolve.PlateUsedSlots(plate, slots)
 		if err != nil {
@@ -222,7 +247,7 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 	}
 	var accepted *Job
 	defer func() { finish(accepted) }()
-	j, err := s.jobs.NewJob(s.clientIP(r))
+	j, err := s.jobs.NewJob(s.clientIP(r), spec.Priority == "speculative")
 	if err != nil {
 		admissionFailure(w, err)
 		return nil
@@ -275,7 +300,16 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 			return nil
 		}
 	}
-	req := JobRequest{Orient: spec.Operation == "orient" || spec.Operation == "orient-scores", AutoOrient: spec.Orient, Output: spec.Output, Filename: spec.Filename}
+	if slices.ContainsFunc(spec.Files, func(f SpecFile) bool { return strings.EqualFold(filepath.Ext(f.Name), ".3mf") }) {
+		select {
+		case projectReads <- struct{}{}:
+			defer func() { <-projectReads }()
+		case <-r.Context().Done():
+			return nil
+		}
+	}
+	spec.Plate, spec.ProjectEdits = cleanNames(spec.Plate, 3), cleanNames(spec.ProjectEdits, 3)
+	req := JobRequest{Orient: spec.Operation == "orient" || spec.Operation == "orient-scores", AutoOrient: spec.Orient, LowMemory: spec.LowMemory, Output: spec.Output, Filename: spec.Filename, Live: spec.Live, Focus: spec.Focus}
 	if v := r.Header.Get(sessionHeader); len(v) <= 256 {
 		req.Session = v
 	}
@@ -290,7 +324,7 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 		if resolve.ErrorCode(err) == "slot_unpicked" {
 			code = "slot_unpicked"
 		}
-		libraryFailure(w, 422, code, err.Error(), "choose_profiles", 0)
+		writeJSON(w, 422, libraryError{Message: err.Error(), Code: code, Recovery: "choose_profiles", Suggestions: suggestionsIn(err)})
 		return nil
 	}
 	if spec.Arrange && (len(spec.Plate) > 0 || len(spec.Files) > 1 ||
@@ -442,7 +476,7 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 	}
 	switch p := spec.Priority; p {
 	case "", "normal", "interactive":
-	case "low", "batch":
+	case "low", "batch", "speculative":
 		req.Priority = p
 	default:
 		fail(w, 400, "priority_must_interactive_normal")
@@ -453,6 +487,9 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 	}
 	if spec.Floating {
 		req.Floating = true
+	}
+	if spec.Stiffness {
+		req.Stiffness = true
 	}
 	if spec.AllowMixedTemperatures {
 		req.AllowMixedTemperatures = true
@@ -469,6 +506,18 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 		req.Output, req.Priority, req.PreviewBudget = "patch-preview", "low", budget
 	} else if r.URL.Path == "/api/top-surfaces/plan" {
 		req.Output, req.Priority = "plan-tops", "low"
+	} else if r.URL.Path == "/api/stress/preview" {
+		if !engineOffers(s.cfg.Tool, "--stress-preview") {
+			fail(w, 501, "stress_preview_unsupported")
+			return nil
+		}
+		req.Output, req.Priority = "stress-preview", "low"
+	} else if r.URL.Path == "/api/stress/orient" {
+		if !engineOffers(s.cfg.Tool, "--orient-for-strength") {
+			fail(w, 501, "strength_orient_unsupported")
+			return nil
+		}
+		req.Output = "strength-orient"
 	} else if req.Output != "gcode" && req.Output != "gcode.3mf" && req.Output != "3mf" && !(req.SupportFins && req.Output == "stl") {
 		fail(w, 400, "output_must_gcode_gcode")
 		return nil
@@ -511,7 +560,7 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 			fail(w, 400, "calibration_takes_no_files")
 		default:
 			req.Calib, req.CalibParams, req.CalibHead = kind, params, spec.CalibHead
-			started = s.startJob(w, j, req, presets)
+			started = s.startJob(w, r, j, req, presets)
 			if started {
 				return j
 			}
@@ -523,7 +572,7 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 			fail(w, 400, "text_takes_no_files")
 			return nil
 		}
-		started = s.startJob(w, j, req, presets)
+		started = s.startJob(w, r, j, req, presets)
 		if started {
 			return j
 		}
@@ -550,13 +599,38 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 		}
 		names[name] = true
 		req.Files = append(req.Files, name)
+		if j.inputs == nil {
+			j.inputs = map[string]string{}
+		}
+		j.inputs[name] = f.SHA256
 		writable := i == 0 && ext == ".3mf" && editProject
 		if err := s.blobs.stage(f.SHA256, filepath.Join(j.Dir, "input", name), writable); errors.Is(err, fs.ErrNotExist) {
 			missing = append(missing, f.SHA256)
 		} else if err != nil {
 			fail(w, 500, "http_internal", err.Error())
 			return nil
+		} else if ext == ".3mf" {
+			if err := cleanProjectNames(r.Context(), filepath.Join(j.Dir, "input", name)); err != nil {
+				fail(w, projectFailureStatus(err), "http_invalid", err.Error())
+				return nil
+			}
 		}
+	}
+	if spec.StepLinearDeflection != nil || spec.StepAngleDeflection != nil || spec.StepSplitCompound {
+		if !slices.ContainsFunc(req.Files, isStep) {
+			fail(w, 400, "step_options_need_step")
+			return nil
+		}
+		if v := spec.StepLinearDeflection; v != nil && !(*v >= 0.001 && *v <= 0.1) {
+			fail(w, 400, "must_v_v", "step_linear_deflection", 0.001, 0.1)
+			return nil
+		}
+		if v := spec.StepAngleDeflection; v != nil && !(*v >= 0.01 && *v <= 1) {
+			fail(w, 400, "must_v_v", "step_angle_deflection", 0.01, 1.0)
+			return nil
+		}
+		req.StepLinearDeflection, req.StepAngleDeflection = numberValue(spec.StepLinearDeflection), numberValue(spec.StepAngleDeflection)
+		req.StepSplitCompound = spec.StepSplitCompound
 	}
 	if len(missing) > 0 {
 		writeJSON(w, 409, map[string]any{"error": "Re-syncing your model files with the slicing service…", "code": "blob_missing", "missing": missing})
@@ -618,10 +692,11 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 		fail(w, 400, "explode_requires_one_3mf")
 		return nil
 	}
+	parts := modelParts{}
 	if !req.Plate && !req.Explode && strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf") {
-		layout, layoutErr := readProjectLayout(filepath.Join(j.Dir, "input", req.Files[0]))
+		layout, layoutErr := readProjectLayout(r.Context(), parts, filepath.Join(j.Dir, "input", req.Files[0]))
 		if layoutErr != nil {
-			fail(w, 400, "http_invalid", layoutErr.Error())
+			fail(w, projectFailureStatus(layoutErr), "http_invalid", layoutErr.Error())
 			return nil
 		}
 		if req.PlateIndex > 0 && req.Output != "3mf" {
@@ -655,8 +730,8 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 			fail(w, 400, "project_instances_needs_non")
 			return nil
 		}
-		if err := projectTransformsWorkaround(filepath.Join(j.Dir, "input", req.Files[0]), instances); err != nil {
-			fail(w, 400, "http_invalid", err.Error())
+		if err := projectTransformsWorkaround(r.Context(), parts, filepath.Join(j.Dir, "input", req.Files[0]), instances); err != nil {
+			fail(w, projectFailureStatus(err), "http_invalid", err.Error())
 			return nil
 		}
 	}
@@ -671,7 +746,7 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 			return nil
 		}
 		if err := patchProjectSettings(filepath.Join(j.Dir, "input", req.Files[0]), settings); err != nil {
-			fail(w, 400, "http_invalid", err.Error())
+			fail(w, projectFailureStatus(err), "http_invalid", err.Error())
 			return nil
 		}
 		req.ProjectSettings = settings
@@ -702,8 +777,8 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 		fail(w, 400, "mesh_operation_takes_v", want)
 		return nil
 	}
-	if req.Cut != "" && (req.Output != "gcode" || req.Plate || len(req.Files) != 1 || !strings.EqualFold(filepath.Ext(req.Files[0]), ".stl")) {
-		fail(w, 400, "cut_requires_one_stl")
+	if req.Cut != "" && (req.Output != "gcode" && req.Output != "3mf" || req.Plate || len(req.Files) != 1 || !allSTL(req.Files) && !strings.EqualFold(filepath.Ext(req.Files[0]), ".3mf")) {
+		fail(w, 400, "cut_requires_one_model")
 		return nil
 	}
 	if (req.Arrange || req.WipeTower) && (!req.Plate || req.Output != "gcode") {
@@ -719,17 +794,17 @@ func (s *Server) submitSpec(w http.ResponseWriter, r *http.Request, spec *SliceS
 		return nil
 	}
 	if !req.SupportFins && !req.Orient && !req.Arrange && !req.WipeTower && !req.Explode && req.Cut == "" && req.MeshOp == "" && req.Output != "3mf" && !overlayOutput(req.Output) {
-		if err := validatePlateBounds(filepath.Join(j.Dir, "input"), req, presets.machine, rawPlate); err != nil {
+		if err := validatePlateBounds(r.Context(), parts, filepath.Join(j.Dir, "input"), req, presets.machine, rawPlate); err != nil {
 			var outside outsideBedError
 			if errors.As(err, &outside) {
 				fail(w, 400, "outside_build_plate", outside.name, outside.extent)
 			} else {
-				fail(w, 400, "http_invalid", err.Error())
+				fail(w, projectFailureStatus(err), "http_invalid", err.Error())
 			}
 			return nil
 		}
 	}
-	started = s.startJob(w, j, req, presets)
+	started = s.startJob(w, r, j, req, presets)
 	if started {
 		return j
 	}
@@ -742,9 +817,17 @@ var calibKinds = map[string]bool{"cornering": true, "flow-rate": true, "input-sh
 var calibHead = regexp.MustCompile(`^[a-z0-9_-]{0,64}$`)
 var calibParams = regexp.MustCompile(`^([a-z_]+=[A-Za-z0-9_.;-]*(,[a-z_]+=[A-Za-z0-9_.;-]*)*)?$`)
 
-func (s *Server) startJob(w http.ResponseWriter, j *Job, req JobRequest, presets *jobPresets) bool {
-	if problem := s.validateJobMethods(j, req, presets); problem != nil {
+func (s *Server) startJob(w http.ResponseWriter, r *http.Request, j *Job, req JobRequest, presets *jobPresets) bool {
+	if j.background && (!previewableRequest(req) || req.SupportFins || req.Calib != "" || req.Priority != "speculative") {
+		fail(w, 400, "speculative_needs_plain_slice")
+		return false
+	}
+	if problem := s.validateJobMethods(r.Context(), j, req, presets); problem != nil {
 		writeJSON(w, 409, problem)
+		return false
+	}
+	if err := s.stageStressFiles(r.Context(), j, &req, presets); err != nil {
+		stressFailure(w, err)
 		return false
 	}
 	if err := s.captureSubmission(j, &req, presets); err != nil {

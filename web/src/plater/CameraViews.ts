@@ -223,7 +223,7 @@ export class CameraViews {
     this.handedOff = true;
   }
 
-  fit(box: THREE.Box3) {
+  fit(box: THREE.Box3, margin = 1.1) {
     if (box.isEmpty() || ![...box.min.toArray(), ...box.max.toArray()].every(Number.isFinite)) return this.view('plate');
     const sphere = box.getBoundingSphere(new THREE.Sphere());
     sphere.radius = Math.max(0.25, sphere.radius);
@@ -233,12 +233,30 @@ export class CameraViews {
     this.controls.target.copy(sphere.center);
     if (this.camera instanceof THREE.OrthographicCamera) {
       this.camera.position.copy(sphere.center).add(dir.multiplyScalar(Math.max(1000, sphere.radius * 4)));
-      this.camera.zoom = Math.min(this.camera.top, this.camera.right) / (sphere.radius * 1.1);
+      this.camera.zoom = Math.min(this.camera.top, this.camera.right) / (sphere.radius * margin);
       this.camera.updateProjectionMatrix();
     } else {
-      const half = THREE.MathUtils.degToRad(this.camera.fov / 2), fov = Math.min(half, Math.atan(Math.tan(half) * this.camera.aspect));
-      this.camera.position.copy(sphere.center).add(dir.multiplyScalar((sphere.radius * 1.1) / Math.sin(fov)));
+      const half = THREE.MathUtils.degToRad(this.camera.fov / 2), fov = Math.min(half, Math.atan(Math.tan(half) * this.clearWidth() / this.height));
+      this.camera.position.copy(sphere.center).add(dir.multiplyScalar((sphere.radius * margin) / Math.sin(fov)));
     }
+    this.controls.update();
+    this.changed();
+  }
+
+  private clearWidth() { return Math.max(this.width * 0.3, this.width - this.insets.left - this.insets.right); }
+
+  contain(box: THREE.Box3, margin = 1.08) {
+    if (box.isEmpty() || !(this.camera instanceof THREE.PerspectiveCamera)) return;
+    const tall = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)), wide = tall * this.clearWidth() / this.height;
+    const target = this.controls.target, back = this.camera.position.clone().sub(target), distance = back.length();
+    const turn = this.camera.quaternion.clone().invert(), corner = new THREE.Vector3();
+    let need = 0;
+    for (let i = 0; i < 8; i++) {
+      corner.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).sub(target).applyQuaternion(turn);
+      need = Math.max(need, corner.z + margin * Math.max(Math.abs(corner.x) / wide, Math.abs(corner.y) / tall));
+    }
+    if (need <= distance) return;
+    this.camera.position.copy(target).add(back.setLength(need));
     this.controls.update();
     this.changed();
   }
@@ -289,6 +307,7 @@ export class CameraViews {
     this.axisView = view !== 'plate';
     this.axisDirection.copy(this.camera.position).sub(this.controls.target).normalize();
     this.projection(autoPerspective ? view === 'plate' : perspective);
+    if (view === 'plate') this.contain(new THREE.Box3(new THREE.Vector3(min.x, min.y, 0), new THREE.Vector3(max.x, max.y, 0)), 1.12);
     this.changed();
   }
 

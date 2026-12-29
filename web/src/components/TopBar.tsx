@@ -1,17 +1,23 @@
 import { appUrl } from '../app-url';
+import { CALIBRATION_RUNS, latestCalibration } from '../calibration-result';
+import { usePreference } from '../saved-preferences';
 import { hasPrintableObjects } from '../slice-input';
 import { openUrlImport } from '../url-import';
 import { openLibrary } from '../navigation';
-import { preloadable } from '../preloadable';
+import { openSettings } from '../app-settings/open';
+import { useExportFormat } from '../export-format';
+import { preloadable, preloadOn } from '../preloadable';
 import { DEMO, NO_ENGINE, SAMPLE_JOB } from '../demo/config';
 import { hasWhatYouCanDo } from './what-you-can-do-page';
 import { ProjectTitle } from '../projects/ProjectTitle';
+import { useRecentProjects } from '../projects/recent';
 import { MenuButton, type MenuEntry } from './Menu';
-import { showProjects } from '../flow/project';
+import { showProjects, useProject } from '../flow/project';
 import { openPalette } from '../commands/registry';
-import { Suspense, useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react';
-import { arrangeAll, canExport, STALE_RESULT_TIP, download, newProject, openFileDialog, openProjectDialog, outputKind, outsideVolumeWarning, saveProject, slice } from '../actions';
-import { deleteAll, removeSelected, setState, useStore } from '../state/store';
+import { memo, Suspense, useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { arrangeAll, canExport, STALE_RESULT_TIP, download, newProject, openFileDialog, openPreview, openProjectDialog, outputKind, outsideVolumeWarning, saveProject, slice, sliceAndSend } from '../actions';
+import { deleteAll, removeSelected, setState, useStore, type State } from '../state/store';
+import { bootShape, statusLineShown } from '../boot-shape';
 import { canPaste, copySelection, cutSelection, pasteClipboard, selectAll } from '../edit';
 import { historyVersion, redo, redoName, redoNames, redoSteps, subscribeHistory, undo, undoName, undoNames, undoSteps } from '../state/history';
 import { CAMERA_VIEWS, VIEW_DIRECTIONS, cameraCommand, cameraSnapshot, subscribeCamera, perspective, autoPerspective } from '../camera';
@@ -19,7 +25,6 @@ import { startOver, useDevReset } from '../dev-reset';
 import { promptDialog } from './Ask';
 import { openSetup } from '../onboarding/setup-flow';
 import { renameProject } from '../projects/api';
-import { useProject } from '../flow/project';
 import { toggleHistory } from '../projects/versions';
 import { openUpdate, startUpdateChecks, useUpdate } from '../update-check';
 import { APP_VERSION, reportProblem } from '../build-info';
@@ -33,12 +38,18 @@ import { toggleSidebar, useSidebarHidden } from '../sidebar';
 import { printerReady, showSettings } from '../workspace-sheet';
 import { useTier } from '../breakpoints';
 import { Glyph } from './Glyph';
-import { PrintingChip } from '../printers/PrintingChip';
+import { PrintingLabel } from '../printers/PrintingLabel';
 import { sliceAndCompare } from '../compare';
-import { sliceAllMethods, useMethods } from '../methods';
+import { compareStrength, sliceAllMethods, useMethods } from '../methods';
 import { settingsChangedSinceSlice } from '../compare-settings';
 import { useMachine } from '../flow/fsm';
 import { choicePending, OFFER_UNDECIDED, projectSlots } from '../flow/project-slots';
+
+const shownOutputKind = (s: State) => !s.printer && s.profileLibraryLoad.state === 'loading' && bootShape()?.picker?.vendor === 'BBL' ? 'gcode.3mf' : outputKind(s);
+function useShownExport() {
+  const native = useStore(shownOutputKind), format = useExportFormat();
+  return { native, kind: format === 'gcode' ? format : native };
+}
 
 type MenuItem = MenuEntry;
 function Menu({title, items}: {title: string; items: MenuItem[]}) { return <MenuButton label={title} items={items} className="menu-title" />; }
@@ -49,7 +60,7 @@ const ArchiveDialog = preloadable(() => import('./ArchiveDialog'));
 
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl';
 
-export function TopBar() {
+export const TopBar = memo(function TopBar() {
   useSyncExternalStore(subscribeCamera, cameraSnapshot);
   const view = useViewOptions();
   const nonplanarView = useNonplanarView();
@@ -63,6 +74,8 @@ export function TopBar() {
   const plateTools = useStore(canAddPlate);
   const exportAllEnabled = useStore((s) => s.projectPlates.length > 1 && s.job.state !== 'running' && s.job.state !== 'submitting' && exportablePlates(s).length > 0);
   const stale = useStore((s) => s.job.stale);
+  usePreference(CALIBRATION_RUNS);
+  const savedCalibration = useStore((s) => latestCalibration(s)?.test);
   const hasObjects = useStore((s) => s.objects.length > 0);
   const hasProjectObjects = useStore((s) => s.objects.length > 0 || s.projectPlates.some((p) => p.objects.length > 0));
   const hasSel = useStore((s) => !!s.selected);
@@ -74,16 +87,17 @@ export function TopBar() {
   const toolpaths = useSyncExternalStore(subscribeVisibleToolpaths, () => !!visibleToolpaths());
   const tab = useStore((st) => st.tab);
   const exportName = name;
-  const kind = useStore(outputKind);
+  const { native, kind } = useShownExport();
   const exportLabel = kind === 'gcode.3mf' ? 'Export plate sliced file' : 'Export G-code';
   const exportTip = kind === 'gcode.3mf' ? 'Export current sliced file' : 'Export current plate as G-code';
-  const hasPrinters = useStore((s) => s.printerConnections.enabled);
+  const hasPrinters = statusLineShown(useStore((s) => s.printerConnections.enabled));
+  const recent = useRecentProjects();
   const fileItems: MenuItem[] = [
           { label: 'New project', shortcut: `${MOD}+N`, action: newProject, tip: 'Start a new project' },
           { label: 'Save project', shortcut: `${MOD}+S`, action: () => void saveProject(), disabled: !hasProjectObjects, tip: 'Save current project to file' },
           { label: 'Save project as…', shortcut: `${MOD}+Shift+S`, action: () => void saveProject(true), disabled: !hasProjectObjects, tip: 'Save current project as' },
           { label: 'Open project…', shortcut: `${MOD}+O`, action: openProjectDialog, tip: 'Open a project file' },
-          { label: 'Recent projects', action: showProjects },
+          { label: 'Recent projects', sub: recent },
           'sep',
           { label: 'Import 3MF/STL/STEP/OBJ…', shortcut: `${MOD}+I`, action: openFileDialog, tip: 'Load a model' },
           { label: 'Import from URL…', action: () => openUrlImport() },
@@ -92,7 +106,9 @@ export function TopBar() {
           { label: 'Import profiles…', action: () => setState({ presetUx: { kind: 'import' } }), tip: 'Load printer, filament and process profiles' },
           'sep',
           { label: exportLabel, shortcut: `${MOD}+G`, action: () => void download(), disabled: !exportEnabled, tip: stale ? STALE_RESULT_TIP : exportTip },
-          ...(kind === 'gcode.3mf' ? [{ label: 'Export plain G-code (.gcode)', output: true, action: () => void download('gcode'), disabled: !exportEnabled, tip: stale ? STALE_RESULT_TIP : 'Export current plate as plain G-code' }] : []),
+          ...(native === 'gcode.3mf' ? [kind === 'gcode'
+            ? { label: 'Export sliced file (.gcode.3mf)', output: true, action: () => void download('gcode.3mf'), disabled: !exportEnabled, tip: stale ? STALE_RESULT_TIP : 'Export current sliced file' }
+            : { label: 'Export plain G-code (.gcode)', output: true, action: () => void download('gcode'), disabled: !exportEnabled, tip: stale ? STALE_RESULT_TIP : 'Export current plate as plain G-code' }] : []),
           ...(plates ? [{ label: 'Export sliced files for all plates', output: true, action: () => void exportAll(), disabled: !exportAllEnabled, tip: 'Export sliced files for all plates' }] : []),
           ...(hasPrinters ? [{ label: 'Send…', output: true, action: () => setState({ appDialog: 'send' }), disabled: !exportEnabled || undecided, tip: undecided ? OFFER_UNDECIDED : 'Upload the sliced file to a printer' }] : []),
           { label: 'Export all objects as one STL', output: true, action: () => void exportStl(false), disabled: !hasMeshes, tip: 'Export all objects as one STL' },
@@ -112,7 +128,7 @@ export function TopBar() {
     if (!next || next === name) return;
     if (projectId && projectState !== 'blank') void renameProject(projectId, next); else setState({ projectName: next });
   };
-  const appItems: MenuItem[] = [{label:`PancakeSlicer v${APP_VERSION}`,header:true} as MenuItem,...(update ? [{label:`Update available: v${update.version}`,action:()=>openUpdate(update)} as MenuItem] : []),{label:'About PancakeSlicer',action:()=>setState({appDialog:'about'})},{label:'Report a problem…',action:reportProblem},'sep',{label:'Add model…',action:openFileDialog},{label:'File',sub:fileItems},{label:'Settings',action:()=>{if(tab!=='prepare'&&tab!=='preview')setState({tab:'prepare'});showSettings();}},{label:'Projects',action:showProjects},{label:'Rename project…',action:()=>void renameHere(),disabled:tab==='projects'},{label:'Setup',action:()=>openSetup('printer')},{label:'Library',action:()=>openLibrary('machine')},'sep',...(devReset ? [{label:'Start over',action:()=>void startOver().catch(()=>{})} as MenuItem,'sep' as const] : []),{label: 'Edit', sub: [
+  const appItems: MenuItem[] = [{label:`PancakeSlicer v${APP_VERSION}`,header:true} as MenuItem,...(update ? [{label:`Update available: v${update.version}`,action:()=>openUpdate(update)} as MenuItem] : []),{label:'About PancakeSlicer',action:()=>setState({appDialog:'about'})},{label:'Report a problem…',action:reportProblem},'sep',{label:'Add model…',action:openFileDialog},{label:'File',sub:fileItems},{label:'Settings',shortcut:`${MOD}+P`,action:()=>openSettings()},{label:'Print settings',action:()=>{if(tab!=='prepare'&&tab!=='preview')setState({tab:'prepare'});showSettings();}},{label:'Projects',action:showProjects},{label:'Rename project…',action:()=>void renameHere(),disabled:tab==='projects'},{label:'Setup',action:()=>openSetup('printer')},{label:'Library',action:()=>openLibrary('machine')},'sep',...(devReset ? [{label:'Start over',action:()=>void startOver().catch(()=>{})} as MenuItem,'sep' as const] : []),{label: 'Edit', sub: [
           { label: undoLabel ? `Undo ${undoLabel}` : 'Undo', shortcut: `${MOD}+Z`, action: undo, disabled: !undoLabel },
           { label: redoLabel ? `Redo ${redoLabel}` : 'Redo', shortcut: `${MOD}+Y`, action: redo, disabled: !redoLabel },
           ...(undoLabel || redoLabel ? [{ label: 'History', sub: [
@@ -135,8 +151,7 @@ export function TopBar() {
           'sep',
           { label: 'Arrange', shortcut: 'A', action: arrangeAll, disabled: !hasObjects },
           'sep',
-          { label: 'Search settings…', shortcut: `${MOD}+F`, action: () => openPalette('/'), tip: 'Search in all printer, filament and process settings' },
-          { label: 'Preferences', shortcut: `${MOD}+P`, action: () => setState({ appDialog: 'preferences' }) },
+          { label: 'Search print settings…', shortcut: `${MOD}+F`, action: () => openPalette('/'), tip: 'Search in all printer, filament and process settings' },
         ]}, {label: 'View', sub: [
           ...CAMERA_VIEWS.map((label, i) => ({ label, shortcut: String(i), action: () => cameraCommand(VIEW_DIRECTIONS[i]), tip: i ? `${label} View` : label })),
           'sep',
@@ -173,15 +188,17 @@ export function TopBar() {
           { label: 'VFA', action: () => setState({ calibDialog: 'vfa' }), tip: 'VFA' },
           { label: 'Non-planar', action: () => setState({ calibDialog: 'nonplanar' }), tip: 'Non-planar calibration' },
           'sep',
+          { label: 'Save result', disabled: !savedCalibration, action: () => savedCalibration && setState({ calibDialog: `save:${savedCalibration}` }), tip: 'Save calibration result' },
           { label: 'Calibration guide', action: () => window.open('https://www.orcaslicer.com/wiki/calibration_guide', '_blank', 'noopener'), tip: 'Calibration Guide' },
         ]} as MenuItem] : []), {label: 'Help', sub: [
           ...(hasWhatYouCanDo ? [{ label: 'What you can do', action: () => setState({ appDialog: 'what' }), tip: 'Take a visual tour of PancakeSlicer\'s features' }] : []),
           { label: 'Keyboard shortcuts', shortcut: '?', action: () => setState({ appDialog: 'shortcuts' }), tip: 'Show the list of keyboard shortcuts' },
         ]}];
   return <header className="topbar compact-topbar">
-    <div className="topbar-project-context"><MenuButton className="app-menu-button" label="Application menu" items={appItems}><img src={appUrl('/logo.svg')} width={20} height={20} alt="" draggable={false}/><Caret className="app-menu-caret"/></MenuButton>
-    <button type="button" className="menu-title projects-button" onClick={showProjects}>Projects</button>
+    <div className="topbar-project-context"><MenuButton className="app-menu-button" label="Application menu" items={appItems}><img src={appUrl('/logo.svg')} width={20} height={20} alt="" draggable={false} decoding="sync"/><Caret className="app-menu-caret"/></MenuButton>
+    <span className="projects-menu"><button type="button" className="menu-title projects-button" {...preloadOn('projects')} onClick={showProjects}>Projects</button><MenuButton className="menu-title projects-recent" label="Recent projects" items={recent}><Caret/></MenuButton></span>
     <Menu title="File" items={fileItems}/>
+    <button type="button" className="menu-title settings-button" aria-pressed={tab === 'settings'} {...preloadOn('settings')} onClick={() => openSettings()}>Settings</button>
     {update && <button type="button" className="update-pill" aria-label={`Update available: v${update.version}`} onClick={() => openUpdate(update)}><span>Update</span></button>}
     </div>
     {(DEMO || mock) && <span className="mock-badge">Demo</span>}
@@ -190,12 +207,15 @@ export function TopBar() {
     {tab === 'projects' && <div id="topbar-slot" className="topbar-slot"/>}
     {archive && <Suspense fallback={null}><ArchiveDialog files={archive} close={() => setArchive(null)} /></Suspense>}
   </header>;
-}
+});
 
 function SideOptions({ options, value, onChange, actions = [], className = 'btn', disabled }: { options: string[]; value?: string; onChange?(v: string): void; actions?: MenuEntry[]; className?: string; disabled?: boolean }) {
   const items: MenuEntry[] = [...options.map(o => ({label: o, checked: o === value, action: () => onChange?.(o)})), ...(options.length && actions.length ? ['sep' as const] : []), ...actions];
   return <span className="side-options"><MenuButton className={`${className} slant side-drop`} label="Output options" items={items} disabled={disabled}><Caret/></MenuButton></span>;
 }
+
+const roomy = window.matchMedia('(min-width: 1440px)');
+const followRoomy = (l: () => void) => { roomy.addEventListener('change', l); return () => roomy.removeEventListener('change', l); };
 
 export function TabBar() {
   const tab = useStore((s) => s.tab);
@@ -204,11 +224,11 @@ export function TabBar() {
   const outside = useStore(outsideVolumeWarning);
   const busy = job.state === 'running' || job.state === 'submitting';
   const exportEnabled = useStore(canExport);
-  const kind = useStore(outputKind);
+  const { native, kind } = useShownExport();
   const exportLabel = kind === 'gcode.3mf' ? 'Export sliced file' : 'Export G-code';
   const undecided = useMachine(projectSlots, (m) => choicePending(m.value, m.context.offer));
   const printer = useStore(printerReady) && !undecided;
-  const hasPrinters = useStore((s) => s.printerConnections.enabled);
+  const hasPrinters = statusLineShown(useStore((s) => s.printerConnections.enabled));
   const plates = useStore((s) => s.projectPlates.length > 1);
   const saved = useProject((p) => p.value === 'editing' || p.value === 'saved' || p.value === 'saving');
   const [sliceMode, setSliceMode] = useState('Slice plate');
@@ -217,18 +237,22 @@ export function TabBar() {
   const tier = useTier(), wide = tier === 'wide', coarse = window.matchMedia('(pointer: coarse)').matches, folded = tier === 'narrow' || tier === 'phone' || (tier === 'medium' && coarse);
   const ready = job.state === 'done' && !job.stale && exportEnabled && !folded;
   const sliceClass = `${ready ? 'btn' : 'btn-primary'} slant${busy ? ' slicing' : ''}`, exportClass = `${ready ? 'btn-primary' : 'btn'} slant`;
+  const inlineCompare = useSyncExternalStore(followRoomy, () => roomy.matches);
   const progress = busy ? { '--p': `${Math.round(job.pct)}%` } as CSSProperties : undefined;
   const allSlice = wide && plates && sliceMode === 'Slice all';
   const methods = useMethods(), changed = useStore(settingsChangedSinceSlice) && !methods;
   const compareSlice = () => { sliceAndCompare(slice); setState({ tab: 'preview' }); };
   const sliceMethods: MenuEntry = {label: 'Slice all methods', action: () => void sliceAllMethods(), disabled: !hasObjects || !printer || busy || !!outside};
+  const sliceSend: MenuEntry[] = hasPrinters ? [{label: 'Slice and send', action: () => void sliceAndSend(), disabled: !hasObjects || !printer || busy || !!outside}] : [];
+  const strength: MenuEntry = {label: 'Compare walls and infill', action: () => void compareStrength(), disabled: sliceMethods.disabled};
   const allExport = wide && plates && exportMode === 'all';
-  const exportPlainGcode: MenuEntry = { label: 'Export plain G-code (.gcode)', output: true, action: () => void download('gcode'), disabled: !exportEnabled };
+  const exportOther: MenuEntry = kind === 'gcode' ? { label: 'Export sliced file (.gcode.3mf)', output: true, action: () => void download('gcode.3mf'), disabled: !exportEnabled }
+    : { label: 'Export plain G-code (.gcode)', output: true, action: () => void download('gcode'), disabled: !exportEnabled };
   const more: MenuEntry[] = [
-    ...(folded ? [sliceMethods] : []),
-    ...(folded && changed ? [{label: 'Slice and compare', action: compareSlice, disabled: !printer || busy || !!outside, tip: 'Slice with your updated settings and compare side by side with the previous slice'}] : []),
+    ...(folded ? [...sliceSend, sliceMethods, strength] : []),
+    ...(!inlineCompare && changed ? [{label: 'Slice and compare', action: compareSlice, disabled: !printer || busy || !!outside, tip: 'Slice with your updated settings and compare side by side with the previous slice'}] : []),
     ...(folded ? [{label: exportLabel, action: () => void download(), disabled: !exportEnabled, tip: job.stale ? STALE_RESULT_TIP : 'Slice the plate first'}] : []),
-    ...(folded && kind === 'gcode.3mf' ? [exportPlainGcode] : []),
+    ...(folded && native === 'gcode.3mf' ? [exportOther] : []),
     ...(!wide && hasPrinters ? [{label: 'Send to printer', action: () => setState({appDialog: 'send'}), disabled: !exportEnabled || undecided}] : []),
     ...(tier === 'phone' && saved ? [{label: 'Version history', action: toggleHistory} satisfies MenuEntry] : []),
     ...(!wide && plates ? [{label: 'Slice all plates', action: () => void sliceAll(), disabled: !printer || busy}, {label: 'Export all plates', output: true, action: () => void exportAll(), disabled: !exportAllEnabled}] : []),
@@ -239,19 +263,19 @@ export function TabBar() {
         <button type="button" aria-label="Prepare" aria-pressed={tab === 'prepare'} className="view-tab" onClick={() => setState({ tab: 'prepare' })}>
           <span>Prepare</span>
         </button>
-        <button type="button" aria-label="Preview" aria-pressed={tab === 'preview'} className="view-tab" onClick={() => setState({ tab: 'preview' })}>
+        <button type="button" aria-label="Preview" aria-pressed={tab === 'preview'} className="view-tab" {...preloadOn('preview')} onClick={openPreview}>
           <span>Preview</span>
         </button>
-        <button type="button" aria-label="Device" aria-pressed={tab === 'device'} className="view-tab" onClick={() => setState({ tab: 'device' })}>
+        <button type="button" aria-label="Device" aria-pressed={tab === 'device'} className="view-tab" {...preloadOn('device')} onClick={() => setState({ tab: 'device' })}>
           <span>Device</span>
         </button>
-        <button type="button" aria-label="Library" aria-pressed={tab === 'library'} className="view-tab" onClick={() => setState({ tab: 'library' })}>
+        <button type="button" aria-label="Library" aria-pressed={tab === 'library'} className="view-tab" {...preloadOn('library')} onClick={() => setState({ tab: 'library' })}>
           <span>Library</span>
         </button>
       </div>
       <div className="title-zone"><ProjectTitle/></div>
+      <PrintingLabel/>
       <div className="tabbar-actions">
-        <PrintingChip/>
         {undecided && !DEMO && <span className="demo-result-notice" role="note" data-offer-undecided>{OFFER_UNDECIDED}</span>}
         {DEMO ? <><span className="demo-result-notice" role="note">{NO_ENGINE}</span>
           <button className={sliceClass} disabled>{tier === 'phone' ? 'Slice' : 'Slice plate'}</button></> : <>
@@ -264,8 +288,8 @@ export function TabBar() {
         )}
         {!folded && <SideOptions className={ready ? 'btn' : 'btn-primary'} options={wide && plates ? ['Slice all', 'Slice plate'] : []} value={sliceMode}
           onChange={(v) => { setSliceMode(v); if (v === 'Slice all') void sliceAll(); else void slice(); }}
-          actions={[sliceMethods]} disabled={!printer || busy || (!plates && !hasObjects)} />}
-        {!allSlice && !folded && changed && <button className="btn slant" disabled={!printer || busy || !!outside} onClick={compareSlice}>Slice and compare</button>}
+          actions={[...sliceSend, sliceMethods, strength]} disabled={!printer || busy || (!plates && !hasObjects)} />}
+        {!allSlice && inlineCompare && changed && <button className="btn slant" disabled={!printer || busy || !!outside} onClick={compareSlice}>Slice and compare</button>}
         {!folded && <span className="export-actions" data-output>{allExport ? (
           <button className={exportClass} disabled={!exportAllEnabled} onClick={() => void exportAll()}>Export all sliced plates</button>
         ) : (
@@ -273,11 +297,11 @@ export function TabBar() {
             {exportLabel}
           </button>
         )}
-        {((wide && plates) || kind === 'gcode.3mf') && <SideOptions className={ready ? 'btn-primary' : 'btn'}
+        {((wide && plates) || native === 'gcode.3mf') && <SideOptions className={ready ? 'btn-primary' : 'btn'}
           options={wide && plates ? [exportLabel, 'Export all sliced plates'] : []}
           value={allExport ? 'Export all sliced plates' : exportLabel}
           onChange={(v) => { const all = v === 'Export all sliced plates'; setExportMode(all ? 'all' : 'plate'); if (all) void exportAll(); else void download(); }}
-          actions={kind === 'gcode.3mf' ? [exportPlainGcode] : []}
+          actions={native === 'gcode.3mf' ? [exportOther] : []}
           disabled={!exportEnabled && !(wide && plates && exportAllEnabled)} />}
         {wide && hasPrinters && (
           <button className="btn slant" disabled={!exportEnabled || undecided} onClick={() => setState({ appDialog: 'send' })}>

@@ -1,5 +1,4 @@
 import { useEffect } from 'react';
-import { librarySync } from '../flow/library-sync';
 import { loadCatalog } from '../actions';
 import { getState, useStore } from '../state/store';
 import { getRecord } from '../profiles/records';
@@ -30,8 +29,6 @@ const conflictNames = (keys: string[]) => [...new Set(keys.map((k) => (getRecord
 
 export function LibrarySaveStatus() {
   const { value, context } = useMachine(libraryWrites);
-  const live = useMachine(librarySync, (m) => m.value === 'live');
-  if (!live && (value === 'idle' || value === 'saved')) return <div className="library-save-status" data-library-save="reconnecting" role="status" aria-live="polite">Reconnecting…</div>;
   if (value === 'idle') return null;
   const send = (type: 'RETRY' | 'REAPPLY' | 'DISCARD' | 'DISMISS') => () => libraryWrites.send({ type });
   const button = (label: string, type: 'RETRY' | 'REAPPLY' | 'DISCARD' | 'DISMISS') => <button type="button" className="btn" onClick={send(type)}>{label}</button>;

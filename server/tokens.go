@@ -73,6 +73,19 @@ type tokenStore struct {
 	ephemeralSessions []tokenSession
 	tickets           map[string]ticket
 	used              map[string]time.Time
+	failMu            sync.Mutex
+	failures          map[string]authFailure
+	live              map[*liveRequest]struct{}
+}
+
+type liveRequest struct {
+	token  string
+	cancel context.CancelFunc
+}
+
+type authFailure struct {
+	count int
+	last  time.Time
 }
 
 type ticket struct {
@@ -84,11 +97,12 @@ const sessionCookie = "pancake_session"
 const sessionTTL = 30 * 24 * time.Hour
 const maxSessions = 256
 const maxTickets = 1024
+const maxAuthFailures = 4096
 
 var tokenName = regexp.MustCompile(`^[^\x00-\x1f]{1,80}$`)
 
 func newTokenStore(dataDir string) (*tokenStore, error) {
-	st := &tokenStore{path: filepath.Join(dataDir, "tokens.json"), tickets: map[string]ticket{}, used: map[string]time.Time{}}
+	st := &tokenStore{path: filepath.Join(dataDir, "tokens.json"), tickets: map[string]ticket{}, used: map[string]time.Time{}, failures: map[string]authFailure{}, live: map[*liveRequest]struct{}{}}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st, st.loadLocked()
@@ -116,6 +130,7 @@ func (st *tokenStore) loadLocked() error {
 		return fmt.Errorf("%s: couldn't read the token file", st.path)
 	}
 	st.doc, st.modified = doc, info.ModTime()
+	st.dropRevokedLocked()
 	return nil
 }
 
@@ -236,6 +251,48 @@ func (st *tokenStore) addConfigured(secret string) {
 	st.ephemeral = append(st.ephemeral, t)
 }
 
+func (st *tokenStore) throttled(client string) bool {
+	st.failMu.Lock()
+	defer st.failMu.Unlock()
+	f, ok := st.failures[client]
+	if !ok || f.count < 5 {
+		return false
+	}
+	return time.Since(f.last) < min(time.Second<<min(f.count-5, 8), 5*time.Minute)
+}
+
+func (st *tokenStore) authFailed(client string) {
+	st.failMu.Lock()
+	defer st.failMu.Unlock()
+	now := time.Now()
+	if _, ok := st.failures[client]; !ok && len(st.failures) >= maxAuthFailures {
+		for ip, f := range st.failures {
+			if now.Sub(f.last) > 15*time.Minute {
+				delete(st.failures, ip)
+			}
+		}
+		for ip := range st.failures {
+			if len(st.failures) < maxAuthFailures {
+				break
+			}
+			delete(st.failures, ip)
+		}
+	}
+	f := st.failures[client]
+	if now.Sub(f.last) > 15*time.Minute {
+		f.count = 0
+	}
+	f.count++
+	f.last = now
+	st.failures[client] = f
+}
+
+func (st *tokenStore) authSucceeded(client string) {
+	st.failMu.Lock()
+	defer st.failMu.Unlock()
+	delete(st.failures, client)
+}
+
 func (st *tokenStore) revoke(id string) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -245,6 +302,7 @@ func (st *tokenStore) revoke(id string) (bool, error) {
 	if e := slices.IndexFunc(st.ephemeral, func(t Token) bool { return t.ID == id && t.revocable }); e >= 0 {
 		st.ephemeral = slices.Delete(st.ephemeral, e, e+1)
 		st.ephemeralSessions = slices.DeleteFunc(st.ephemeralSessions, func(s tokenSession) bool { return s.Token == id })
+		st.dropRevokedLocked()
 		return true, nil
 	}
 	i := slices.IndexFunc(st.doc.Tokens, func(t Token) bool { return t.ID == id })
@@ -257,7 +315,33 @@ func (st *tokenStore) revoke(id string) (bool, error) {
 	}
 	st.doc.Tokens = slices.Delete(st.doc.Tokens, i, i+1)
 	st.doc.Sessions = slices.DeleteFunc(st.doc.Sessions, func(s tokenSession) bool { return s.Token == id })
+	st.dropRevokedLocked()
 	return true, st.saveLocked()
+}
+
+func (st *tokenStore) dropRevokedLocked() {
+	for live := range st.live {
+		if st.byIDLocked(live.token) == nil {
+			live.cancel()
+		}
+	}
+}
+
+func (st *tokenStore) bind(r *http.Request, t *Token) (*http.Request, func()) {
+	ctx, cancel := context.WithCancel(context.WithValue(r.Context(), tokenKey{}, t))
+	live := &liveRequest{t.ID, cancel}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.live[live] = struct{}{}
+	if st.byIDLocked(t.ID) == nil {
+		cancel()
+	}
+	return r.WithContext(ctx), func() {
+		st.mu.Lock()
+		delete(st.live, live)
+		st.mu.Unlock()
+		cancel()
+	}
 }
 
 func (st *tokenStore) list() ([]Token, error) {
@@ -369,10 +453,6 @@ func (st *tokenStore) identify(r *http.Request) *Token {
 }
 
 type tokenKey struct{}
-
-func withToken(r *http.Request, t *Token) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), tokenKey{}, t))
-}
 
 func requestToken(r *http.Request) *Token {
 	t, _ := r.Context().Value(tokenKey{}).(*Token)

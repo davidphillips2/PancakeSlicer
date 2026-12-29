@@ -65,6 +65,7 @@ private:
 	const PrintObjectConfig *m_object_config;
 	SlicingParameters	     m_slicing_params;
 	SupportParameters   	 m_support_params;
+	std::vector<Polygons>	 m_strip_gaps;
 };
 
 }

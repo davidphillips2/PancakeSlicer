@@ -69,6 +69,8 @@ func (s *Server) resetAll(epoch string) error {
 		m.mu.Lock()
 		err := clearDir(m.store.dir)
 		m.store.printers, m.conns = nil, nil
+		m.archive.reset()
+		m.queue.reset()
 		m.mu.Unlock()
 		if err != nil {
 			return err
@@ -78,7 +80,7 @@ func (s *Server) resetAll(epoch string) error {
 	st := s.workspace
 	st.mu.Lock()
 	err := clearDir(st.root)
-	st.cached, st.views = nil, nil
+	st.cached, st.index, st.fresh, st.views, st.resume = nil, nil, nil, nil, nil
 	st.mu.Unlock()
 	if err != nil {
 		return err

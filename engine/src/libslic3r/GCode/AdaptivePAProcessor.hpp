@@ -19,6 +19,7 @@ public:
     AdaptivePAProcessor(GCode &gcodegen);
     
     std::string process_layer(std::string &&gcode);
+    bool enabled() const { return m_enabled; }
     
     void resetPreviousPA(double PA){ m_last_predicted_pa = PA; };
     

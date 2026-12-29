@@ -1,6 +1,6 @@
 import { Check } from './Check';
 import { Dropdown } from './Dropdown';
-import { effectiveConfig, getState, markStale, setState, useStore, type PlateObject, type State } from '../state/store';
+import { effectiveConfig, getState, setState, useStore, type PlateObject, type State } from '../state/store';
 import { undoable } from '../state/history';
 import { listedPlates } from '../plater/plates';
 import { Modal, ModalFooter, ModalTitle } from './Modal';
@@ -13,7 +13,7 @@ const COLS: Col[] = [
   { key: 'sparse_infill_density', label: 'Infill density(%)', kind: 'percent' },
   { key: 'enable_support', label: 'Support', kind: 'bool' },
   { key: 'brim_type', label: 'Brim', kind: 'enum', choices: [['auto_brim', 'Auto'], ['brim_ears', 'Mouse ear'], ['painted', 'Painted'], ['outer_only', 'Outer brim only'],
-    ['inner_only', 'Inner brim only'], ['outer_and_inner', 'Outer and inner brim'], ['no_brim', 'No-brim']] },
+    ['inner_only', 'Inner brim only'], ['outer_and_inner', 'Outer and inner brim'], ['no_brim', 'No-brim'], ['lifting_edges', 'Lifting edges']] },
   { key: 'outer_wall_speed', label: 'Outer wall speed', kind: 'float' },
 ];
 
@@ -21,7 +21,6 @@ function editObject(id: number, name: string, f: (o: PlateObject) => PlateObject
   undoable(name, () => setState((s) => ({
     objects: s.objects.map((o) => (o.id === id ? f(o) : o)),
     projectPlates: s.projectPlates.map((p) => (p.index === s.plateIndex ? p : { ...p, objects: p.objects.map((o) => (o.id === id ? f(o) : o)) })),
-    job: markStale(s.job),
   })));
 }
 

@@ -10,6 +10,8 @@ import { toolArtifactManifest } from '../api/client';
 import type { ProfileFields } from './SettingsTab';
 import { Field } from './Field';
 import { GroupHead, isGroupOpen, markOf, setGroupOpen, useSettingsGroups } from './SettingsGroup';
+import { STRESS_FILE, STRESS_RATIO, STRESS_THRESHOLD } from '../stress';
+import { StressFile } from './StressFile';
 import './process-settings.css';
 
 const ENGINE_ISSUES: [RegExp, string][] = [
@@ -28,7 +30,7 @@ const openMethodChoice = (key: string) => {
   trigger?.focus(); trigger?.click();
 };
 import { MODE_LABELS, MODE_HELP as BASE_MODE_HELP } from '../nonplanar-mode';
-const OFFERED_MODES = ['off', 'nonplanar_top', 'smooth_morph', 'slant', 'conformal_layers', 'auto'], ROTARY_MODES = ['multiplanar', 'field'];
+const OFFERED_MODES = ['off', 'nonplanar_top', 'smooth_morph', 'stress', 'slant', 'conformal_layers', 'auto'], ROTARY_MODES = ['multiplanar', 'field'];
 const MODE_HELP: Record<string, string> = {
   ...BASE_MODE_HELP,
   multiplanar: 'Multiplanar: splits the model into tilted flat-layer sections so overhangs need fewer supports.',
@@ -42,8 +44,9 @@ export function methodModes(current: string, availability: MethodAvailabilityRes
     tooltip: offered.map(v => MODE_HELP[v]).join('\n')};
 }
 const TOP_LAYERS = 'nonplanar_curved_top_layers', TOP_DIRECTION = 'nonplanar_top_direction', SLANT_DIRECTION = 'nonplanar_slant_direction';
-const MORPH = 'nonplanar_slant_morph_layers', WAVE = 'nonplanar_wave', ZAA = 'zaa_enabled', PLANE = 'slant_plane';
+const MORPH = 'nonplanar_slant_morph_layers', WAVE = 'nonplanar_wave', GRAIN = 'nonplanar_grain', ZAA = 'zaa_enabled', PLANE = 'slant_plane';
 const WAVE_ROWS = ['nonplanar_wave_pattern', 'nonplanar_wave_amplitude', 'nonplanar_wave_wavelength', 'nonplanar_wave_direction'];
+const GRAIN_ROWS = ['nonplanar_grain_scale', 'nonplanar_grain_strength', 'nonplanar_grain_seed'];
 const ZAA_ROWS = ['zaa_minimize_perimeter_height', 'zaa_min_z', 'zaa_dont_alternate_fill_direction', 'zaa_mid_layer_slice'];
 const CLEARANCE = ['nonplanar_ignore_duct', 'nonplanar_collision_tolerance', 'nonplanar_duct_graze_limit', 'nonplanar_curved_max_angle',
   'nonplanar_collision_check', 'nonplanar_repair_iterations'];
@@ -51,15 +54,17 @@ const ROTARY_AUTO_TUNING = ['nonplanar_full_conformal_max_thickness', 'nonplanar
   'nonplanar_top_finish_flow', 'nonplanar_top_order', 'nonplanar_top_speed_factor', 'nonplanar_top_fan_boost', 'nonplanar_road_cooling',
   'nonplanar_flow_mod', 'nonplanar_surface_spacing', 'nonplanar_strength_roads', 'nonplanar_surface_resolution', 'nonplanar_shell_layer_height',
   'nonplanar_max_patch_height', 'nonplanar_adaptive_bands', 'nonplanar_ironing'];
+export const STRESS_ROWS = [STRESS_THRESHOLD, STRESS_RATIO, 'nonplanar_stress_align_infill'];
 interface MethodRows { main: string[]; tuning: string[]; clearance: string[] }
 const METHOD_ROWS: Record<string, MethodRows> = {
   off: { main: [WAVE, ZAA, 'nonplanar_sublayer_walls'], tuning: [], clearance: [] },
   nonplanar_top: { main: [TOP_LAYERS, TOP_DIRECTION, 'nonplanar_sublayer_walls'],
     tuning: ['nonplanar_top_finish_flow', 'nonplanar_top_order', 'nonplanar_curved_shell_flow', 'nonplanar_curved_shell_speed', 'nonplanar_curved_min_area'],
     clearance: CLEARANCE.slice(0, 4) },
-  smooth_morph: { main: [TOP_LAYERS, 'nonplanar_morph_layers', TOP_DIRECTION],
+  smooth_morph: { main: [TOP_LAYERS, 'nonplanar_morph_layers', TOP_DIRECTION, GRAIN],
     tuning: ['nonplanar_top_finish_flow', 'nonplanar_top_order', 'nonplanar_top_speed_factor', 'nonplanar_top_fan_boost', 'nonplanar_road_cooling',
       'nonplanar_flow_mod', 'nonplanar_max_patch_height'], clearance: CLEARANCE },
+  stress: { main: [STRESS_FILE, ...STRESS_ROWS], tuning: [], clearance: CLEARANCE },
   conformal_layers: { main: [TOP_LAYERS, TOP_DIRECTION],
     tuning: ['nonplanar_conformal_ramp_layers', 'nonplanar_top_finish_flow', 'nonplanar_top_order', 'nonplanar_curved_min_area', 'nonplanar_conformal_rounding',
       'nonplanar_conformal_fallback_angle', 'nonplanar_road_cooling', 'nonplanar_flow_mod'], clearance: CLEARANCE },
@@ -74,9 +79,9 @@ const ROTARY_AUTO: MethodRows = { main: ['nonplanar_deform', 'nonplanar_sublayer
 const ROTARY_METHOD: MethodRows = { main: ['multiplanar_max_planes', 'multiplanar_overhang_threshold'], tuning: [], clearance: CLEARANCE };
 const methodRows = (mode: string, rotary: boolean): MethodRows => mode === 'auto' && rotary ? ROTARY_AUTO
   : METHOD_ROWS[mode] ?? (['multiplanar', 'field', 'oneshot'].includes(mode) ? ROTARY_METHOD : { main: [], tuning: [], clearance: CLEARANCE });
-const SUB_ROWS: Record<string, string[]> = { [WAVE]: WAVE_ROWS, [ZAA]: ZAA_ROWS };
+const SUB_ROWS: Record<string, string[]> = { [WAVE]: WAVE_ROWS, [GRAIN]: GRAIN_ROWS, [ZAA]: ZAA_ROWS };
 export const TOP_METHOD_KEYS = new Set(['nonplanar_mode', ...[...Object.values(METHOD_ROWS), ROTARY_AUTO, ROTARY_METHOD].flatMap(r => [...r.main, ...r.tuning, ...r.clearance]),
-  ...WAVE_ROWS, ...ZAA_ROWS]);
+  ...WAVE_ROWS, ...GRAIN_ROWS, ...ZAA_ROWS]);
 export const RETIRED_GROUPS = new Set(['Non-planar', 'Curved top finish', 'Non-planar tuning', 'Z contouring']);
 const EXPERIMENTAL = new Set(['slant', 'conformal_layers']);
 const groupId = (title: string) => `process/Quality/${title}`;
@@ -119,6 +124,7 @@ export function SurfaceSettings({config,system,availability,editor,unsaved,uiMod
   const topLayersAuto = mode === 'nonplanar_top' ? 'Auto (3)' : mode === 'auto' ? 'Auto' : `Auto (${Math.max(1, shells)})`;
   const special: Record<string, () => ReactNode[]> = {
     [WAVE]: () => [selector(WAVE, 'wave'), ...wave !== 'off' ? WAVE_ROWS.map(sub => row(sub)) : []],
+    [GRAIN]: () => [row(GRAIN), ...String(config[GRAIN] ?? 'off') !== 'off' ? GRAIN_ROWS.map(sub => row(sub)) : []],
     [TOP_LAYERS]: () => autoOrValue(TOP_LAYERS, [['0', topLayersAuto]], n => n > 0 ? undefined : '0', mode === 'nonplanar_top' ? '3' : String(Math.max(1, shells)), 'Layers'),
     [TOP_DIRECTION]: () => autoOrValue(TOP_DIRECTION, [['-2', 'Auto'], ['-1', 'Follow level lines']], n => n <= -2 ? '-2' : n < 0 ? '-1' : undefined, '45', 'Angle'),
     [SLANT_DIRECTION]: () => autoOrValue(SLANT_DIRECTION, [['-1', 'Auto']], n => n < 0 ? '-1' : undefined, '0', 'Angle'),
@@ -128,6 +134,7 @@ export function SurfaceSettings({config,system,availability,editor,unsaved,uiMod
         onSet: (_, v) => write(MORPH, ['1', 'true'].includes(String(v)) ? '10' : '0')});
       return layers > 0 ? [toggle, row(MORPH)] : [toggle];
     },
+    [STRESS_FILE]: () => [<StressFile key={STRESS_FILE} config={config} onSet={write} disabled={readOnly}/>],
     [PLANE]: () => [<div key={PLANE} className="opt-line">
       <span className="opt-label"><span className="opt-label-text">Slant plane</span></span>
       <fieldset className="opt-field" disabled={readOnly || (!slantObject && !lone)}>

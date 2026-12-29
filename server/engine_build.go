@@ -4,9 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"time"
 )
 
 type EngineBuild struct {
@@ -16,9 +22,90 @@ type EngineBuild struct {
 	Qualified   bool
 	Unqualified string
 	Outputs     map[string]bool
+	Options     []byte
+	Remembered  bool
 }
 
-func checkEngineBuild(c *Config) error {
+type engineStamp struct {
+	Manifest  string `json:"manifest"`
+	Tool      string `json:"tool"`
+	Resources string `json:"resources"`
+}
+
+type engineRecord struct {
+	engineStamp
+	BinaryHash    string `json:"binary_sha256"`
+	ResourcesHash string `json:"resources_sha256"`
+	Options       []byte `json:"options"`
+}
+
+func engineRecordPath(c Config) string { return filepath.Join(c.DataDir, "engine-check.json") }
+
+func stampEngine(c Config, manifest []byte) (engineStamp, error) {
+	sum := sha256.Sum256(manifest)
+	stamp := engineStamp{Manifest: hex.EncodeToString(sum[:])}
+	mark := func(st fs.FileInfo) string { return fmt.Sprintf("%d %d", st.Size(), st.ModTime().UnixNano()) }
+	tool, err := os.Stat(c.Tool)
+	if err != nil {
+		return stamp, err
+	}
+	stamp.Tool = c.Tool + " " + mark(tool)
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\n", c.Resources)
+	err = filepath.WalkDir(c.Resources, func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		st, err := d.Info()
+		if err == nil {
+			fmt.Fprintf(h, "%s\x00%s\n", name, mark(st))
+		}
+		return err
+	})
+	stamp.Resources = hex.EncodeToString(h.Sum(nil))
+	return stamp, err
+}
+
+func rememberedEngine(c Config, stamp engineStamp) (engineRecord, bool) {
+	var record engineRecord
+	b, err := os.ReadFile(engineRecordPath(c))
+	return record, err == nil && json.Unmarshal(b, &record) == nil && record.engineStamp == stamp && len(record.Options) > 0
+}
+
+func rememberEngine(c Config, stamp engineStamp) {
+	b, err := json.Marshal(engineRecord{stamp, c.Engine.Binary, c.Engine.Resources, c.Engine.Options})
+	if err == nil {
+		err = durableWrite(engineRecordPath(c), b)
+	}
+	if err != nil {
+		log.Printf("engine check not remembered: %v", err)
+	}
+}
+
+func recheckEngine(c Config, health *engineHealth) {
+	if !c.Engine.Remembered {
+		return
+	}
+	time.Sleep(time.Minute)
+	binary, err := bundleFileHash(c.Tool)
+	resources, resourcesErr := bundleResourceHash(c.Resources, 1)
+	if err = errors.Join(err, resourcesErr); err == nil && (binary != c.Engine.Binary || resources != c.Engine.Resources) {
+		err = fmt.Errorf("engine %s or its resources %s changed since they were checked (sha256 %s and %s, checked as %s and %s); restart the service to check them again", c.Tool, c.Resources, binary, resources, c.Engine.Binary, c.Engine.Resources)
+	}
+	if err != nil {
+		os.Remove(engineRecordPath(c))
+		log.Printf("engine check: %v", err)
+		health.degrade(err.Error())
+	}
+}
+
+type engineIdentity struct {
+	Source    string `json:"source_sha"`
+	Binary    string `json:"binary_sha256"`
+	Resources string `json:"resources_sha256"`
+}
+
+func checkEngineBuild(c *Config, load func(*Config) error) error {
 	if c.SurfaceManifest == "" {
 		return fmt.Errorf("no engine build manifest: start the service with -surface-manifest (ORCA_WEB_SURFACE_MANIFEST) naming the manifest shipped with engine %s", c.Tool)
 	}
@@ -26,32 +113,85 @@ func checkEngineBuild(c *Config) error {
 	if err != nil {
 		return fmt.Errorf("engine build manifest unreadable: %w", err)
 	}
-	var manifest struct {
-		Source    string `json:"source_sha"`
-		Binary    string `json:"binary_sha256"`
-		Resources string `json:"resources_sha256"`
-	}
+	var manifest engineIdentity
 	if err := json.Unmarshal(raw, &manifest); err != nil || manifest.Binary == "" || manifest.Resources == "" {
 		return fmt.Errorf("engine build manifest %s has no binary_sha256 and resources_sha256", c.SurfaceManifest)
 	}
+	stamp, stampErr := stampEngine(*c, raw)
+	if stampErr == nil {
+		if record, ok := rememberedEngine(*c, stamp); ok {
+			if build, err := engineBuild(*c, raw, manifest, record.BinaryHash, record.ResourcesHash); err == nil {
+				build.Options, build.Remembered = record.Options, true
+				c.Engine = build
+				return load(c)
+			}
+		}
+	}
+	var resources string
+	hashed := make(chan error, 1)
+	go func() {
+		var err error
+		resources, err = bundleResourceHash(c.Resources, min(16, 2*runtime.GOMAXPROCS(0)))
+		hashed <- err
+	}()
 	binary, err := bundleFileHash(c.Tool)
 	if err != nil {
 		return fmt.Errorf("engine %s unreadable: %w", c.Tool, err)
 	}
-	resources, err := bundleResourceHash(c.Resources)
-	if err != nil {
+	if err := checkEngineBinary(*c, manifest, binary); err != nil {
+		return err
+	}
+	loading := *c
+	loadErr := load(&loading)
+	if err := <-hashed; err != nil {
 		return fmt.Errorf("engine resources %s unreadable: %w", c.Resources, err)
 	}
-	if binary != manifest.Binary {
+	build, err := engineBuild(*c, raw, manifest, binary, resources)
+	if err != nil {
+		return err
+	}
+	if loadErr != nil {
+		return loadErr
+	}
+	build.Options = loading.Engine.Options
+	c.Engine, c.Options = build, loading.Options
+	if stampErr == nil {
+		rememberEngine(*c, stamp)
+	}
+	return nil
+}
+
+func checkEngineBinary(c Config, manifest engineIdentity, binary string) error {
+	if binary != manifest.Binary && !c.CustomEngine {
 		return fmt.Errorf("engine %s is not the engine this service was built with (sha256 %s, manifest %s names %s for engine %s); install the engine from the same release as the service", c.Tool, binary, c.SurfaceManifest, manifest.Binary, manifest.Source)
 	}
-	if resources != manifest.Resources {
-		return fmt.Errorf("engine resources %s are not the ones this service was built with (sha256 %s, manifest %s names %s for engine %s); install the resources from the same release as the service", c.Resources, resources, c.SurfaceManifest, manifest.Resources, manifest.Source)
-	}
-	c.Engine = EngineBuild{Manifest: raw, Binary: binary, Resources: resources}
-	c.Engine.Outputs, c.Engine.Unqualified = qualifyEngine(c.ArtifactQualification, raw, binary, resources)
-	c.Engine.Qualified = c.Engine.Unqualified == ""
 	return nil
+}
+
+func engineBuild(c Config, raw []byte, manifest engineIdentity, binary, resources string) (EngineBuild, error) {
+	if err := checkEngineBinary(c, manifest, binary); err != nil {
+		return EngineBuild{}, err
+	}
+	if binary != manifest.Binary {
+		log.Printf("WARNING: using the custom engine %s (sha256 %s); this service was built with %s", c.Tool, binary, manifest.Binary)
+		var record map[string]any
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return EngineBuild{}, err
+		}
+		record["binary_sha256"], record["resources_sha256"], record["print_qualified"] = binary, resources, false
+		custom, err := json.Marshal(record)
+		if err != nil {
+			return EngineBuild{}, err
+		}
+		return EngineBuild{Manifest: custom, Binary: binary, Resources: resources, Unqualified: "a custom engine is in use"}, nil
+	}
+	if resources != manifest.Resources {
+		return EngineBuild{}, fmt.Errorf("engine resources %s are not the ones this service was built with (sha256 %s, manifest %s names %s for engine %s); install the resources from the same release as the service", c.Resources, resources, c.SurfaceManifest, manifest.Resources, manifest.Source)
+	}
+	build := EngineBuild{Manifest: raw, Binary: binary, Resources: resources}
+	build.Outputs, build.Unqualified = qualifyEngine(c.ArtifactQualification, raw, binary, resources)
+	build.Qualified = build.Unqualified == ""
+	return build, nil
 }
 
 func qualifyEngine(path string, raw []byte, binary, resources string) (map[string]bool, string) {

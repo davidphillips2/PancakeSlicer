@@ -1,10 +1,10 @@
 import { appUrl } from '../app-url';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { responseError } from '../api/access';
 import { Icon } from '../components/Icon';
 import { Glyph } from '../components/Glyph';
-
-export interface Camera { id: string; name: string; format: 'mjpeg' | 'mp4'; url: string }
+import { useStore } from '../state/store';
+import { connectionOf, type Camera } from './connections';
 
 type ManagedMediaSourceCtor = typeof MediaSource;
 
@@ -59,7 +59,13 @@ function MP4Camera({ url, onError, onRatio }: { url: string; onError(message: st
           try { work(); } catch (error) { cleanup(); reject(error); }
         });
         const append = (data: Uint8Array) => waitUpdate(() => buffer.appendBuffer(data as Uint8Array<ArrayBuffer>));
+        const catchUp = () => {
+          if (!buffer.buffered.length) return;
+          const start = buffer.buffered.start(0), end = buffer.buffered.end(buffer.buffered.length - 1);
+          if (end - element.currentTime > 3 || element.currentTime < start) element.currentTime = Math.max(start, end - 0.5);
+        };
         await append(init);
+        catchUp();
         void element.play().catch(() => {});
         while (!abort.signal.aborted) {
           const { done, value } = await reader.read();
@@ -67,9 +73,9 @@ function MP4Camera({ url, onError, onRatio }: { url: string; onError(message: st
           if (abort.signal.aborted) return;
           if (media.readyState !== 'open') throw new Error('Camera stream disconnected');
           await append(value);
+          catchUp();
           if (buffer.buffered.length) {
             const end = buffer.buffered.end(buffer.buffered.length - 1);
-            if (end - element.currentTime > 3) element.currentTime = Math.max(buffer.buffered.start(0), end - 0.5);
             if (end > 20 && buffer.buffered.start(0) < end - 20) {
               await waitUpdate(() => buffer.remove(0, end - 15));
             }
@@ -105,6 +111,17 @@ function MP4Camera({ url, onError, onRatio }: { url: string; onError(message: st
   return <video ref={video} autoPlay muted playsInline aria-label="Live printer camera" onResize={(e) => { const v = e.currentTarget; if (v.videoWidth && v.videoHeight) onRatio(v.videoWidth / v.videoHeight); }} />;
 }
 
+function MJPEGCamera({ url, onError, onRatio }: { url: string; onError(message: string): void; onRatio(ratio: number): void }) {
+  const image = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const element = image.current!;
+    element.src = url;
+    return () => element.removeAttribute('src');
+  }, [url]);
+  return <img ref={image} alt="Live printer camera" onLoad={(e) => { const img = e.currentTarget; if (img.naturalWidth && img.naturalHeight) onRatio(img.naturalWidth / img.naturalHeight); }}
+    onError={() => onError('Oops! Couldn\'t connect to the camera—check your printer\'s access code and make sure LAN Liveview is turned on.')} />;
+}
+
 function PrinterStill({ cover }: { cover?: string }) {
   const [failed, fail] = useState<string>();
   return cover && failed !== cover ? <img className="device-camera-still" src={cover} alt="" onError={() => fail(cover)} /> : null;
@@ -127,19 +144,25 @@ export function DeviceCamera({ printer, cover, light, lightLabel, cameraLabel, b
       setFullscreenError('Fullscreen isn\'t available right now');
     }
   };
-  const [cameras, setCameras] = useState<Camera[]>([]), [selected, select] = useState('');
-  const [error, setError] = useState(''), [watching, watch] = useState(true), [attempt, retry] = useState(0), [loading, setLoading] = useState(true);
+  const warm = useStore((s) => JSON.stringify(connectionOf(s.printerConnections, printer)?.cameras ?? null));
+  const [listed, setListed] = useState<Camera[]>(), [selected, select] = useState('');
+  const [error, setError] = useState(''), [watching, watch] = useState(true), [attempt, retry] = useState(0);
+  const known = useMemo(() => JSON.parse(warm) as Camera[] | null, [warm]);
+  const cameras = useMemo(() => (known ?? listed ?? []).map((c) => ({ ...c, url: appUrl(c.url) })), [known, listed]);
+  const loading = !known && !listed;
+  useEffect(() => { setError(''); }, [attempt, warm]);
   useEffect(() => {
+    if (known) return;
     const abort = new AbortController();
-    setLoading(true); setCameras([]); setError(''); select('');
+    setListed(undefined);
     void fetch(appUrl(`/api/printer-connections/${encodeURIComponent(printer)}/camera`), { signal: abort.signal }).then(async (r) => {
       if (!r.ok) throw await responseError(r);
       const result = await r.json() as { cameras: Camera[] };
-      if (!abort.signal.aborted) { setCameras(result.cameras.map((c) => ({ ...c, url: appUrl(c.url) }))); select(result.cameras[0]?.id ?? ''); }
-    }).catch((e: unknown) => { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Camera unavailable'); }).finally(() => { if (!abort.signal.aborted) setLoading(false); });
+      if (!abort.signal.aborted) setListed(result.cameras);
+    }).catch((e: unknown) => { if (!abort.signal.aborted) setError(e instanceof Error ? e.message : 'Camera unavailable'); });
     return () => abort.abort();
-  }, [printer, attempt]);
-  const camera = cameras.find((x) => x.id === selected);
+  }, [printer, attempt, !known]);
+  const camera = cameras.find((x) => x.id === selected) ?? cameras[0];
   if (error || (!loading && !camera)) {
     const why = error.replace(/^Camera unavailable\.?\s*/i, '');
     return <section className="device-camera device-camera-off" aria-label="Camera"><PrinterStill cover={cover} />
@@ -151,11 +174,11 @@ export function DeviceCamera({ printer, cover, light, lightLabel, cameraLabel, b
       : <><div className="device-camera-frame" style={{ aspectRatio: ratio }}>
         {loading ? <p role="status">Connecting camera…</p>
           : !camera ? <p>No LAN camera set up</p>
-          : camera.format === 'mjpeg' ? <img key={`${camera.url}:${attempt}`} src={camera.url} alt="Live printer camera" onLoad={(e) => { const img = e.currentTarget; if (img.naturalWidth && img.naturalHeight) setRatio(img.naturalWidth / img.naturalHeight); }} onError={() => setError('Oops! Couldn\'t connect to the camera—check your printer\'s access code and make sure LAN Liveview is turned on.')} />
+          : camera.format === 'mjpeg' ? <MJPEGCamera key={`${camera.url}:${attempt}`} url={camera.url} onError={setError} onRatio={setRatio} />
           : <MP4Camera key={`${camera.url}:${attempt}`} url={camera.url} onError={setError} onRatio={setRatio} />}
       </div><div className="device-camera-toolbar">
         <span className="device-camera-label">{cameraLabel ?? camera?.name ?? 'Camera'}</span>
-        {cameras.length > 1 && <select aria-label="Camera" value={selected} onChange={(e) => { select(e.target.value); setError(''); }}>{cameras.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>}
+        {cameras.length > 1 && <select aria-label="Camera" value={camera?.id ?? ''} onChange={(e) => { select(e.target.value); setError(''); }}>{cameras.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>}
         {light != null && <button type="button" aria-label={lightLabel} aria-pressed={light} disabled={busy} onClick={onLight}><Icon name={light ? 'monitor_lamp_on' : 'monitor_lamp_off'} size={18} /></button>}
         {camera && <button type="button" aria-label="Fullscreen camera" onClick={fullscreen}><Glyph name="fullscreen" size={18} /></button>}
         {camera && <button type="button" aria-label="Hide camera" onClick={() => watch(false)}><Glyph name="minus" size={18} /></button>}

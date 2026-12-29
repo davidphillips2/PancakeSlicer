@@ -1,6 +1,6 @@
 import { confirmDialog, messageDialog } from './components/Ask';
 import { undoable } from './state/history';
-import { effectiveConfig, getState, markStale, presetEdits, setState } from './state/store';
+import { effectiveConfig, getState, presetEdits, setState } from './state/store';
 import type { Config, ConfigValue, PresetType } from './api/types';
 import { slotFilaments } from './profiles/slots';
 
@@ -13,7 +13,6 @@ function setOptions(type: PresetType, patch: Config, name: string, slot = 0) {
     const edits = { ...presetEdits(s, type, slot), ...patch };
     return {
       ...(type === 'filament' ? { filamentEdits: { ...s.filamentEdits, [slotFilaments(s)[slot]]: edits } } : { dirty: { ...s.dirty, [type]: edits } }),
-      job: markStale(s.job),
     };
   }));
 }
@@ -57,26 +56,20 @@ async function checkNozzleTemperature(key: string, slot: number) {
   const c = effectiveConfig(getState(), 'filament', slot);
   const low = first(c.nozzle_temperature_range_low), high = first(c.nozzle_temperature_range_high), t = first(c[key]);
   if (!Number.isFinite(low) || !Number.isFinite(high) || !Number.isFinite(t) || (t >= low && t <= high)) return;
-  await messageDialog(TITLE, 'Heads up: printing outside the recommended temperature range can cause nozzle clogs or poor layer bonding.\nAre you sure you want to use this temperature?\n\n'
-    + `The recommended nozzle temperature for this filament is ${low}–${high} °C.`);
+  await messageDialog(TITLE, `This filament prints best at ${low}–${high} °C. Outside that range the nozzle can clog or layers may not bond.`);
 }
 
 const MATERIAL_RANGE = new Map('ABS:190-300 ABS-CF:220-300 ABS-GF:240-280 ASA:220-300 ASA-CF:230-300 ASA-GF:240-300 ASA-AERO:240-280 BVOH:190-240 EVA:175-220 FLEX:210-230 HIPS:220-270 PA:235-280 PA-CF:240-315 PA-GF:240-290 PA6:260-300 PA6-CF:230-300 PA6-GF:260-300 PA11:275-295 PA11-CF:275-295 PA11-GF:275-295 PA12:250-270 PA12-CF:250-300 PA12-GF:255-270 PAHT:260-310 PAHT-CF:270-310 PAHT-GF:270-310 PC:240-300 PC-ABS:230-270 PC-CF:270-295 PC-PBT:260-300 PCL:130-170 PCTG:220-300 PE:175-260 PE-CF:175-260 PE-GF:230-270 PEI-1010:370-430 PEI-1010-CF:380-430 PEI-1010-GF:380-430 PEI-9085:350-390 PEI-9085-CF:365-390 PEI-9085-GF:370-390 PEEK:350-460 PEEK-CF:380-410 PEEK-GF:375-410 PEKK:325-400 PEKK-CF:360-400 PES:340-390 PET:200-290 PET-CF:240-320 PET-GF:280-320 PETG:190-260 PETG-CF:230-290 PETG-GF:210-270 PHA:190-250 PI:390-410 PLA:180-240 PLA-AERO:220-270 PLA-CF:190-250 POM:210-250 PP:200-240 PP-CF:210-250 PP-GF:220-260 PPA-CF:260-300 PPA-GF:260-290 PPS:300-345 PPS-CF:295-350 PPSU:360-420 PSU:350-380 PVA:185-250 PVB:190-250 PVDF:245-265 SBS:195-250 TPI:420-445 TPU:175-260'.split(' ').map((e) => { const [t, r] = e.split(':'); return [t, r.split('-').map(Number)] as const; }));
 
-async function checkRecommendedRange(slot: number) {
+async function checkRecommendedRange(key: string, slot: number) {
   const c = effectiveConfig(getState(), 'filament', slot);
   const low = first(c.nozzle_temperature_range_low), high = first(c.nozzle_temperature_range_high);
   if (!Number.isFinite(low) || !Number.isFinite(high)) return;
-  let type = String(Array.isArray(c.filament_type) ? c.filament_type[0] : c.filament_type ?? '');
-  const [min, max] = MATERIAL_RANGE.get(type) ?? [190, 300];
-  if (!MATERIAL_RANGE.has(type)) type = 'Unknown';
-  let msg = '';
-  if (low < min) msg += `We recommend a minimum temperature above ${min} °C for ${type}.
-`;
-  if (high > max) msg += `We recommend a maximum temperature below ${max} °C for ${type}.
-`;
-  if (low > high) msg += 'The minimum temperature can\'t be higher than the maximum temperature.\n';
-  if (msg) await messageDialog(TITLE, `Heads up!\n${msg.trimEnd()}`);
+  const type = String(Array.isArray(c.filament_type) ? c.filament_type[0] : c.filament_type ?? ''), [min, max] = MATERIAL_RANGE.get(type) ?? [-Infinity, Infinity];
+  const msg = low > high ? 'The minimum temperature can\'t be higher than the maximum temperature.'
+    : key === 'nozzle_temperature_range_low' && low < min ? `${type} usually needs at least ${min} °C.`
+    : key === 'nozzle_temperature_range_high' && high > max ? `${type} usually stays below ${max} °C.` : '';
+  if (msg) await messageDialog(TITLE, msg);
 }
 
 async function checkAlternateExtraWall() {
@@ -107,7 +100,7 @@ export async function checkSetting(type: PresetType, key: string, slot = 0) {
   if (type === 'process' && key === 'layer_height') { await checkLayerHeight(); return checkSeamSlope(); }
   if (type === 'process' && (key === 'alternate_extra_wall' || key === 'ensure_vertical_shell_thickness')) return checkAlternateExtraWall();
   if (type === 'process' && (key === 'seam_slope_type' || key === 'seam_slope_start_height')) return checkSeamSlope();
-  if (type === 'filament' && (key === 'nozzle_temperature_range_low' || key === 'nozzle_temperature_range_high')) return checkRecommendedRange(slot);
+  if (type === 'filament' && (key === 'nozzle_temperature_range_low' || key === 'nozzle_temperature_range_high')) return checkRecommendedRange(key, slot);
   if (type === 'filament' && key === 'filament_max_volumetric_speed') return checkVolumetricSpeed(slot);
   if (type === 'filament' && (key === 'nozzle_temperature' || key === 'nozzle_temperature_initial_layer')) return checkNozzleTemperature(key, slot);
 }

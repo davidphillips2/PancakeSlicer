@@ -106,6 +106,28 @@ func RenamedKeys() []string {
 
 const FastCurvedTops, CurvedTops = "curved_tops", "nonplanar_top"
 
+func NativeText(value string) string {
+	var out strings.Builder
+	escaped := false
+	for _, ch := range value {
+		switch {
+		case !escaped && ch == '\\':
+			escaped = true
+			continue
+		case escaped && ch == 'n':
+			ch = '\n'
+		case escaped && ch == 'r':
+			ch = '\r'
+		}
+		out.WriteRune(ch)
+		escaped = false
+	}
+	if escaped {
+		out.WriteRune('\\')
+	}
+	return out.String()
+}
+
 func NativeStrings(value string) []string {
 	if value == "" {
 		return []string{}

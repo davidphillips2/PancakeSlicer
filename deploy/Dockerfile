@@ -16,19 +16,24 @@ RUN mkdir -p /runtime/usr/share/nodejs \
       /usr/share/doc/node-minimatch/copyright /usr/share/doc/node-undici/copyright /runtime
 RUN node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 20 || major === 20 && minor < 10) process.exit(1)'
 RUN mkdir -p /runtime/tmp /runtime/data /runtime/etc/ssl/certs && chmod 1777 /runtime/tmp && chown 65532:65532 /runtime/data && cp /etc/ssl/certs/ca-certificates.crt /runtime/etc/ssl/certs/ && cp -r /etc/fonts /runtime/etc/ && printf 'nonroot:x:65532:65532:nonroot:/data:/sbin/nologin\n' > /runtime/etc/passwd && printf 'nonroot:x:65532:\n' > /runtime/etc/group && printf 'hosts: files dns\n' > /runtime/etc/nsswitch.conf && ln -s /app/engine/orca-webapp-server /runtime/usr/bin/pancakeslicer
+FROM runtime-libraries AS layers
+ARG ENGINE
+COPY ${ENGINE}/ /engine/
+RUN set -eu; mkdir -p /resources/app/engine /large; mv /engine/resources /resources/app/engine/; cd /runtime; find . -type f -size +4M -exec cp -p --parents -t /large '{}' +; find . -type f -size +4M -delete; find /resources /large -exec touch -h -d @0 '{}' +
 FROM scratch
 ARG VERSION=dev
 ARG REVISION=unknown
 ARG SOURCE_SHA256=
 ARG BUILD_IMAGE=zimengxiong/pancakeslicer
 LABEL org.opencontainers.image.title="PancakeSlicer" org.opencontainers.image.description="PancakeSlicer web UI, service and non-planar slicing engine" org.opencontainers.image.licenses="AGPL-3.0-only" org.opencontainers.image.url="https://hub.docker.com/r/zimengxiong/pancakeslicer" org.opencontainers.image.version="${VERSION}" org.opencontainers.image.revision="${REVISION}"
-ARG ENGINE
-COPY --from=runtime-libraries /runtime/ /
-COPY ${ENGINE}/ /app/engine/
+COPY --from=layers /large/ /
+COPY --from=layers /resources/ /
+COPY --from=layers /runtime/ /
+COPY --from=layers /engine/ /app/engine/
 COPY web/ /app/web/
 USER 65532:65532
 WORKDIR /app
-ENV PATH=/usr/bin:/bin HOME=/data TZ=UTC ORCA_WEB_LISTEN=0.0.0.0:6868 ORCA_WEB_DATA_DIR=/data/library ORCA_WEB_JOB_ROOT=/data/jobs ORCA_WEB_STATIC=/app/web ORCA_WEB_TOOL=/app/engine/nonplanar_slice_tool ORCA_WEB_SUPPORT_FINS_NODE=/usr/bin/node ORCA_WEB_SUPPORT_FINS_CLI=/app/engine/support-fins/support-fins.mjs ORCA_WEB_RESOURCES=/app/engine/resources ORCA_WEB_SURFACE_MANIFEST=/app/engine/surface-manifest.json ORCA_WEB_ARTIFACT_QUALIFICATION=/app/engine/artifact-qualification.ready ORCA_WEB_SOURCE_ARCHIVE=/app/engine/source.tar.gz ORCA_WEB_SOURCE_URL= ORCA_BUILD_SOURCE_SHA256=${SOURCE_SHA256} ORCA_BUILD_IMAGE=${BUILD_IMAGE}
+ENV PATH=/usr/bin:/bin HOME=/data TZ=UTC ORCA_WEB_LISTEN=0.0.0.0:6868 ORCA_WEB_DATA_DIR=/data/library ORCA_WEB_SETTINGS=/data/settings.json ORCA_WEB_JOB_ROOT=/data/jobs ORCA_WEB_STATIC=/app/web ORCA_WEB_TOOL=/app/engine/nonplanar_slice_tool ORCA_WEB_SUPPORT_FINS_NODE=/usr/bin/node ORCA_WEB_SUPPORT_FINS_CLI=/app/engine/support-fins/support-fins.mjs ORCA_WEB_RESOURCES=/app/engine/resources ORCA_WEB_SURFACE_MANIFEST=/app/engine/surface-manifest.json ORCA_WEB_ARTIFACT_QUALIFICATION=/app/engine/artifact-qualification.ready ORCA_WEB_SOURCE_ARCHIVE=/app/engine/source.tar.gz ORCA_WEB_SOURCE_URL= ORCA_BUILD_SOURCE_SHA256=${SOURCE_SHA256} ORCA_BUILD_IMAGE=${BUILD_IMAGE}
 EXPOSE 6868
 VOLUME ["/data"]
 ENTRYPOINT ["/app/engine/orca-webapp-server"]

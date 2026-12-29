@@ -2,16 +2,6 @@
 :where(.orca-parity) .fr-card { min-height: 0; overflow: auto; display: flex; flex-direction: column; background: var(--panel); color: var(--ink);
   border: 1px solid var(--line-strong); border-radius: var(--r-3); font: var(--t-body); }
 
-:where(.orca-parity) .fr-printer { padding: var(--s-4) var(--s-4) var(--s-4); border-bottom: 1px solid var(--line); }
-:where(.orca-parity) .fr-label { margin-bottom: var(--s-3); }
-:where(.orca-parity) .fr-models { display: grid; grid-template-columns: repeat(auto-fit, minmax(76px, 1fr)); gap: var(--s-2); }
-:where(.orca-parity) .fr-model { display: flex; flex-direction: column; align-items: center; gap: var(--s-1); padding: var(--s-3) var(--s-1) var(--s-2); background: none; color: var(--ink-2);
-  border: 1px solid transparent; border-radius: var(--r-2); cursor: pointer; font: var(--t-small); transition: background var(--dur-1) var(--ease); }
-:where(.orca-parity) .fr-model img { width: 52px; height: 52px; object-fit: contain; }
-:where(.orca-parity) .fr-model:hover { background: var(--sunken); color: var(--ink); }
-:where(.orca-parity) .fr-model.active { border-color: var(--ink); color: var(--ink); font-weight: 600; }
-:where(.orca-parity) .fr-nozzles { display: flex; align-items: center; gap: var(--s-3); margin-top: var(--s-4); }
-
 :where(.orca-parity) .fr-drop { display: flex; flex-direction: column; align-items: center; padding: var(--s-6) var(--s-5) var(--s-5); text-align: center; }
 :where(.orca-parity) .fr-drop-title { font: var(--t-title); }
 :where(.orca-parity) .fr-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: var(--s-3); margin-top: var(--s-5); }
@@ -26,22 +16,13 @@
 :where(.orca-parity) .canvas-area.drag-over .fr-card { border-color: var(--accent-text); }
 :where(.orca-parity) .canvas-area.drag-over .fr-drop { background: var(--selection-fill); }
 
-:where(.orca-parity) .setup-wizard-body { display: grid; padding: 0; overflow: auto; }
-
-:root.orca-parity[data-nudge='slice'] .tabbar-actions > button:first-child:not(:disabled) { animation: fr-nudge 1.2s var(--ease) 0.3s 3; }
-@keyframes fr-nudge { 50% { outline: 2px solid var(--accent); outline-offset: 3px; } }
-@media (prefers-reduced-motion: reduce) {
-  :where(.orca-parity) .empty-plate { animation: none; }
-  :root.orca-parity[data-nudge='slice'] .tabbar-actions > button:first-child:not(:disabled) { animation: none; outline: 2px solid var(--accent); outline-offset: 2px; }
-}
+:root.orca-parity[data-nudge='slice'] .tabbar-actions > .btn-primary:not(:disabled) { outline: 2px solid var(--accent); outline-offset: 2px; }
 :where(.orca-parity) .fr-preview { z-index: 60; display: flex; flex-direction: column; align-items: center; gap: var(--s-2); padding: var(--s-2); background: var(--panel); border: 1px solid var(--line-strong); border-radius: var(--r-3); box-shadow: var(--shadow-pop); }
-:where(.orca-parity) .sample-preview { width: 160px; height: 120px; background: 0 0 / 3840px 120px no-repeat; animation: fr-turn 6s steps(24) infinite; }
+:where(.orca-parity) .sample-preview { width: 160px; height: 120px; background: 0 0 / 3840px 120px no-repeat; }
 :where(.orca-parity) .fr-preview .seg.slant-seg { --h-control: var(--h-compact); align-self: stretch; display: flex; }
 :where(.orca-parity) .fr-preview .seg.slant-seg > button { flex: 1; padding: 0 var(--s-2); font: var(--t-small); font-variant-numeric: tabular-nums; }
 :where(.orca-parity) .fr-preview .seg.slant-seg > button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-@keyframes fr-turn { to { background-position: -3840px 0; } }
 :where(.orca-parity) .fr-sample[data-busy] { position: relative; color: transparent; text-decoration-color: transparent; cursor: progress; }
 :where(.orca-parity) .fr-sample[data-busy]::after { content: ''; position: absolute; inset: 0; margin: auto; width: 12px; height: 12px; box-sizing: border-box;
   border: 2px solid var(--line-strong); border-top-color: var(--accent); border-radius: 50%; animation: fr-spin 0.7s linear infinite; }
 @keyframes fr-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { :where(.orca-parity) .sample-preview { animation: none; } }

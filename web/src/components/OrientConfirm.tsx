@@ -23,14 +23,14 @@ export function OrientConfirm() {
   const { original: a, standing: b } = c;
   const slower = a?.time_s != null && b?.time_s != null && b.time_s > a.time_s;
   const more = a?.floating_mm != null && b?.floating_mm != null ? b.floating_mm - a.floating_mm : null;
-  const advice = more != null && more >= FLOAT_MARGIN_MM ? `Standing it up would print ${more.toFixed(0)} mm more in mid-air—better to keep the current orientation.`
-    : slower && !(more != null && more <= -FLOAT_MARGIN_MM) ? 'Standing it up would take longer to print—better to keep the current orientation.' : null;
+  const advice = more != null && more >= FLOAT_MARGIN_MM ? `Turning it would print ${more.toFixed(0)} mm more in mid-air—better to keep the current orientation.`
+    : slower && !(more != null && more <= -FLOAT_MARGIN_MM) ? 'Turning it would take longer to print—better to keep the current orientation.' : null;
   return (
-    <Modal size="s" label="Stand this part up?" onClose={close}>
-      <ModalTitle title={`Stand ${name} up?`} onClose={close} />
+    <Modal size="s" label="Turn this part?" onClose={close}>
+      <ModalTitle title={`Turn ${name}?`} onClose={close} />
       <ModalBody>
       <table className="orient-table">
-        <thead><tr><th /><th>As loaded</th><th>Stood up</th></tr></thead>
+        <thead><tr><th /><th>As loaded</th><th>Turned</th></tr></thead>
         <tbody>
           <tr><td>Time</td><td>{time(a)}</td><td>{time(b)}</td></tr>
           {c.supportOn
@@ -43,7 +43,7 @@ export function OrientConfirm() {
       </ModalBody>
       <ModalFooter>
         <button type="button" className={advice ? 'btn-primary' : 'btn'} onClick={keep}>Keep original</button>
-        <button type="button" className={advice ? 'btn' : 'btn-primary'} disabled={!b} onClick={() => void import('../plater/orientPrompt').then((m) => m.standUp(c.id))}>Stand up</button>
+        <button type="button" className={advice ? 'btn' : 'btn-primary'} disabled={!b} onClick={() => void import('../plater/orientPrompt').then((m) => m.standUp(c.id))}>Turn</button>
       </ModalFooter>
     </Modal>
   );

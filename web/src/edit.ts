@@ -3,7 +3,7 @@ import { T3 } from './three-runtime';
 import { bedArea } from './actions';
 import { bedBounds, instanceBox, nearestFreeSpot } from './plater/geometry';
 import { undoable } from './state/history';
-import { getState, isSelected, markStale, newId, removeSelected, setState, toast, updateObject, type Instance, type PlateObject, type State } from './state/store';
+import { getState, isSelected, newId, removeSelected, setState, toast, updateObject, type Instance, type PlateObject, type State } from './state/store';
 
 export function selectionTargets(s: State = getState()): { o: PlateObject; inst: Instance }[] {
   const sel = s.selected;
@@ -24,7 +24,6 @@ function shiftSelection(name: string, dx: number, dy: number, dz: number) {
   undoable(name, () => setState((s) => ({
     objects: s.objects.map((o) => o.instances.some((i) => ids.has(i.id))
       ? { ...o, instances: o.instances.map((i) => ids.has(i.id) ? { ...i, x: i.x + dx, y: i.y + dy, z: (i.z ?? 0) + dz } : i) } : o),
-    job: markStale(s.job),
   })));
 }
 
@@ -64,7 +63,6 @@ export async function mirrorSelection(axis: 0 | 1 | 2) {
       if (!several || axis === 2) return m;
       return { ...m, instances: m.instances.map((i) => !ids.has(i.id) ? i : axis === 0 ? { ...i, x: 2 * c.x - i.x } : { ...i, y: 2 * c.y - i.y }) };
     }),
-    job: markStale(s.job),
   })));
 }
 
@@ -105,7 +103,6 @@ export function pasteClipboard() {
   undoable('Paste', () => setState((st) => ({
     objects: [...st.objects, ...pasted],
     selected: { object: last.id, instance: last.instances[0].id, allInstances: true },
-    job: markStale(st.job),
   })));
 }
 
@@ -131,7 +128,6 @@ export function setFilaments(ids: number[], extruder: number) {
   undoable('Change Filament', () => setState((st) => ({
     objects: st.objects.map(set),
     projectPlates: st.projectPlates.map((p) => (p.index === st.plateIndex ? p : { ...p, objects: p.objects.map(set) })),
-    job: markStale(st.job),
   })));
 }
 

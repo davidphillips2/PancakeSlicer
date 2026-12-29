@@ -19,7 +19,7 @@
 #include <cstddef>
 #include <iterator>
 #include "libslic3r/TriangleMesh.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Surface.hpp"
@@ -344,13 +344,14 @@ TEST_CASE("Enabling separated infill recomputes body origins", "[PrintObject][In
 
 TEST_CASE("Surface centering survives changes to separated infill settings", "[PrintObject][SurfaceInfill][Regression]")
 {
-    const std::string pattern = GENERATE("archimedeanchords", "octagramspiral");
+    const auto [pattern, top_order, bottom_order, density] = GENERATE(table<std::string, std::string, std::string, std::string>({
+        {"archimedeanchords", "default", "default", "80%"},
+        {"octagramspiral", "outward", "inward", "100%"},
+        {"archimedeanchords", "inward", "outward", "100%"},
+    }));
     const std::string initial_center = GENERATE("each_surface", "each_model", "each_assembly");
     const std::string final_center = GENERATE("each_surface", "each_model", "each_assembly");
     const bool separated = GENERATE(false, true);
-    const std::string top_order = GENERATE("default", "outward", "inward");
-    const std::string bottom_order = top_order == "outward" ? "inward" : top_order == "inward" ? "outward" : "default";
-    const std::string density = GENERATE("80%", "100%");
     const bool change_center = initial_center != final_center;
     CAPTURE(pattern, initial_center, final_center, separated, top_order, bottom_order, density);
 

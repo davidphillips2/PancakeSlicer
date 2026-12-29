@@ -36,12 +36,6 @@ export const allProviders = () => [...providers.entries()];
 export const subscribeCommands = (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; };
 export const commandsVersion = () => version;
 
-export function runCommand(id: string): boolean {
-  const c = commands.get(id);
-  if (!c?.run || (c.enabled && c.enabled() !== true)) return false;
-  c.run();
-  return true;
-}
 
 let palette: string | null = null;
 const paletteListeners = new Set<() => void>();
@@ -50,4 +44,3 @@ export const subscribePalette = (l: () => void) => { paletteListeners.add(l); re
 export function openPalette(query = '') { palette = query; paletteListeners.forEach((l) => l()); }
 export function closePalette() { if (palette === null) return; palette = null; paletteListeners.forEach((l) => l()); }
 
-export const loadPalette = () => import('./Palette');

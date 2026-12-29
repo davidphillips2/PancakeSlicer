@@ -23,14 +23,8 @@
 
 namespace Slic3r {
 
-class BakeStageRecorder;
-
-class ModelVolume;
-
 static constexpr uint8_t REFINE_PAINTED = 1;
 static constexpr uint8_t REFINE_BORDER  = 2;
-
-using DisplacementProgressFn = std::function<bool(int)>;
 
 static constexpr size_t TEXTURE_DISPLACEMENT_MAX_LAYERS = 8;
 
@@ -61,8 +55,6 @@ enum class TextureBlendMode : int
     Divide   = 3,
 };
 
-float blend_displacement(float accumulated, float value, TextureBlendMode mode);
-
 struct TextureIsland
 {
     Vec2f offset       = Vec2f::Zero();
@@ -71,8 +63,6 @@ struct TextureIsland
 
     template<class Archive> void serialize(Archive &ar) { ar(offset, rotation_deg, scale); }
 };
-
-void average_island_scales(std::vector<TextureIsland> &islands);
 
 struct TextureDisplacementLayer
 {
@@ -178,236 +168,6 @@ struct TextureDisplacementOptions
            pipeline_v2, v2_refine_mm, v2_regularize, v2_max_triangles_k,
            v2_relocate, color_mix_enabled, color_despeckle, color_mix_count);
     }
-};
-
-struct TextureDetail
-{
-    float mean_gradient   = 0.f;
-    float sharp_fraction  = 0.f;
-    float pixels_per_edge = 4.f;
-    float flat_share  = 0.f;
-    bool  flat_colors = false;
-};
-TextureDetail analyze_texture_detail(const TextureDisplacementLayer &layer);
-
-struct V2Resolution
-{
-    float edge_mm         = 0.f;
-    int   budget_k        = 0;
-    float texel_mm        = 0.f;
-    float pixels_per_edge = 0.f;
-    bool  budget_bound    = false;
-};
-V2Resolution recommend_v2_resolution(const indexed_triangle_set                  &mesh,
-                                     const std::vector<TextureDisplacementLayer> &layers,
-                                     const Transform3d                           &volume_to_world = Transform3d::Identity());
-
-struct DecodedHeightTexture
-{
-    std::vector<uint8_t> pixels;
-    std::vector<uint8_t> rgb;
-    int width  = 0;
-    int height = 0;
-
-    bool empty() const { return width <= 0 || height <= 0 || pixels.empty(); }
-    bool has_color() const { return !empty() && rgb.size() == size_t(width) * size_t(height) * 3; }
-    float sample(const Vec2f &uv, bool tile_enabled = true, TextureTileMethod tile_method = TextureTileMethod::Repeat) const;
-    Vec3f sample_color(const Vec2f &uv, bool tile_enabled = true,
-                       TextureTileMethod tile_method = TextureTileMethod::Repeat) const;
-
-    struct TexelTap
-    {
-        int   x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-        float tx = 0.f, ty = 0.f;
-    };
-    bool texel_tap(const Vec2f &uv, bool tile_enabled, TextureTileMethod tile_method, TexelTap &out) const;
-};
-
-DecodedHeightTexture decode_height_texture(const TextureDisplacementLayer &layer);
-
-bool height_texture_has_color(const TextureDisplacementLayer &layer);
-
-using ColorQuantizeFn = std::function<int(const Vec3f &)>;
-
-
-struct PrintableColor
-{
-    Vec3f rgb   = Vec3f::Zero();
-    int   a     = 0;
-    int   b     = 0;
-    int   num   = 1;
-    int   den   = 1;
-    bool  is_mix() const { return a != b; }
-    int   a_percent() const { return int(std::lround(100.0 * double(num) / double(den))); }
-};
-
-struct TextureColorSettings
-{
-    std::vector<PrintableColor> palette;
-    std::vector<PrintableColor> palette_pure;
-    int                         despeckle_passes = 2;
-
-    bool empty() const { return palette.empty(); }
-};
-
-Vec2f project_planar(const Vec3f &position, const Vec3f &normal);
-
-Vec2f apply_uv_transform(const Vec2f &planar, const TextureDisplacementLayer &layer, float aspect = 1.f);
-
-bool project_uv_projective(const std::array<float, 12> &m, const Vec3f &position, Vec2f &uv);
-
-float sample_layer_height(const DecodedHeightTexture &texture, const TextureDisplacementLayer &layer,
-                          const Vec3f &position, const Vec3f &normal,
-                          const Vec3f &patch_center = Vec3f::Zero(), const Vec3f &patch_axis = Vec3f::UnitZ(),
-                          const Vec2f *lscm_uv = nullptr);
-
-bool sample_layer_color(const DecodedHeightTexture &texture, const TextureDisplacementLayer &layer,
-                        const Vec3f &position, const Vec3f &normal, Vec3f &out,
-                        const Vec3f &patch_center = Vec3f::Zero(), const Vec3f &patch_axis = Vec3f::UnitZ(),
-                        const Vec2f *lscm_uv = nullptr);
-
-bool compute_layer_paint_anchor(const indexed_triangle_set                    &base_mesh,
-                                 const TriangleSelector::TriangleSplittingData &facet_data,
-                                 Vec3f                                         &anchor_pos,
-                                 Vec3f                                         &anchor_normal);
-
-indexed_triangle_set extract_painted_patch(const indexed_triangle_set                    &base_mesh,
-                                            const TriangleSelector::TriangleSplittingData &facet_data);
-
-struct PatchUnwrap
-{
-    std::vector<Vec2f>                       uvs;
-    std::vector<int>                         source_vertex;
-    std::vector<int>                         vertex_chart;
-    std::vector<stl_triangle_vertex_indices> indices;
-    std::vector<int>                         source_face;
-    std::vector<Vec2f> chart_centroid;
-    std::vector<std::pair<int, int>> boundary_edges;
-    int                              chart_count = 0;
-
-    bool empty() const { return indices.empty(); }
-};
-
-Vec2f apply_island_transform(const Vec2f &uv, int chart, const PatchUnwrap &unwrap, const std::vector<TextureIsland> &islands);
-
-Eigen::Matrix<float, 2, 3> island_transform_matrix(int chart, const PatchUnwrap &unwrap, const std::vector<TextureIsland> &islands);
-
-std::vector<TextureIsland> compute_connected_net(const PatchUnwrap &unwrap);
-
-bool join_chart_placement(const PatchUnwrap &unwrap, const std::vector<TextureIsland> &islands,
-                          int child, int parent, TextureIsland &out_child);
-
-PatchUnwrap compute_patch_unwrap(const indexed_triangle_set &patch, float seam_angle_deg = LSCM_DEFAULT_SEAM_ANGLE_DEG,
-                                 float padding_mm = -1.f, const std::vector<std::pair<int, int>> &seam_edges = {});
-
-std::vector<Vec2f> compute_lscm_uvs(const indexed_triangle_set &patch, const TextureDisplacementLayer &layer);
-
-std::vector<Vec2f> compute_lscm_corner_uvs(const indexed_triangle_set &patch, const TextureDisplacementLayer &layer);
-
-inline int lscm_uv_override_key(int unwrapped_vertex) { return -(unwrapped_vertex + 1); }
-
-std::vector<bool> apply_lscm_uv_overrides(PatchUnwrap &unwrap, const std::vector<std::pair<int, Vec2f>> &overrides);
-
-using TextureDisplacementFacetsData = std::array<TriangleSelector::TriangleSplittingData, TEXTURE_DISPLACEMENT_MAX_LAYERS>;
-
-struct TextureColorRequest
-{
-    ColorQuantizeFn quantize;
-    ColorQuantizeFn quantize_pure;
-    int             despeckle_passes = 0;
-    float           min_color_region_mm2 = 0.5f;
-    std::vector<uint8_t> *out_triangle = nullptr;
-};
-
-void merge_small_color_regions(const indexed_triangle_set &mesh, std::vector<int> &color, float min_area_mm2);
-
-struct TextureBakeStats
-{
-    size_t triangles_refined = 0;
-    size_t triangles_budget  = 0;
-    bool   budget_limited    = false;
-};
-
-indexed_triangle_set build_texture_displacement(const indexed_triangle_set                  &base_mesh,
-                                                 const std::vector<TextureDisplacementLayer> &layers,
-                                                 const TextureDisplacementFacetsData         &facets_data,
-                                                 const TextureDisplacementOptions            &options = {},
-                                                 const DisplacementProgressFn                &progress = {},
-                                                 const TextureColorRequest                   *color = nullptr,
-                                                 const Transform3d                           &volume_to_world = Transform3d::Identity(),
-                                                 BakeStageRecorder                           *debug = nullptr,
-                                                 TextureBakeStats                            *stats = nullptr);
-
-Transform3d texture_displacement_volume_to_world(const ModelVolume &volume);
-Transform3d texture_displacement_bake_frame(const Transform3d &volume_to_world);
-
-std::vector<Vec3f> texture_displacement_vertex_normals(const indexed_triangle_set &its);
-
-void texture_displacement_patch_frame(const indexed_triangle_set &patch,
-                                      const std::vector<Vec3f>   &vertex_normals,
-                                      Vec3f &center, Vec3f &axis, Vec3f &average_normal);
-
-indexed_triangle_set build_texture_displacement(const ModelVolume &volume);
-
-void smooth_mesh_vertices(indexed_triangle_set &mesh, const std::vector<uint8_t> &movable, float strength,
-                          int iterations, const DisplacementProgressFn &on_pass = {});
-
-using HeightFieldSampler = std::function<float(const Vec3f &pos, const Vec3f &normal)>;
-
-using ColorFieldSampler = std::function<int(const Vec3f &pos, const Vec3f &normal)>;
-
-ColorFieldSampler make_combined_color_sampler(const indexed_triangle_set                  &base_mesh,
-                                              const std::vector<TextureDisplacementLayer> &layers,
-                                              const TextureDisplacementFacetsData         &facets_data,
-                                              ColorQuantizeFn                              quantize,
-                                              ColorQuantizeFn                              quantize_pure = nullptr);
-
-HeightFieldSampler make_combined_displacement_sampler(const indexed_triangle_set                  &base_mesh,
-                                                      const std::vector<TextureDisplacementLayer> &layers,
-                                                      const TextureDisplacementFacetsData         &facets_data);
-
-indexed_triangle_set subdivide_mesh_uniform(const indexed_triangle_set &mesh, float max_edge_length_mm, int max_iterations = 6);
-
-indexed_triangle_set subdivide_mesh_adaptive(const indexed_triangle_set &mesh,
-                                             const std::vector<uint8_t> &refine_region,
-                                             float target_edge_length_mm, int max_triangles = 1000000,
-                                             std::vector<int> *out_source = nullptr,
-                                             const HeightFieldSampler &sampler = nullptr,
-                                             float chord_tolerance_mm = 0.f, float min_edge_length_mm = 0.f,
-                                             float border_edge_length_mm = 0.f,
-                                             const DisplacementProgressFn &progress = nullptr,
-                                             const ColorFieldSampler &color = nullptr,
-                                             float color_edge_length_mm = 0.f,
-                                             bool split_multi_crossings = false);
-
-indexed_triangle_set cut_mesh_at_steps(const indexed_triangle_set &mesh, const std::vector<uint8_t> &region,
-                                       const HeightFieldSampler &sampler, float step_width_mm,
-                                       float seam_gap_mm, float min_feature_mm = 0.f,
-                                       std::vector<int> *out_source = nullptr, size_t *out_cut_count = nullptr);
-
-bool texture_has_steps_to_cut(const indexed_triangle_set &mesh, const std::vector<uint8_t> &region,
-                              const HeightFieldSampler &sampler, float step_width_mm, float seam_gap_mm,
-                              float min_feature_mm = 0.f);
-
-struct TextureDisplacementPrepareParams
-{
-    float remesh_edge_mm   = 0.f;
-    float remesh_sharp_deg = 0.f;
-    float subdiv_target_mm       = 0.f;
-    float subdiv_detail_mm       = 0.f;
-    float subdiv_min_edge_mm     = 0.f;
-    float subdiv_border_mm       = 0.f;
-    bool  subdiv_feature         = false;
-    int   subdiv_added_triangles = 0;
-    float subdiv_color_edge_mm   = 0.f;
-    bool  cut_steps              = false;
-};
-
-struct TextureDisplacementPrepareResult
-{
-    indexed_triangle_set          mesh;
-    TextureDisplacementFacetsData masks;
-    bool                          paint_lost = false;
 };
 
 }

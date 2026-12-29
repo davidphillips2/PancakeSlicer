@@ -1,4 +1,5 @@
 #include "Point.hpp"
+#include "SVG.hpp"
 #include "BoundingBox.hpp"
 #include "Polygon.hpp"
 #include "libslic3r.h"

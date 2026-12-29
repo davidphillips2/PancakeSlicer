@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,17 +13,22 @@ import (
 	"sort"
 )
 
-func runToolIn(ctx context.Context, tool, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, tool, args...)
+func (c *Config) runToolIn(ctx context.Context, dir string, args ...string) error {
+	cmd := exec.CommandContext(ctx, c.Tool, args...)
 	cmd.Dir = dir
 	cmd.Env = engineEnv(dir)
-	if err := limitJobMemory(cmd); err != nil {
+	if err := c.limitJobMemory(cmd); err != nil {
 		return err
 	}
 	configureJobProcess(cmd)
-	out, err := cmd.CombinedOutput()
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := withThreads(c.live().SliceThreads, cmd.Start)
+	if err == nil {
+		err = cmd.Wait()
+	}
 	if err != nil {
-		return fmt.Errorf("Oops! The slicer couldn't read the model file: %s", sanitizeToolError(errors.New(lastLine(string(out)))))
+		return fmt.Errorf("Oops! The slicer couldn't read the model file: %s", sanitizeToolError(errors.New(lastLine(out.String()))))
 	}
 	return nil
 }
@@ -106,7 +112,7 @@ func (m *JobManager) mapPlanFacets(ctx context.Context, j *Job, raw []byte) ([]b
 		if err := os.MkdirAll(filepath.Dir(repaired), 0o700); err != nil {
 			return nil, err
 		}
-		if err := runToolIn(ctx, m.cfg.Tool, filepath.Dir(repaired), "--repair-mesh", path, repaired); err != nil {
+		if err := m.cfg.runToolIn(ctx, filepath.Dir(repaired), "--repair-mesh", path, repaired); err != nil {
 			return nil, err
 		}
 		tool, err := readBinarySTL(repaired)

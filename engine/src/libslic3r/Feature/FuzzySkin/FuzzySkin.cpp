@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "libslic3r/libslic3r.h"
+#include "libslic3r/SVG.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/Algorithm/LineSplit.hpp"
 #include "libslic3r/Arachne/utils/ExtrusionJunction.hpp"

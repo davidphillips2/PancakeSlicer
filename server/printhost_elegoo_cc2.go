@@ -36,7 +36,7 @@ func dialCC2(ctx context.Context, p *PrinterConfig, secret string) (*cc2Conn, er
 	if err != nil {
 		return nil, err
 	}
-	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", target.String())
+	conn, err := printerDialer().DialContext(ctx, "tcp", target.String())
 	if err != nil {
 		return nil, netError(err, "the printer (MQTT port 1883)")
 	}
@@ -88,7 +88,7 @@ func (c *cc2Conn) login(password string) error {
 			ClientID string `json:"client_id"`
 			Error    string `json:"error"`
 		}
-		if topic != registered || json.Unmarshal(payload, &reply) != nil || reply.ClientID != c.client {
+		if topic != registered || decodeLoose(payload, &reply) != nil || reply.ClientID != c.client {
 			continue
 		}
 		switch {
@@ -144,13 +144,13 @@ func (c *cc2Conn) call(method int, params any, timeout time.Duration) (json.RawM
 			ID     int             `json:"id"`
 			Result json.RawMessage `json:"result"`
 		}
-		if topic != c.topic("api_response") || json.Unmarshal(payload, &reply) != nil || reply.ID != id {
+		if topic != c.topic("api_response") || decodeLoose(payload, &reply) != nil || reply.ID != id {
 			continue
 		}
 		var result struct {
-			ErrorCode *int `json:"error_code"`
+			ErrorCode *replyCode `json:"error_code"`
 		}
-		if json.Unmarshal(reply.Result, &result) != nil || result.ErrorCode == nil {
+		if decodeLoose(reply.Result, &result) != nil || result.ErrorCode == nil {
 			return nil, errors.New("The printer returned an unexpected response format.")
 		}
 		switch code := *result.ErrorCode; code {
@@ -191,9 +191,9 @@ func startCC2(ctx context.Context, u *upload) error {
 
 type cc2Status struct {
 	MachineStatus struct {
-		Status    int `json:"status"`
-		SubStatus int `json:"sub_status"`
-		Progress  int `json:"progress"`
+		Status    int      `json:"status"`
+		SubStatus int      `json:"sub_status"`
+		Progress  *float64 `json:"progress"`
 	} `json:"machine_status"`
 	PrintStatus struct {
 		Filename     string `json:"filename"`
@@ -210,25 +210,25 @@ type cc2Status struct {
 }
 
 type cc2Temp struct {
-	Temperature float64 `json:"temperature"`
-	Target      float64 `json:"target"`
+	Temperature *float64 `json:"temperature"`
+	Target      float64  `json:"target"`
 }
 
 func (t *cc2Temp) temp() *Temp {
-	if t == nil {
+	if t == nil || t.Temperature == nil {
 		return nil
 	}
-	return &Temp{math.Round(t.Temperature*10) / 10, math.Round(t.Target*10) / 10}
+	return &Temp{math.Round(*t.Temperature*10) / 10, math.Round(t.Target*10) / 10}
 }
 
 func cc2PrinterStatus(raw json.RawMessage) (PrinterStatus, error) {
 	var s cc2Status
-	if err := json.Unmarshal(raw, &s); err != nil {
+	if err := decodeLoose(raw, &s); err != nil {
 		return PrinterStatus{}, errors.New("The printer returned an unexpected response format.")
 	}
 	st := PrinterStatus{Online: true, State: "busy", Nozzle: s.Extruder.temp(), Bed: s.HeaterBed.temp()}
-	if s.Chamber != nil {
-		st.Chamber = &Temp{Actual: math.Round(s.Chamber.Temperature*10) / 10}
+	if chamber := s.Chamber.temp(); chamber != nil {
+		st.Chamber = &Temp{Actual: chamber.Actual}
 	}
 	if s.LED != nil {
 		st.Light = ptr(s.LED.Status != 0)
@@ -243,7 +243,9 @@ func cc2PrinterStatus(raw json.RawMessage) (PrinterStatus, error) {
 	}
 	if pi := s.PrintStatus; st.State == "printing" || st.State == "paused" {
 		st.File = pi.Filename
-		st.Progress = ptr(min(1, max(0, float64(s.MachineStatus.Progress)/100)))
+		if progress := s.MachineStatus.Progress; progress != nil {
+			st.Progress = ptr(min(1, max(0, *progress/100)))
+		}
 		if pi.TotalLayer > 0 {
 			st.Layer, st.Layers = ptr(pi.CurrentLayer), ptr(pi.TotalLayer)
 		}

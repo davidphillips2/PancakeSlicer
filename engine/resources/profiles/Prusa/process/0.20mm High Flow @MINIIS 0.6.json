@@ -5,7 +5,6 @@
 	"from": "system",
 	"setting_id": "6OaVdTR4lLVSBCtN",
 	"instantiation": "true",
-	"nonplanar_mode": "auto",
 	"compatible_printers": [
 		"Prusa MINIIS 0.6 nozzle"
 	],

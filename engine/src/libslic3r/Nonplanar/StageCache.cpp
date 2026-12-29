@@ -5,7 +5,7 @@
 #include "libslic3r/GCode/ClearanceRepair.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
@@ -107,7 +107,7 @@ public:
     template<class T> void get(T &v)
     {
         if (!ok || in.size() - at < sizeof(v)) { ok = false; return; }
-        std::memcpy(&v, in.data() + at, sizeof(v));
+        std::memcpy(static_cast<void *>(&v), in.data() + at, sizeof(v));
         at += sizeof(v);
     }
     size_t count(size_t each)
@@ -249,10 +249,11 @@ std::string stage_cache_key(const PrintObject &object)
     std::string k;
     const auto bytes = [&k](const void *p, size_t n) { k.append(static_cast<const char *>(p), n); };
     const auto line  = [&k](const std::string &s) { k += s; k += '\n'; };
-    const auto config = [&line](const char *what, const ConfigBase &c) {
+    const auto config = [&line, &object](const char *what, const ConfigBase &c) {
         line(what);
         for (const std::string &key : c.keys())
-            if (Print::gcode_only_options().count(key) == 0 && PrintObject::gcode_only_options().count(key) == 0)
+            if ((Print::gcode_only_options().count(key) == 0 && PrintObject::gcode_only_options().count(key) == 0) ||
+                (key == "filament_colour" && (object.config().skip_hidden_colors || object.config().one_piece_colors)))
                 line(key + "=" + c.opt_serialize(key));
     };
     line("slicing revision 2");

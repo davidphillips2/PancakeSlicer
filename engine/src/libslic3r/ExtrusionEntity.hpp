@@ -164,7 +164,7 @@ class ExtrusionPath : public ExtrusionEntity
 public:
     Polyline3 polyline;
     double overhang_degree = 0;
-    int curve_degree = 0;
+    int infill_rank = 0;
     double mm3_per_mm;
     float width;
     float height;
@@ -190,7 +190,7 @@ public:
     ExtrusionPath(const ExtrusionPath &rhs)
         : polyline(rhs.polyline)
         , overhang_degree(rhs.overhang_degree)
-        , curve_degree(rhs.curve_degree)
+        , infill_rank(rhs.infill_rank)
         , mm3_per_mm(rhs.mm3_per_mm)
         , width(rhs.width)
         , height(rhs.height)
@@ -215,7 +215,7 @@ public:
     ExtrusionPath(ExtrusionPath &&rhs) noexcept
         : polyline(std::move(rhs.polyline))
         , overhang_degree(rhs.overhang_degree)
-        , curve_degree(rhs.curve_degree)
+        , infill_rank(rhs.infill_rank)
         , mm3_per_mm(rhs.mm3_per_mm)
         , width(rhs.width)
         , height(rhs.height)
@@ -240,7 +240,7 @@ public:
     ExtrusionPath(const Polyline3 &polyline, const ExtrusionPath &rhs)
         : polyline(polyline)
         , overhang_degree(rhs.overhang_degree)
-        , curve_degree(rhs.curve_degree)
+        , infill_rank(rhs.infill_rank)
         , mm3_per_mm(rhs.mm3_per_mm)
         , width(rhs.width)
         , height(rhs.height)
@@ -265,7 +265,7 @@ public:
     ExtrusionPath(Polyline3 &&polyline, const ExtrusionPath &rhs)
         : polyline(std::move(polyline))
         , overhang_degree(rhs.overhang_degree)
-        , curve_degree(rhs.curve_degree)
+        , infill_rank(rhs.infill_rank)
         , mm3_per_mm(rhs.mm3_per_mm)
         , width(rhs.width)
         , height(rhs.height)
@@ -305,7 +305,7 @@ public:
         this->source_surface_id = rhs.source_surface_id;
         this->source_path_id = rhs.source_path_id;
         this->overhang_degree = rhs.overhang_degree;
-        this->curve_degree = rhs.curve_degree;
+        this->infill_rank = rhs.infill_rank;
         this->wave_overhang = rhs.wave_overhang;
         this->wave_overhang_floor = rhs.wave_overhang_floor;
         this->wave_overhang_perimeter = rhs.wave_overhang_perimeter;
@@ -331,7 +331,7 @@ public:
         this->source_surface_id = rhs.source_surface_id;
         this->source_path_id = rhs.source_path_id;
         this->overhang_degree = rhs.overhang_degree;
-        this->curve_degree = rhs.curve_degree;
+        this->infill_rank = rhs.infill_rank;
         this->wave_overhang = rhs.wave_overhang;
         this->wave_overhang_floor = rhs.wave_overhang_floor;
         this->wave_overhang_perimeter = rhs.wave_overhang_perimeter;
@@ -533,7 +533,10 @@ class ExtrusionLoop : public ExtrusionEntity
 public:
     ExtrusionPaths paths;
     bool print_after_infill = false;
+    bool brick = false;
+    float brick_raise = 0.f;
     ExtrusionPaths raised;
+    ExtrusionPaths pile;
 
     ExtrusionLoop(ExtrusionLoopRole role = elrDefault) : m_loop_role(role) {}
     ExtrusionLoop(const ExtrusionPaths &paths, ExtrusionLoopRole role = elrDefault) : paths(paths), m_loop_role(role) {}

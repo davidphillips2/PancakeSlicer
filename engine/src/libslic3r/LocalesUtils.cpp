@@ -1,6 +1,9 @@
 #include "LocalesUtils.hpp"
 #include <locale.h>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string_view>
 #include <cstddef>
 #include <string>
@@ -31,6 +34,9 @@ static thread_local int s_numeric_locale_depth = 0;
 CNumericLocalesSetter::CNumericLocalesSetter()
 {
     if (s_numeric_locale_depth > 0 && is_decimal_separator_point()) {
+#ifdef __APPLE__
+        m_original_locale = uselocale((locale_t)0);
+#endif
         m_nested = true;
         ++ s_numeric_locale_depth;
         return;
@@ -41,6 +47,13 @@ CNumericLocalesSetter::CNumericLocalesSetter()
     std::setlocale(LC_NUMERIC, "C");
 #elif __APPLE__
     m_original_locale = uselocale((locale_t)0);
+    if (const lconv *numbers = localeconv_l(m_original_locale);
+        numbers != nullptr && numbers->decimal_point != nullptr && strcmp(numbers->decimal_point, ".") == 0 &&
+        (numbers->thousands_sep == nullptr || *numbers->thousands_sep == '\0')) {
+        m_nested = true;
+        ++ s_numeric_locale_depth;
+        return;
+    }
     m_new_locale = newlocale(LC_NUMERIC_MASK, "C", m_original_locale);
     uselocale(m_new_locale);
 #else
@@ -57,8 +70,13 @@ CNumericLocalesSetter::CNumericLocalesSetter()
 CNumericLocalesSetter::~CNumericLocalesSetter()
 {
     -- s_numeric_locale_depth;
-    if (m_nested)
+    if (m_nested) {
+#ifdef __APPLE__
+        if (uselocale((locale_t)0) != m_original_locale)
+            uselocale(m_original_locale);
+#endif
         return;
+    }
 #ifdef _WIN32
     std::setlocale(LC_NUMERIC, m_orig_numeric_locale.data());
 #else
@@ -71,9 +89,14 @@ CNumericLocalesSetter::~CNumericLocalesSetter()
 
 bool is_decimal_separator_point()
 {
+#ifdef __APPLE__
+    const lconv *numbers = localeconv_l(uselocale((locale_t)0));
+    return numbers != nullptr && numbers->decimal_point != nullptr && *numbers->decimal_point == '.';
+#else
     char str[5] = "";
     sprintf(str, "%.1f", 0.5f);
     return str[1] == '.';
+#endif
 }
 
 
@@ -99,8 +122,34 @@ double atof_decimal_point(std::string_view str)
     return string_to_double_decimal_point(str.substr(i));
 }
 
+char *format_general(char *out, float value)
+{
+    static constexpr double scales[] = { 1., 10., 100., 1000., 10000., 100000., 1000000., 10000000., 100000000., 1000000000. };
+    static constexpr float  bounds[] = { 100000.f, 10000.f, 1000.f, 100.f, 10.f, 1.f, 0.1f, 0.01f, 0.001f };
+    if (!(value >= 0.0001f && value < 999999.f))
+        return out + sprintf(out, "%g", value);
+    int decimals = 0;
+    while (decimals < 9 && value < bounds[decimals])
+        ++decimals;
+    uint32_t digits = uint32_t(std::nearbyint(double(value) * scales[decimals]));
+    for (; decimals > 0 && digits % 10 == 0; --decimals)
+        digits /= 10;
+    char  text[16];
+    char *first = text + sizeof(text);
+    for (int count = 0; digits != 0 || count <= decimals; digits /= 10) {
+        *--first = char('0' + digits % 10);
+        if (++count == decimals)
+            *--first = '.';
+    }
+    const size_t length = text + sizeof(text) - first;
+    memcpy(out, first, length);
+    return out + length;
+}
+
 std::string float_to_string_decimal_point(double value, int precision )
 {
+    if (precision < 0 && value > 0. && value < 1000000. && value == std::floor(value))
+        return std::to_string(int(value));
 #if defined(SLIC3R_FLOAT_TO_CHARS)
     constexpr size_t SIZE = 20;
     char out[SIZE] = "";

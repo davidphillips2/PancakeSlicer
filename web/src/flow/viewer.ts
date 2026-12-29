@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { assertNever, createMachine, useMachine, type Machine } from './fsm';
+import { createMachine, useMachine } from './fsm';
 import { playback } from './playback';
 import { finishSlicePreview } from './preview-navigation';
 export type ViewerSource = { id: string; moves?: number };
@@ -22,18 +22,6 @@ export const createViewer = () => createMachine<ViewerState, ViewerEvent, Viewer
     error: { on: { LOAD: load, CLEAR: clear, RETRY: { target: 'loading', action: () => ({ error: null }) } } },
   },
 });
-export type ViewerSnapshot = { value: 'empty' } | { value: 'loading' | 'ready' | 'playing'; source: ViewerSource }
-  | { value: 'error'; source: ViewerSource; error: string };
-export function viewerSnapshot(m: Machine<ViewerState, ViewerEvent, ViewerContext>): ViewerSnapshot {
-  const { value, context: c } = m.get();
-  if (value === 'empty') return { value };
-  if (!c.source) throw new Error('Oops! Preview data got out of sync.');
-  switch (value) {
-    case 'loading': case 'ready': case 'playing': return { value, source: c.source };
-    case 'error': return { value, source: c.source, error: c.error ?? 'Preview unavailable' };
-    default: return assertNever(value);
-  }
-}
 export const viewer = createViewer();
 
 export const useViewer = () => useMachine(viewer);

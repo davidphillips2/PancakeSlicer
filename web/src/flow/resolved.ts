@@ -91,7 +91,6 @@ export const createResolvedSnapshot = () => createMachine<ResolveState, ResolveE
 });
 
 export interface ResolvedView { state: ResolveState; answer: ResolveResponse | null; answeredFor: ResolveRequest | null; error: string | null }
-export const NO_ANSWER: ResolvedView = { state: 'idle', answer: null, answeredFor: null, error: null };
 
 export const resolvedSnapshot = createResolvedSnapshot();
 

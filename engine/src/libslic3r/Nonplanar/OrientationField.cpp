@@ -24,7 +24,8 @@
 #include "FieldOrder.hpp"
 #include "Multiplanar.hpp"
 #include "NpField.hpp"
-#include "OneShotField.hpp"
+#include "FieldProfile.hpp"
+#include "OneShotState.hpp"
 #include "PatchTools.hpp"
 
 #include "libslic3r/AABBTreeIndirect.hpp"
@@ -1879,7 +1880,7 @@ Vec3d settle_axis(const Vec3d &axis, double &plane, double none, double full)
     return out;
 }
 
-static double field_tilt_budget(const ToolKinematics &kinematics)
+double field_tilt_budget(const ToolKinematics &kinematics)
 {
     double tilt = 0.5 * M_PI;
     for (int s = 0; s < 72; ++s)
@@ -1954,57 +1955,6 @@ std::shared_ptr<const NpLayerField> given_field(PrintObject &object, const index
 
 }
 
-void solve_oneshot(PrintObject &object)
-{
-    OneShotState &state = object.oneshot_state();
-    if (state.solved || take_injected_oneshot(state))
-        return;
-    auto solve = [&object, &state]() {
-        const std::unique_ptr<ToolKinematics> kinematics = make_tool_kinematics(object.print()->config());
-        const double max_tilt = std::max(0., field_tilt_budget(*kinematics) - Geometry::deg2rad(5.));
-        OneShotAbortReason   abort;
-        NpField              field;
-        std::vector<NpField> time_cut;
-        const bool           anchor = state.measured_anchor || state.offer == OneShotState::Offer::Control;
-        if (state.raw && state.raw->cap_scale == state.cap_scale && state.raw->anchor == anchor) {
-            field    = state.raw->field;
-            time_cut = state.raw->time_cut;
-        } else try {
-            field = one_shot_field(object, slicing_frame_mesh(object), max_tilt, [&object]() { throw_if_canceled(object); }, state.student,
-                                   state.polish_k, abort, &time_cut);
-            if (abort.kind == OneShotAbort::None)
-                state.raw = std::make_shared<const OneShotState::RawSolve>(OneShotState::RawSolve{ field, time_cut, state.cap_scale, anchor });
-        } catch (const std::bad_alloc &) {
-            throw Slic3r::SlicingError(Slic3r::format(_u8L("One-shot field: %1% is too large for the solve (out of memory)."),
-                                                      object.model_object()->name));
-        }
-        if (abort.kind == OneShotAbort::Infeasible)
-            throw Slic3r::SlicingError(Slic3r::format(_u8L("One-shot field: the solve of %1% returned a field outside its own limits (%2%): a solver bug."),
-                                                      object.model_object()->name, abort.what));
-        if (abort.kind != OneShotAbort::None)
-            throw Slic3r::SlicingError(Slic3r::format(_u8L("One-shot field: the solve of %1% was stopped by its safety cap (%2%): a solver bug."),
-                                                      object.model_object()->name, abort.what));
-        state.solved                  = std::make_shared<const NpField>(std::move(field));
-        state.z_only                  = in_plane_spread(*state.solved) < OneShotState::ZOnlySpread;
-        state.max_time_ratio_override = max_time_ratio_override();
-        state.time_cut_note.clear();
-        state.auto_weighed = false;
-        state.route.reset();
-        state.plinth_layers = 0;
-        admit_lean_offer(object, state, time_cut);
-        admit_time_cut(object, state, time_cut);
-        if (state.offer == OneShotState::Offer::Auto)
-            return;
-        if (state.offer != OneShotState::Offer::Control)
-            choose_route(object, state);
-    };
-    solve();
-    measured_export_check(object, state, [&state, &solve]() {
-        state.solved.reset();
-        solve();
-    });
-}
-
 std::shared_ptr<const OrientationField> clip_field_slices(PrintObject &object)
 {
     if (!field_requested(object))
@@ -2019,7 +1969,7 @@ std::shared_ptr<const OrientationField> clip_field_slices(PrintObject &object)
     if (params.given) {
         const NpField &f = params.given->file();
         const auto     t = std::find_if(f.terms.begin(), f.terms.end(), [](const auto &kv) { return kv.first == "stat_top_shells"; });
-        field->given_shells = t != f.terms.end() && t->second > 0.5 && in_plane_spread(f) >= OneShotState::ZOnlySpread;
+        field->given_shells = t != f.terms.end() && t->second > 0.5 && in_plane_spread(f) >= PlanarFieldSpread;
         if (field->given_shells)
             field->notes.emplace_back("curved top shells (the field's stat_top_shells)");
     }

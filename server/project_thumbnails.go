@@ -108,7 +108,7 @@ func serveThumbnail(w http.ResponseWriter, r *http.Request, version string, e th
 	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(e.image))
 }
 
-func (st *workspaceStore) thumbnailRoutes(mux *http.ServeMux) {
+func (st *workspaceStore) thumbnailRoutes(mux router) {
 	mux.HandleFunc("GET /api/project-thumbnails/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if v := r.URL.Query().Get("v"); v != "" {
 			thumbnails.Lock()

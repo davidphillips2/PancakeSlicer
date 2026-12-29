@@ -10,8 +10,7 @@
 
 namespace Slic3r {
 
-std::vector<double> Extruder::m_share_E = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
-std::vector<double> Extruder::m_share_retracted = std::vector<double>(MAXIMUM_EXTRUDER_NUMBER, 0);
+Extruder::SharedMotion Extruder::s_shared;
 
 Extruder::Extruder(unsigned int id, GCodeConfig *config, bool share_extruder) :
     m_id(id),
@@ -45,16 +44,16 @@ double Extruder::extrude(double dE)
 {
     if (m_share_extruder) {
         if (m_config->use_relative_e_distances)
-            m_share_E[extruder_id()] = 0.;
-        m_share_E[extruder_id()] += dE;
-        m_absolute_E += dE;
+            m_shared->E[extruder_id()] = 0.;
+        m_shared->E[extruder_id()] += dE;
+        this->count(dE);
         if (dE < 0.)
-            m_share_retracted[extruder_id()] -= dE;
+            m_shared->retracted[extruder_id()] -= dE;
     } else {
         if (m_config->use_relative_e_distances)
             m_E = 0.;
         m_E          += dE;
-        m_absolute_E += dE;
+        this->count(dE);
         if (dE < 0.)
             m_retracted -= dE;
     }
@@ -65,13 +64,13 @@ double Extruder::retract(double length, double restart_extra)
 {
     if (m_share_extruder) {
         if (m_config->use_relative_e_distances)
-            m_share_E[extruder_id()] = 0.;
-        double to_retract = std::max(0., length - m_share_retracted[extruder_id()]);
+            m_shared->E[extruder_id()] = 0.;
+        double to_retract = std::max(0., length - m_shared->retracted[extruder_id()]);
         m_restart_extra = restart_extra;
         if (to_retract > 0.) {
-            m_share_E[extruder_id()]             -= to_retract;
-            m_absolute_E          -= to_retract;
-            m_share_retracted[extruder_id()]     += to_retract;
+            m_shared->E[extruder_id()]             -= to_retract;
+            this->count(-to_retract);
+            m_shared->retracted[extruder_id()]     += to_retract;
         }
         return to_retract;
     } else {
@@ -81,7 +80,7 @@ double Extruder::retract(double length, double restart_extra)
         m_restart_extra = restart_extra;
         if (to_retract > 0.) {
             m_E             -= to_retract;
-            m_absolute_E    -= to_retract;
+            this->count(-to_retract);
             m_retracted     += to_retract;
         }
         return to_retract;
@@ -91,9 +90,9 @@ double Extruder::retract(double length, double restart_extra)
 double Extruder::unretract()
 {
     if (m_share_extruder) {
-        double dE = m_share_retracted[extruder_id()] + m_restart_extra;
+        double dE = m_shared->retracted[extruder_id()] + m_restart_extra;
         this->extrude(dE);
-        m_share_retracted[extruder_id()]     = 0.;
+        m_shared->retracted[extruder_id()]     = 0.;
         m_restart_extra = 0.;
         return dE;
     } else {
@@ -121,9 +120,16 @@ void Extruder::set_retracted(double retracted, double restart_extra)
     }
 }
 
+void Extruder::set_motion(const Motion &motion)
+{
+    (m_share_extruder ? m_shared->E[extruder_id()] : m_E)                 = motion.E;
+    (m_share_extruder ? m_shared->retracted[extruder_id()] : m_retracted) = motion.retracted;
+    m_restart_extra                                                      = motion.restart_extra;
+}
+
 double Extruder::take_retraction()
 {
-    double &retracted = m_share_extruder ? m_share_retracted[extruder_id()] : m_retracted;
+    double &retracted = m_share_extruder ? m_shared->retracted[extruder_id()] : m_retracted;
     const double prime = retracted + m_restart_extra;
     retracted       = 0.;
     m_restart_extra = 0.;
@@ -132,7 +138,7 @@ double Extruder::take_retraction()
 
 void Extruder::give_back_retraction(double prime)
 {
-    (m_share_extruder ? m_share_retracted[extruder_id()] : m_retracted) += prime;
+    (m_share_extruder ? m_shared->retracted[extruder_id()] : m_retracted) += prime;
 }
 
 double Extruder::extruded_volume() const

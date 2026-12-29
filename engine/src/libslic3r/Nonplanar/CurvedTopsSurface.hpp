@@ -9,13 +9,11 @@
 #include <admesh/stl.h>
 
 #include "libslic3r/libslic3r.h"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "CurvedTopsFacet.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/ExPolygon.hpp"
-#include "libslic3r/Geometry.hpp"
-#include "libslic3r/ClipperUtils.hpp"
 
 namespace Slic3r {
 

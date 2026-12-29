@@ -93,6 +93,17 @@ func (st *workspaceStore) transition(id string, event leaseEvent, session, label
 	return l, ""
 }
 
+func writeSession(r *http.Request) string {
+	session := r.Header.Get(sessionHeader)
+	if session != "" || r.Header.Get("Origin") != "" {
+		return session
+	}
+	if t := requestToken(r); t != nil {
+		return "script-" + t.ID
+	}
+	return "script-local"
+}
+
 func validSession(s string) bool { return len(s) >= 8 && len(s) <= 100 && workspaceID(s) }
 
 func (st *workspaceStore) leaseTable() map[string]*projectLease {
@@ -122,7 +133,7 @@ func (st *workspaceStore) saveLeases() {
 
 func (st *workspaceStore) leaseConflict(w http.ResponseWriter, id, session string, revision uint64) bool {
 	if !validSession(session) {
-		workspaceFailure(w, 400, "session_required", "Oops! This write didn't say which tab it came from. Reload the page.", "reload", revision)
+		workspaceFailure(w, 400, "session_required", "This write didn't say which tab it came from. Reload the page.", "reload", revision)
 		return true
 	}
 	l := st.leaseTable()[id]
@@ -141,13 +152,7 @@ func leaseFailure(w http.ResponseWriter, l *projectLease, session string, revisi
 	writeJSON(w, 409, body)
 }
 
-func (st *workspaceStore) claimLease(id, session string) {
-	if now := time.Now(); validSession(session) && st.leaseTable()[id].state(now) != leaseHeld {
-		st.transition(id, leaseAcquire, session, "", now)
-	}
-}
-
-func (st *workspaceStore) leaseRoutes(mux *http.ServeMux) {
+func (st *workspaceStore) leaseRoutes(mux router) {
 	mux.HandleFunc("GET /api/project-leases/{id}", func(w http.ResponseWriter, r *http.Request) {
 		st.locked(w, func(d *workspaceData) {
 			id, err := canonicalWorkspaceProject(d, r.PathValue("id"))

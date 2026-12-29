@@ -12,8 +12,8 @@ export const locate = (type: PresetType, key: string) => {
   return { pi: 1e9, gi: 0, page: 'Other', group: '' };
 };
 
-export function focusSetting(type: PresetType, key: string, name = OPTIONS[key]?.label || key) {
-  const at = locate(type, key), rank = OPTIONS[key]?.mode, s = getState();
+export function focusSetting(type: PresetType, key: string, name = OPTIONS[key]?.label || key, rank = OPTIONS[key]?.mode) {
+  const at = locate(type, key), s = getState();
   if (at.pi === 1e9) return;
   const patch: Partial<State> = {};
   if (rank && !modeVisible(rank, effectiveMode(s))) {

@@ -30,7 +30,17 @@ public:
 
     bool processLineCells(const std::pair<Point, Point> line, const std::function<bool (GridPoint)>& process_cell_func) const;
 
-    bool processNearby(const Point &query_pt, coord_t radius, const std::function<bool(const GridPoint &)> &process_func) const;
+    std::pair<GridPoint, GridPoint> nearbyCells(const Point &query_pt, coord_t radius) const;
+
+    template<typename Process> bool processNearby(const Point &query_pt, coord_t radius, Process &&process_func) const
+    {
+        const auto [min_grid, max_grid] = nearbyCells(query_pt, radius);
+        for (coord_t grid_y = min_grid.y(); grid_y <= max_grid.y(); ++grid_y)
+            for (coord_t grid_x = min_grid.x(); grid_x <= max_grid.x(); ++grid_x)
+                if (!process_func(GridPoint(grid_x, grid_y)))
+                    return false;
+        return true;
+    }
 
     GridPoint toGridPoint(const Vec2i64 &point) const;
 

@@ -9,4 +9,3 @@
 :where(.orca-parity) .extruder-variant { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; font: var(--t-body); }
 :where(.orca-parity) .sidebar .extruder-variant { flex-direction: row; align-items: center; box-sizing: border-box; min-height: 40px; padding: var(--s-1) 8px; border: 1px solid transparent; }
 :where(.orca-parity) .sidebar .extruder-variant > .dropdown-value { min-width: 0; }
-:where(.orca-parity) .extruder-nozzle { flex: none; color: var(--ink-3); font: var(--t-small); font-variant-numeric: tabular-nums; }

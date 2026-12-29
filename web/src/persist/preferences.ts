@@ -8,4 +8,3 @@ export const subscribeServicePreferences = preferences.subscribe;
 export async function hydrateServicePreferences() { await requireWorkspaceService(); return preferences.hydrate(); }
 export const setServicePreferences = preferences.patch;
 export const flushServicePreferences = preferences.flush;
-export const reloadServicePreferences = preferences.reload;

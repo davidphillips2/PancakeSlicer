@@ -789,26 +789,36 @@ void ExtrusionPathConformal::simplify(double tolerance)
     if (pts.size() < 3)
         return;
     const double  tol = scale_(tolerance);
+    const bool    has_width = !this->bead_width.empty();
+    const float  *heights = this->bead_height.data();
+    const float  *widths  = has_width ? this->bead_width.data() : nullptr;
     std::vector<char> keep(pts.size(), 0);
     keep.front() = keep.back() = 1;
-    std::vector<std::pair<size_t, size_t>> stack { { 0, pts.size() - 1 } };
+    std::vector<std::pair<size_t, size_t>> stack;
+    stack.reserve(64);
+    stack.emplace_back(0, pts.size() - 1);
     while (!stack.empty()) {
         const auto [a, b] = stack.back();
         stack.pop_back();
         const Vec3d  pa  = pts[a].cast<double>(), pb = pts[b].cast<double>();
         const Vec3d  ab  = pb - pa;
         const double len = ab.squaredNorm();
-        double       worst = 0.;
+        const double ha  = heights[a], hb = heights[b];
+        const double wa  = has_width ? widths[a] : 0., wb = has_width ? widths[b] : 0.;
+        double       worst = 0., worst2 = 0.;
         size_t       worst_idx = a;
         for (size_t i = a + 1; i < b; ++i) {
-            const double t    = len > 0. ? std::clamp((pts[i].cast<double>() - pa).dot(ab) / len, 0., 1.) : 0.;
-            const double dist = (pa + t * ab - pts[i].cast<double>()).norm();
-            const double dh   = std::abs(scale_(this->bead_height[i] - (1. - t) * this->bead_height[a] - t * this->bead_height[b]));
-            const double dw   = this->bead_width.empty() ? 0. :
-                                    std::abs(scale_(this->bead_width[i] - (1. - t) * this->bead_width[a] - t * this->bead_width[b]));
-            const double d    = std::max({ dist, dh, dw });
+            const Vec3d  pi   = pts[i].cast<double>();
+            const double t    = len > 0. ? std::clamp((pi - pa).dot(ab) / len, 0., 1.) : 0.;
+            const double dist2 = (pa + t * ab - pi).squaredNorm();
+            const double dh   = std::abs(scale_(heights[i] - (1. - t) * ha - t * hb));
+            const double dw   = has_width ? std::abs(scale_(widths[i] - (1. - t) * wa - t * wb)) : 0.;
+            double d = dh > dw ? dh : dw;
+            if (dist2 > worst2 && dist2 > d * d)
+                d = std::sqrt(dist2);
             if (d > worst) {
                 worst     = d;
+                worst2    = d * d;
                 worst_idx = i;
             }
         }
@@ -818,15 +828,21 @@ void ExtrusionPathConformal::simplify(double tolerance)
             stack.emplace_back(worst_idx, b);
         }
     }
+    size_t kept = 0;
+    for (char c : keep) kept += size_t(c);
     Points3            new_pts;
     std::vector<float> new_heights;
     std::vector<Vec3f> new_axes;
     std::vector<float> new_widths;
+    new_pts.reserve(kept);
+    new_heights.reserve(kept);
+    if (has_width) new_widths.reserve(kept);
+    if (!this->tool_axis.empty()) new_axes.reserve(kept);
     for (size_t i = 0; i < pts.size(); ++i)
         if (keep[i]) {
             new_pts.emplace_back(pts[i]);
             new_heights.emplace_back(this->bead_height[i]);
-            if (!this->bead_width.empty())
+            if (has_width)
                 new_widths.emplace_back(this->bead_width[i]);
             if (!this->tool_axis.empty())
                 new_axes.emplace_back(this->tool_axis[i]);

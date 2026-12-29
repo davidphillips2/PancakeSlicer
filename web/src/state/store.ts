@@ -12,8 +12,8 @@ import type { Config, ConfigValue, JobStatus, PresetType } from '../api/types';
 import type { ProjectPlate } from '../plater/threemf';
 import { OPTIONS, type OptionMode } from '../options';
 import { undo, undoable } from './history';
-import { selectChanges } from './changes';
 import type { PaintKind, Painting } from '../plater/paint';
+import type { Spot } from '../plater/testPiece';
 import type { EngineWarning } from '../engine-warnings';
 import { NOTICES, noticeText, type NoticeCode, type NoticeKind, type NoticeParams } from '../notice-codes';
 import { type ProjectProfileReferences, type ProfileRecovery } from '../profiles/ownership';
@@ -134,9 +134,9 @@ export interface LibraryTarget { type: PresetType; name?: string; edit?: boolean
   stage?: import('../profiles/project-draft').ProfileSave; at: number }
 
 export interface SlideOutTarget { type: PresetType; key: string; setting?: string; aux?: string; at: number }
-export type MainTab = 'projects' | 'prepare' | 'preview' | 'device' | 'library';
+export type MainTab = 'projects' | 'prepare' | 'preview' | 'device' | 'library' | 'settings';
 export type CalibMenu = 'temperature' | 'max-flowrate' | 'pressure-advance' | 'flow-ratio' | 'retraction' | 'cornering' | 'input-shaping-freq' | 'input-shaping-damp' | 'vfa' | 'nonplanar';
-export type Gizmo = 'none' | 'move' | 'rotate' | 'scale' | 'flatten' | 'cut' | 'slant' | 'measure' | 'layers' | 'brimears' | 'boolean' | 'text' | 'svg' | PaintKind;
+export type Gizmo = 'none' | 'move' | 'rotate' | 'scale' | 'flatten' | 'cut' | 'slant' | 'measure' | 'layers' | 'brimears' | 'loads' | 'boolean' | 'text' | 'svg' | PaintKind;
 
 export interface JobView {
   id?: string;
@@ -152,6 +152,7 @@ export interface JobView {
   colours?: string[];
   warnings?: EngineWarning[];
   calib?: string;
+  calibration?: import('../calibration-result').CalibrationRun;
   calibLog?: string[];
   exported?: string;
 }
@@ -195,6 +196,7 @@ export interface CutConnectorAttribs {
 export interface CutGroove { depth: number; depthTolerance: number; width: number; widthTolerance: number; flapsAngle: number; angle: number; count: number; gap: number }
 
 export interface State {
+  docRevision: number;
   api: Api | null;
   cut: CutPlane | null;
   slant: SlantEdit | null;
@@ -226,15 +228,16 @@ export interface State {
   selected: Selected | null;
   gizmo: Gizmo;
   uniformScale: boolean;
-  contextMenu: { x: number; y: number; object?: number; instance?: number; volume?: number } | null;
+  keepHoles: boolean;
+  contextMenu: { x: number; y: number; object?: number; instance?: number; volume?: number; spot?: Spot & { instance: number } } | null;
   renaming: number | null;
   meshErrors: Record<number, number>;
   clipboard: PlateObject[];
   processVariant: { layerHeight: number } | null;
   projectMaterials: { colours: string[]; matrix: number[] | null; multiplier: number | null; builds?: { object: number; instance: number }[] } | null;
   flushDialog: boolean;
-  appDialog: 'about' | 'preferences' | 'shortcuts' | 'send' | 'setup' | 'plate' | 'clone' | 'simplify' | 'objectTable' | 'createPrinter' | 'mixed' | 'what' | null;
-  calibDialog: CalibMenu | null;
+  appDialog: 'about' | 'shortcuts' | 'send' | 'setup' | 'plate' | 'clone' | 'stack' | 'simplify' | 'objectTable' | 'createPrinter' | 'mixed' | 'what' | null;
+  calibDialog: CalibMenu | `save:${import('../calibration-result').CalibrationTest}` | null;
   printerConnections: PrinterConnections;
   events: LayerEvent[];
   projectPlates: (ProjectPlate & { objects: PlateObject[]; events?: LayerEvent[] })[];
@@ -256,6 +259,7 @@ export interface State {
   slideOut: SlideOutTarget | null;
   device: { printer: string; at: number };
   settingsFocus: { type: PresetType; page: string; key: string; nonce: number } | null;
+  appSettings: { category?: import('../app-settings/open').SettingsCategory; focus?: string; at: number };
   sessionDialog: 'recent' | null;
   orientPrompts: Record<number, OrientPrompt>;
   orientDismissed: number[];
@@ -285,6 +289,7 @@ export interface OrientConfirm {
 
 export const IDLE_JOB: JobView = { state: 'idle', pct: 0, stage: '' };
 let state: State = {
+  docRevision: 0,
   api: null,
   orientPrompts: {},
   orientDismissed: [],
@@ -318,11 +323,13 @@ let state: State = {
   developerMode: false,
   mixedTemperatures: false,
   tab: 'prepare',
+  appSettings: { at: 0 },
   dialog: null,
   objects: [],
   selected: null,
   gizmo: 'none',
   uniformScale: true,
+  keepHoles: false,
   contextMenu: null,
   renaming: null,
   meshErrors: {},
@@ -357,6 +364,12 @@ let state: State = {
   sessionDialog: null,
 };
 
+export const SLICE_INPUTS = ['objects', 'projectPlates', 'plateIndex', 'project', 'projectMaterials', 'projectPresets', 'events', 'wipeTowerPos',
+  'printer', 'process', 'processVariant', 'dirty', 'filamentEdits', 'mixedTemperatures', 'records', 'resolved', 'catalogReads',
+] as const satisfies readonly (keyof State)[];
+const sliceInputsChanged = (a: State, b: State) => SLICE_INPUTS.some((k) => a[k] !== b[k])
+  || !!b.project && !!b.projectMaterials && a.printerConnections !== b.printerConnections;
+
 const listeners = new Set<() => void>();
 export const getState = () => state;
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)) {
@@ -371,8 +384,10 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   }
   if (next.selected !== tools.get().context.selected || next.gizmo !== tools.get().context.gizmo)
     tools.send({ type: 'SYNC', selected: next.selected, gizmo: next.gizmo });
-  if (next.job.plateSignature && !next.job.stale && next.job.plateSignature !== plateSignature(next))
-    next.job = { ...next.job, stale: true };
+  const edited = sliceInputsChanged(state, next), { job } = next;
+  next.docRevision = state.docRevision + Number(edited);
+  const checked = !edited && !state.job.stale && state.job.plateSignature === job.plateSignature;
+  if (job.plateSignature && !job.stale && !checked && job.plateSignature !== plateSignature(next)) next = { ...next, job: { ...job, stale: true } };
   state = next;
   if ((app.get().value === 'empty' && next.objects.length) || (app.get().value === 'ready' && !next.objects.length))
     app.send({ type: 'DOCUMENT', hasObjects: next.objects.length > 0 });
@@ -394,8 +409,6 @@ let nextId = 1;
 export const newId = () => nextId++;
 export const reserveIds = (max: number) => { nextId = Math.max(nextId, max + 1); };
 
-export const DEMO_MODELS = ['Bambu Lab A1 mini', 'Bambu Lab A1', 'Bambu Lab P1S', 'Prusa MINI', 'Prusa MINI IS', 'Prodcan3 5-axis BC table', 'Fairino FR3 cell'];
-export const DEFAULT_PRINTER = 'Bambu Lab A1 mini 0.4 nozzle';
 
 
 export function resolvePreset(s: State, type: PresetType, key: string) { return resolvedProfile(s, type, key); }
@@ -440,12 +453,10 @@ export function selectPrinter(name: string) {
     return { printer: setup.printer, filamentEdits: setup.filamentEdits, profileRecoveries: setup.recoveries,
       ...(context ?? { process: live(preferred) ? preferred! : live(s.process) ? s.process : '', processVariant: null,
         projectPresets: null, profileSnapshots: null, dirty: { machine: {}, process: {} } }),
-      projectProfileContexts: contexts, job: markStale(s.job) };
+      projectProfileContexts: contexts };
   });
   void import('../profiles/printer-setups').then(m=>m.saveSelectionStrip());
 }
-
-const markStale = (job: JobView): JobView => (job.state === 'done' ? { ...job, stale: true } : job);
 
 const EMPTY_EDITS: Config = {};
 export function presetEdits(s: State, type: PresetType, slot = 0): Config {
@@ -459,7 +470,7 @@ export function setOption(type: PresetType, key: string, value: ConfigValue, slo
   if (type === 'process' && key.endsWith('_speed')) void import('../flow/speed-cap-notice').then((m) => m.noteSpeedCap(key, value));
   undoable(settingName(key), () => setState((s) => {
     const edits = { ...presetEdits(s, type, slot), [key]: value };
-    const patch:Partial<State>={...(type==='filament' ? {filamentEdits:{...s.filamentEdits,[slotFilaments(s)[slot]]:edits}} : {dirty:{...s.dirty,[type]:edits}}),job:markStale(s.job)};
+    const patch:Partial<State>={...(type==='filament' ? {filamentEdits:{...s.filamentEdits,[slotFilaments(s)[slot]]:edits}} : {dirty:{...s.dirty,[type]:edits}})};
     return patch;
   }), `${type}:${slot}:${key}`);
 }
@@ -471,26 +482,21 @@ export function setLayerHeight(layerHeight: number) {
     toast('maxes_out_mm_mm', { max: limit.max, diameter: limit.diameter, value: kept ? `: kept ${kept}` : '' });
     return;
   }
-  undoable('Layer height', () => setState((s) => ({ processVariant: { layerHeight }, job: markStale(s.job) })), 'process:layer_height');
+  undoable('Layer height', () => setState({ processVariant: { layerHeight } }), 'process:layer_height');
 }
 
 export function resetOption(type: PresetType, key: string, slot = 0) {
-  if (type === 'process' && key === 'layer_height') { undoable('Layer height', () => setState((s) => ({ processVariant: null, dirty: { ...s.dirty, process: Object.fromEntries(Object.entries(s.dirty.process).filter(([k]) => k !== 'layer_height')) }, job: markStale(s.job) })), 'process:layer_height'); return; }
+  if (type === 'process' && key === 'layer_height') { undoable('Layer height', () => setState((s) => ({ processVariant: null, dirty: { ...s.dirty, process: Object.fromEntries(Object.entries(s.dirty.process).filter(([k]) => k !== 'layer_height')) } })), 'process:layer_height'); return; }
   undoable(`Reset setting "${OPTIONS[key]?.label || key}"`, () => setState((s) => {
     const edits = { ...presetEdits(s, type, slot) };
     delete edits[key];
     return {
       ...(type === 'filament' ? { filamentEdits: { ...s.filamentEdits, [slotFilaments(s)[slot]]: edits } }
         : { dirty: { ...s.dirty, [type]: edits } }),
-      job: markStale(s.job),
     };
   }));
 }
 
-export function hasUnsavedEdits(s: State, type: PresetType, slot: number) {
-  if (!selectChanges(s, type, slot).some((c) => c.scope === 'project' && c.owner.plate === undefined)) return false;
-  return type !== 'filament' || !slotFilaments(s).some((f, i) => i !== slot && f === slotFilaments(s)[slot]);
-}
 
 
 export interface NoticeEntry { id: number; message: string; kind: NoticeKind }
@@ -500,7 +506,7 @@ type NoticeArgs<C extends NoticeCode> = NoticeParams<C> extends undefined ? [par
 export function logNotice<C extends NoticeCode>(code: C, ...[params]: NoticeArgs<C>) {
   recordNotice(noticeText(code, params as NoticeParams<C>), NOTICES[code].kind);
 }
-function recordNotice(message: string, kind: NoticeKind) {
+export function recordNotice(message: string, kind: NoticeKind) {
   setState((s) => ({ noticeLog: [...s.noticeLog.slice(-99), { id: (s.noticeLog.at(-1)?.id ?? 0) + 1, message, kind }] }));
 }
 
@@ -525,7 +531,6 @@ export function setPaint(id: number, kind: PaintKind, paint: Painting | null, na
   undoable(name, () => setState((s) => ({
     objects: s.objects.map((o) => (o.id !== id ? o : volume === undefined ? painted(o)
       : { ...o, volumes: o.volumes?.map((v) => (v.id === volume ? painted(v) : v)) })),
-    job: markStale(s.job),
   })));
 }
 
@@ -540,12 +545,11 @@ export function mapPaint(id: number, kind: PaintKind, name: string, f: (target: 
       };
       return { ...next(o), volumes: o.volumes?.map((v) => (v.type === 'part' ? next(v) : v)) };
     }),
-    job: markStale(s.job),
   })));
 }
 
 export function updateObject(id: number, patch: Partial<PlateObject>, name = editName(patch)) {
-  undoable(name, () => setState((s) => ({ objects: s.objects.map((o) => (o.id === id ? { ...o, ...patch } : o)), job: markStale(s.job) })));
+  undoable(name, () => setState((s) => ({ objects: s.objects.map((o) => (o.id === id ? { ...o, ...patch } : o)) })));
 }
 
 export function updateInstance(objectId: number, instanceId: number, patch: Partial<Instance>, name = editName(patch)) {
@@ -553,7 +557,13 @@ export function updateInstance(objectId: number, instanceId: number, patch: Part
     objects: s.objects.map((o) =>
       o.id === objectId ? { ...o, instances: o.instances.map((i) => (i.id === instanceId ? { ...i, ...patch } : i)) } : o,
     ),
-    job: markStale(s.job),
+  })));
+}
+
+export function updateInstances(name: string, picked: (o: PlateObject, i: Instance) => boolean, patch: (i: Instance) => Partial<Instance>) {
+  undoable(name, () => setState((s) => ({
+    objects: s.objects.map((o) => o.instances.some((i) => picked(o, i))
+      ? { ...o, instances: o.instances.map((i) => (picked(o, i) ? { ...i, ...patch(i) } : i)) } : o),
   })));
 }
 
@@ -565,6 +575,7 @@ export function isSelected(sel: Selected | null, object: number, instance: numbe
   return sel.object === object && (!!sel.allInstances || sel.instance === instance);
 }
 
+export const canScaleTogether = (s: State) => !!s.selected?.all && s.objects.some((o) => !o.project?.placeholder && o.instances.some((i) => isSelected(s.selected, o.id, i.id)));
 export const selectedObjectIds = (s: State) => s.objects.filter((o) => o.instances.some((i) => isSelected(s.selected, o.id, i.id))).map((o) => o.id);
 
 export function selectionOf(s: State, keys: string[]): Selected | null {
@@ -593,21 +604,20 @@ export function removeSelected() {
     const objects = s.objects
       .map((o) => (o.instances.some((i) => isSelected(s.selected, o.id, i.id)) ? { ...o, instances: o.instances.filter((i) => !isSelected(s.selected, o.id, i.id)) } : o))
       .filter((o) => o.instances.length > 0);
-    return { objects, selected: null, job: markStale(s.job) };
+    return { objects, selected: null };
   }));
 }
 
 export function deleteAll() {
   const n = state.objects.length;
-  undoable('Delete all', () => setState((s) => !s.project && s.projectPlates.length ? { objects: [], selected: null, job: markStale(s.job) }
-    : { objects: [], selected: null, project: null, projectPlates: [], plateIndex: 1, wipeTowerPos: {}, projectName: null, projectMaterials: null, projectPresets: null, projectSlotValues: null, projectSlots: null, job: markStale(s.job) }));
+  undoable('Delete all', () => setState((s) => !s.project && s.projectPlates.length ? { objects: [], selected: null }
+    : { objects: [], selected: null, project: null, projectPlates: [], plateIndex: 1, wipeTowerPos: {}, projectName: null, projectMaterials: null, projectPresets: null, projectSlotValues: null, projectSlots: null }));
   if (n) (n === 1 ? toast('deleted_object', undefined, { action: { label: 'Undo', run: undo } }) : toast('deleted_objects', { n }, { action: { label: 'Undo', run: undo } }));
 }
 
 export function setObjectOption(id: number, key: string, value: ConfigValue) {
   undoable(settingName(key), () => setState((s) => ({
     objects: s.objects.map((o) => (o.id === id ? { ...o, settings: { ...o.settings, [key]: value } } : o)),
-    job: markStale(s.job),
   })), `object:${id}:${key}`);
 }
 
@@ -619,15 +629,12 @@ export function removeObjectOptions(id: number, keys: string[]) {
       for (const k of keys) delete settings[k];
       return { ...o, settings };
     }),
-    job: markStale(s.job),
   })));
 }
 
 export function setEvents(events: LayerEvent[], name = 'Edit layer events') {
-  undoable(name, () => setState((s) => ({ events: [...events].sort((a, b) => a.z - b.z), job: markStale(s.job) })));
+  undoable(name, () => setState({ events: [...events].sort((a, b) => a.z - b.z) }));
 }
-
-export { markStale };
 
 export function togglePrintable(objectId: number, instanceId?: number) {
   const o = state.objects.find((o) => o.id === objectId);
@@ -643,7 +650,6 @@ const mapVolumes = (s: State, objectId: number, f: (v: Volume[]) => Volume[]) =>
 export function updateVolume(objectId: number, volumeId: number, patch: Partial<Volume>, name = 'matrix' in patch ? 'Move' : editName(patch)) {
   undoable(name, () => setState((s) => ({
     objects: mapVolumes(s, objectId, (vs) => vs.map((v) => (v.id === volumeId ? { ...v, ...patch } : v))),
-    job: markStale(s.job),
   })));
 }
 
@@ -652,7 +658,7 @@ export function addVolume(objectId: number, volume: Volume, name: string) {
     const o = s.objects.find((ob) => ob.id === objectId);
     if (!o) return {};
     const volumes = sortVolumes([...(o.volumes ?? []), volume]);
-    return { objects: mapVolumes(s, objectId, () => volumes), selected: { object: objectId, instance: o.instances[0].id, volume: volume.id }, job: markStale(s.job) };
+    return { objects: mapVolumes(s, objectId, () => volumes), selected: { object: objectId, instance: o.instances[0].id, volume: volume.id } };
   }));
 }
 
@@ -661,7 +667,6 @@ const sortVolumes = (vs: Volume[]) => vs.sort((a, b) => VOLUME_ORDER.indexOf(a.t
 export function changeVolumeType(objectId: number, volumeId: number, type: VolumeType) {
   undoable('Change part type', () => setState((s) => ({
     objects: mapVolumes(s, objectId, (vs) => sortVolumes(vs.map((v) => (v.id === volumeId ? { ...v, type, extruder: type === 'part' || type === 'modifier' ? v.extruder : 0 } : v)))),
-    job: markStale(s.job),
   })));
 }
 export const VOLUME_ORDER: VolumeType[] = ['part', 'negative', 'modifier', 'support_blocker', 'support_enforcer', 'seam'];
@@ -670,14 +675,12 @@ export function deleteVolume(objectId: number, volumeId: number) {
   undoable('Delete part', () => setState((s) => ({
     objects: mapVolumes(s, objectId, (vs) => vs.filter((v) => v.id !== volumeId)),
     selected: s.selected?.volume === volumeId ? { object: objectId, instance: s.selected.instance, allInstances: true } : s.selected,
-    job: markStale(s.job),
   })));
 }
 
 export function setVolumeOption(objectId: number, volumeId: number, key: string, value: ConfigValue) {
   undoable(settingName(key), () => setState((s) => ({
     objects: mapVolumes(s, objectId, (vs) => vs.map((v) => (v.id === volumeId ? { ...v, settings: { ...v.settings, [key]: value } } : v))),
-    job: markStale(s.job),
   })), `volume:${volumeId}:${key}`);
 }
 
@@ -689,10 +692,9 @@ export function removeVolumeOptions(objectId: number, volumeId: number, keys: st
       for (const k of keys) delete settings[k];
       return { ...v, settings };
     })),
-    job: markStale(s.job),
   })));
 }
 
 observePreference('orca.settings_detail', () => { const mode = preferenceText('orca.settings_detail'); setState({uiMode: mode === 'advanced' || mode === 'develop' ? mode : 'simple'}); });
 observePreference('orca.developer_mode', () => setState({developerMode: preferenceText('orca.developer_mode') === '1'}));
-observePreference('orca.enable_high_low_temp_mixed_printing', () => { const next = preferenceText('orca.enable_high_low_temp_mixed_printing') === '1'; if (next !== getState().mixedTemperatures) setState(s=>({mixedTemperatures:next,job:markStale(s.job)})); });
+observePreference('orca.enable_high_low_temp_mixed_printing', () => { const next = preferenceText('orca.enable_high_low_temp_mixed_printing') === '1'; if (next !== getState().mixedTemperatures) setState({mixedTemperatures:next}); });

@@ -77,7 +77,6 @@ export const headInfo = (id: string): HeadInfo | undefined => getState().heads?.
 export const headLabel = (id: string) =>
   id ? `${id} ${headInfo(id)?.calibrated ? '(calibrated)' : '(uncalibrated)'}` : '(none: generic conservative head)';
 
-export const headShortName = (h: HeadInfo) => h.name.replace(/\s*\(.*$/, '') || h.id;
 
 export function maxSlope(head: Head, phi: number, gap: number): number {
   const u = [Math.cos(phi), Math.sin(phi)];
@@ -103,4 +102,3 @@ export function maxSlope(head: Head, phi: number, gap: number): number {
 export const slopeMap = (head: Head, n: number, gap: number) =>
   Array.from({ length: n }, (_, i) => maxSlope(head, (2 * Math.PI * i) / n, gap));
 
-export const slopeLimit = (head: Head, gap: number) => (Math.min(...slopeMap(head, 360, gap)) * 180) / Math.PI;

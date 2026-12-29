@@ -5,6 +5,7 @@
 	"from": "system",
 	"setting_id": "xtu7540jmpjIWUjN",
 	"instantiation": "true",
+	"nonplanar_head": "qidi-q2",
 	"printer_model": "Qidi Q2",
 	"printer_variant": "0.2",
 	"default_filament_profile": [

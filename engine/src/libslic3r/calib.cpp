@@ -25,6 +25,8 @@
 
 namespace Slic3r {
 
+CalibPressureAdvance::CalibPressureAdvance(const FullPrintConfig &config) { m_config.apply(config); }
+
 float CalibPressureAdvance::find_optimal_PA_speed(const DynamicPrintConfig &config, double line_width, double layer_height, int extruder_id, int filament_idx)
 {
     const double general_suggested_min_speed   = 100.0;
@@ -580,7 +582,7 @@ void CalibPressureAdvanceLine::delta_modify_start(double &startx, double &starty
 
 CalibPressureAdvancePattern::CalibPressureAdvancePattern(
     const Calib_Params &params, const DynamicPrintConfig &config, bool is_bbl_machine, const ModelObject &object, const Vec3d &origin)
-    : m_params(params),CalibPressureAdvance(config)
+    : CalibPressureAdvance(config), m_params(params), m_writer(std::make_shared<GCodeWriter>())
 {
     this->m_draw_digit_mode = DrawDigitMode::Bottom_To_Top;
 

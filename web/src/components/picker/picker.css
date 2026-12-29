@@ -18,15 +18,16 @@
 :where(.orca-parity) .pk-rail-title { flex: 1; min-width: 0; }
 :where(.orca-parity) .pk-count { flex: none; color: var(--ink-3); font: var(--t-small); font-variant-numeric: tabular-nums; }
 :where(.orca-parity) .pk-rail > button.active .pk-count { color: inherit; }
-:where(.orca-parity) .pk-rail > button.active { background: var(--selected); color: var(--selected-foreground); font-weight: 600; }
+:where(.orca-parity) .pk-rail > button.active { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 :where(.orca-parity) .pk-rail button:focus-visible, :where(.orca-parity) .pk-option:focus-visible, :where(.orca-parity) .pk-star:focus-visible { outline-offset: -1px; }
 :where(.orca-parity) .pk-list { display: grid; align-content: start; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--s-4); }
 :where(.orca-parity) .pk-tab { grid-area: 1 / 1; min-width: 0; }
 :where(.orca-parity) .pk-tab[data-off] { visibility: hidden; height: 0; overflow: hidden; }
 :where(.orca-parity) .pk-row { display: flex; align-items: stretch; min-height: 28px; border-radius: 3px; }
-:where(.orca-parity) .pk-row:has(> .pk-option[aria-selected=true]) { background: var(--selected); }
+:where(.orca-parity) .pk-row:has(> .pk-option[aria-selected=true]) { background: var(--accent); }
 :where(.orca-parity) .pk-row.is-active { background: var(--overlay); }
-:where(.orca-parity) .pk-row.is-active:has(> .pk-option[aria-selected=true]) { background: color-mix(in srgb, #fff 10%, var(--selected)); }
+:where(.orca-parity) .pk-row.is-active:has(> .pk-option[aria-selected=true]) { background: var(--accent); }
+:where(.orca-parity) .pk-row:has(> .pk-option[aria-selected=true]) :is(.pk-option, .pk-sub, .pk-head, .pk-tail, .pk-meta, .pk-status, .pk-star) { color: var(--on-accent); }
 :where(.orca-parity) .pk-row.is-active .pk-star { color: var(--text); }
 :where(.orca-parity) .pk-row[data-child] > .pk-option { padding-left: calc(var(--s-3) + var(--s-5)); }
 :where(.orca-parity) .pk-option { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 28px; padding: 4px 8px; border: 0; border-radius: 3px; background: transparent; color: var(--text); text-align: left; font: inherit; cursor: pointer; }

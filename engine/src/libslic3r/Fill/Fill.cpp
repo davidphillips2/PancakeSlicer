@@ -1,3 +1,4 @@
+#include <limits>
 #include <optional>
 #include <algorithm>
 #include <assert.h>
@@ -17,15 +18,21 @@
 #include <utility>
 
 #include "../ClipperUtils.hpp"
+#include "../FlexFill.hpp"
+#include "../WallStrips.hpp"
+#include "libslic3r/SVG.hpp"
 #include "../Geometry.hpp"
 #include "../Layer.hpp"
 #include "../Print.hpp"
+#include "../Nonplanar/ConformalShells.hpp"
 #include "../Nonplanar/CurvedTopsSurface.hpp"
 #include "../Nonplanar/Repair.hpp"
+#include "../Nonplanar/Wave.hpp"
 #include "../PrintConfig.hpp"
 #include "../Surface.hpp"
 
 #include "AABBTreeLines.hpp"
+#include "VerticalScan.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/BoundingBox.hpp"
@@ -33,12 +40,19 @@
 #include "Fill.hpp"
 #include "libslic3r/Fill/FillBase.hpp"
 #include "FillAdaptive.hpp"
+#include "FillAdaptiveTriangles.hpp"
 #include "FillRectilinear.hpp"
 #include "FillLightning.hpp"
+#include "FillStaggered.hpp"
 #include "FillConcentricInternal.hpp"
 #include "FillTpmsD.hpp"
 #include "FillTpmsFK.hpp"
 #include "FillConcentric.hpp"
+#include "../BridgeEnds.hpp"
+#include "../HoleWashers.hpp"
+#include "../SolidTeeth.hpp"
+#include "../BandLines.hpp"
+#include "../LineDirections.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Line.hpp"
@@ -297,6 +311,7 @@ struct SurfaceFillParams
 	float 			nonplanar_shell_offset = -1.f;
 
     TpmsAdaptiveMode     tpms_adaptive          = TpmsAdaptiveMode::Disabled;
+    bool                 flex                   = false;
     float                tpms_interior_density  = 0.f;
     TpmsAdaptiveGradient tpms_adaptive_gradient = TpmsAdaptiveGradient::Linear;
 
@@ -341,6 +356,7 @@ struct SurfaceFillParams
         RETURN_COMPARE_NON_EQUAL(infill_overhang_angle);
 		RETURN_COMPARE_NON_EQUAL(gyroid_optimized);
 		RETURN_COMPARE_NON_EQUAL(tpms_adaptive);
+		RETURN_COMPARE_NON_EQUAL(flex);
 		RETURN_COMPARE_NON_EQUAL(tpms_interior_density);
 		RETURN_COMPARE_NON_EQUAL(tpms_adaptive_gradient);
         RETURN_COMPARE_NON_EQUAL(smooth_factor);
@@ -382,6 +398,7 @@ struct SurfaceFillParams
                 this->nonplanar_surface_id == rhs.nonplanar_surface_id &&
                 this->nonplanar_shell_offset == rhs.nonplanar_shell_offset        &&
                 this->tpms_adaptive           == rhs.tpms_adaptive           &&
+                this->flex                    == rhs.flex                    &&
                 this->tpms_interior_density   == rhs.tpms_interior_density   &&
                 this->tpms_adaptive_gradient  == rhs.tpms_adaptive_gradient  &&
                 this->smooth_factor           == rhs.smooth_factor           &&
@@ -552,6 +569,7 @@ static std::vector<Lines> filter_vibrating_extrusions(const std::vector<Lines> &
     }
 
     const auto MAX_LINE_LENGTH_TO_FILTER = _MAX_LINE_LENGTH_TO_FILTER();
+    size_t     touched_sections_end      = 0;
     for (size_t initial_line_section_idx = 0; initial_line_section_idx < line_nodes_sections.size(); ++initial_line_section_idx) {
         for (LineNode &initial_line : line_nodes_sections[initial_line_section_idx]) {
             if (initial_line.is_removed || initial_line.line.length() >= MAX_LINE_LENGTH_TO_FILTER)
@@ -564,6 +582,16 @@ static std::vector<Lines> filter_vibrating_extrusions(const std::vector<Lines> &
         }
 
         for (size_t propagation_line_section_idx = initial_line_section_idx; propagation_line_section_idx < line_nodes_sections.size(); ++propagation_line_section_idx) {
+            const LineNodes &propagation_section = line_nodes_sections[propagation_line_section_idx];
+            if (std::none_of(propagation_section.begin(), propagation_section.end(), [](const LineNode &node) { return !node.is_removed && node.state.initialized; })) {
+                for (size_t section_idx = propagation_line_section_idx + 1; section_idx < touched_sections_end; ++section_idx)
+                    for (LineNode &node : line_nodes_sections[section_idx])
+                        node.state.reset();
+                touched_sections_end = std::min(touched_sections_end, propagation_line_section_idx + 1);
+                break;
+            }
+
+            touched_sections_end = std::max(touched_sections_end, std::min(propagation_line_section_idx + 2, line_nodes_sections.size()));
             if (propagation_line_section_idx + 1 < line_nodes_sections.size()) {
                 for (LineNode &propagation_line : line_nodes_sections[propagation_line_section_idx + 1]) {
                     propagation_line.state.reset();
@@ -676,11 +704,14 @@ void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &n
         polygons_rotate(filled_area, aligning_angle);
         BoundingBox bb = get_extents(filled_area);
 
+        if (std::min(bb.size().x(), bb.size().y()) < 4 * scaled_spacing - SCALED_EPSILON)
+            continue;
+
         Polygons inner_area = intersection(filled_area, opening(filled_area, 2 * scaled_spacing, 3 * scaled_spacing));
 
         inner_area = shrink(inner_area, scaled_spacing * 0.5 - scaled<double>(fill.params.overlap));
-
-        AABBTreeLines::LinesDistancer<Line> area_walls{to_lines(inner_area)};
+        if (inner_area.empty())
+            continue;
 
         const size_t  n_vlines = (bb.max.x() - bb.min.x() + scaled_spacing - 1) / scaled_spacing;
         const coord_t y_min    = bb.min.y();
@@ -699,19 +730,13 @@ void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &n
         }
 
         std::vector<Lines> polygon_sections(n_vlines);
+        VerticalScan       area_walls(to_lines(inner_area), vertical_lines);
 
         for (size_t i = 0; i < n_vlines; i++) {
-            const auto intersections = area_walls.intersections_with_line<true>(vertical_lines[i]);
-
-            for (int intersection_idx = 0; intersection_idx < int(intersections.size()) - 1; intersection_idx++) {
-                const auto &a = intersections[intersection_idx];
-                const auto &b = intersections[intersection_idx + 1];
-                if (area_walls.outside((a.first + b.first) / 2) < 0) {
-                    if (std::abs(a.first.y() - b.first.y()) > scaled_spacing) {
-                        polygon_sections[i].emplace_back(a.first, b.first);
-                    }
-                }
-            }
+            const std::vector<char> inside = area_walls.inside_after(i, scaled_spacing);
+            for (size_t hit = 0; hit < inside.size(); ++hit)
+                if (inside[hit])
+                    polygon_sections[i].emplace_back(area_walls.point(i, hit), area_walls.point(i, hit + 1));
         }
 
         polygon_sections = filter_vibrating_extrusions(polygon_sections);
@@ -806,14 +831,34 @@ void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &n
     ExPolygons normal_fill_areas_ex = union_safety_offset_ex(normal_fill_areas);
     ExPolygons narrow_fill_areas    = diff_ex(fill.expolygons, normal_fill_areas_ex);
 
+    auto outline_bbox = [](const ExPolygon &expolygon) {
+        BoundingBox out = get_extents(expolygon.contour);
+        out.merge(get_extents(expolygon.holes));
+        return out;
+    };
+    std::vector<BoundingBox> normal_fill_bboxes;
+    normal_fill_bboxes.reserve(normal_fill_areas_ex.size());
+    for (const ExPolygon &expolygon : normal_fill_areas_ex)
+        normal_fill_bboxes.emplace_back(outline_bbox(expolygon));
+
     for (auto iter = narrow_fill_areas.begin(); iter != narrow_fill_areas.end();) {
+        const BoundingBox reach = get_extents(iter->contour).inflated(scaled_spacing);
+        if (std::none_of(normal_fill_bboxes.begin(), normal_fill_bboxes.end(), [&reach](const BoundingBox &bbox) { return bbox.overlap(reach); })) {
+            iter++;
+            continue;
+        }
         auto shrinked_expoly = offset_ex(*iter, -scaled_spacing * 0.5);
         if (shrinked_expoly.empty()) {
             auto     expanede_exploy          = offset_ex(*iter, scaled_spacing * 0.3);
-            Polygons normal_fill_area_clipped = ClipperUtils::clip_clipper_polygons_with_subject_bbox(normal_fill_areas_ex, get_extents(expanede_exploy));
+            Polygons normal_fill_area_clipped;
+            const BoundingBox expanded_bbox = get_extents(expanede_exploy);
+            for (size_t i = 0; i < normal_fill_areas_ex.size(); ++i)
+                if (normal_fill_bboxes[i].overlap(expanded_bbox))
+                    append(normal_fill_area_clipped, ClipperUtils::clip_clipper_polygons_with_subject_bbox(normal_fill_areas_ex[i], expanded_bbox));
             auto     touch_check              = intersection_ex(normal_fill_area_clipped, expanede_exploy);
             if (!touch_check.empty()) {
                 normal_fill_areas_ex.emplace_back(*iter);
+                normal_fill_bboxes.emplace_back(outline_bbox(*iter));
                 iter = narrow_fill_areas.erase(iter);
                 continue;
             }
@@ -839,6 +884,22 @@ void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &n
         svg.Close();
     }
 #endif
+}
+
+static std::optional<double> staggered_ceiling(const PrintObject &object, const PrintRegionConfig &region)
+{
+    const PrintConfig  &print = object.print()->config();
+    const NonplanarMode mode  = object.config().nonplanar_mode.value;
+    if ((mode != NonplanarMode::Off && !curved_tops_mode(mode)) || Nonplanar::wave_enabled(object) || region.zaa_enabled.value ||
+        print.spiral_mode.value || print.belt_printer.value || object.print()->extruders().size() > 1)
+        return std::nullopt;
+    constexpr double clear   = 1.;
+    double           ceiling = std::numeric_limits<double>::max();
+    for (const Nonplanar::ConformalPatch &patch : object.conformal().patches)
+        ceiling = std::min(ceiling, patch.z_min - clear);
+    for (const NonplanarSurface &surface : object.nonplanar_surfaces())
+        ceiling = std::min(ceiling, double(surface.stats.min.z) - clear);
+    return ceiling;
 }
 
 static std::optional<double> auto_top_angle(const LayerRegion &layerm, int surface_id, std::optional<double> level)
@@ -882,6 +943,117 @@ static std::optional<double> level_shell_angle(const LayerRegion &layerm, int su
         return 0.5 * std::atan2(s, c) + 0.5 * M_PI;
     }
     return std::nullopt;
+}
+
+static bool runs_along_top_above(const Layer &layer, const Surface &surface, const PrintRegionConfig &config)
+{
+    const double direction = config.top_layer_direction.value >= 0. ? config.top_layer_direction.value :
+                             shows_colours_by_lines(*layer.object()) && layer.regions().size() > 1 ? config.solid_infill_direction.value : -1.;
+    if (surface.surface_type != stInternalSolid || layer.upper_layer == nullptr || direction < 0. || !config.solid_infill_rotate_template.value.empty())
+        return false;
+    const bool   alternate = config.internal_solid_infill_pattern.value != ipAlignedRectilinear &&
+                             !((config.zaa_enabled || layer.object()->curved_fallback_zaa()) && config.zaa_dont_alternate_fill_direction);
+    const double turn      = direction - config.solid_infill_direction.value - (alternate && layer.id() / std::max<int>(1, surface.thickness_layers) % 2 ? 90. : 0.);
+    if (std::abs(std::cos(Geometry::deg2rad(turn))) < 0.72)
+        return false;
+    const BoundingBox box = get_extents(surface.expolygon);
+    ExPolygons        tops;
+    for (const LayerRegion *above : layer.upper_layer->regions())
+        for (const Surface &top : above->fill_surfaces.surfaces)
+            if (top.surface_type == stTop && box.overlap(get_extents(top.expolygon)))
+                tops.emplace_back(top.expolygon);
+    return !tops.empty() && area(intersection_ex(ExPolygons{ surface.expolygon }, tops)) > 0.5 * surface.expolygon.area();
+}
+
+static bool mirrored_in_thin_plate(const Layer &layer, const Surface &surface, const PrintRegionConfig &config)
+{
+    const Layer *lowest = &layer;
+    while (lowest->lower_layer != nullptr && !lowest->lower_layer->lslices.empty() && layer.print_z - lowest->bottom_z() < 3.)
+        lowest = lowest->lower_layer;
+    if (lowest->lower_layer != nullptr && !lowest->lower_layer->lslices.empty())
+        return false;
+    const Layer &first   = *lowest;
+    const double z_limit = first.bottom_z() + 3. + EPSILON;
+    const auto   along   = [&config](double direction) {
+        return direction < 0. || std::abs(std::cos(Geometry::deg2rad(direction - config.solid_infill_direction.value))) > 0.72;
+    };
+    if (surface.thickness_layers > 1 || layer.print_z > z_limit || !config.solid_infill_rotate_template.value.empty() || !along(config.top_layer_direction.value) || !along(config.bottom_layer_direction.value) ||
+        ((config.zaa_enabled || layer.object()->curved_fallback_zaa()) && config.zaa_dont_alternate_fill_direction))
+        return false;
+    if (first.id() % 2 != 0 && (config.top_layer_direction.value >= 0. || config.bottom_layer_direction.value >= 0.))
+        return false;
+    const BoundingBox box     = get_extents(surface.expolygon).inflated(SCALED_EPSILON);
+    const auto        covered = [&surface, &box](const Layer &other) {
+        return area(intersection_ex(ExPolygons{ surface.expolygon }, outlines_near(other, box))) > 0.5 * surface.expolygon.area();
+    };
+    const Layer *top   = &layer;
+    const size_t index = layer.id() - first.id();
+    if (index == 0)
+        return false;
+    while (top->upper_layer != nullptr && covered(*top->upper_layer)) {
+        top = top->upper_layer;
+        if (top->print_z > z_limit || top->id() - first.id() + 1 > 2 * index)
+            return false;
+    }
+    const size_t count = top->id() - first.id() + 1;
+    if (count % 2 != 0 || count == 2 || 2 * index < count || !covered(first))
+        return false;
+    ExPolygons sparse;
+    for (const LayerRegion *partner : layer.object()->get_layer(int(first.id() - layer.object()->layers().front()->id() + count - 1 - index))->regions())
+        for (const Surface &hollow : partner->fill_surfaces.surfaces)
+            if (hollow.surface_type == stInternal && box.overlap(get_extents(hollow.expolygon)))
+                sparse.emplace_back(hollow.expolygon);
+    return area(intersection_ex(ExPolygons{ surface.expolygon }, sparse)) < 0.5 * surface.expolygon.area();
+}
+
+static void turn_lines_by_colour(const Layer &layer, std::vector<SurfaceFill> &surface_fills)
+{
+	if (!shows_colours_by_lines(*layer.object()) || layer.regions().size() < 2)
+		return;
+	std::vector<TurnedLines> under_tops;
+	if (layer.upper_layer) {
+		ExPolygons tops;
+		for (const LayerRegion *layerm : layer.upper_layer->regions())
+			append(tops, to_expolygons(layerm->fill_surfaces.filter_by_type(stTop)));
+		for (const TurnedLines &lines : layer.upper_layer->turned_lines)
+			under_tops.push_back({ lines.angle, intersection_ex(lines.area, tops) });
+	}
+
+	const size_t plain_fills = surface_fills.size();
+	for (size_t i = 0; i < plain_fills; ++i) {
+		const Surface            surface = surface_fills[i].surface;
+		std::vector<TurnedLines> turned;
+		if (surface.is_nonplanar()) {
+			for (const NonplanarSurface &curved : layer.regions()[surface_fills[i].region_id]->nonplanar_surfaces())
+				if (curved.stable_id == surface.source_surface_id) {
+					turned = turned_lines(layer, curved);
+					break;
+				}
+		} else if (surface.surface_type == stTop || surface.surface_type == stBottom) {
+			turned = layer.turned_lines;
+			surface_fills[i].params.fixed_angle = true;
+		} else if (surface.surface_type == stInternalSolid && surface_fills[i].params.pattern != ipConcentricInternal)
+			turned = under_tops;
+		if (turned.empty())
+			continue;
+		const bool               edged = surface.surface_type == stTop || surface.surface_type == stBottom;
+		const float              line  = float(scale_(surface_fills[i].params.spacing));
+		std::vector<TurnedLines> split = split_by_direction(turned, std::move(surface_fills[i].expolygons), edged ? line : 2.f * line);
+		surface_fills[i].expolygons = std::move(split.front().area);
+		for (size_t k = 1; k < split.size(); ++k) {
+			SurfaceFill fill   = surface_fills[i];
+			ExPolygons  inside = edged ? offset2_ex(split[k].area, -1.85f * line, 0.75f * line) : offset_ex(split[k].area, 0.15f * line);
+			if (edged) {
+				fill.expolygons     = diff_ex(split[k].area, inside);
+				fill.params.pattern = ipConcentric;
+				surface_fills.push_back(fill);
+			}
+			fill.expolygons     = std::move(inside);
+			fill.params.pattern = surface_fills[i].params.pattern;
+			fill.params.angle  += split[k].angle;
+			surface_fills.push_back(std::move(fill));
+		}
+	}
 }
 
 std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_param)
@@ -1038,6 +1210,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 params.tpms_interior_density  = tpms_adaptive ? std::max(1.f, float(region_config.tpms_interior_density)) : 0.f;
                 params.tpms_adaptive_gradient = tpms_adaptive ? region_config.tpms_adaptive_gradient.value : TpmsAdaptiveGradient::Linear;
 
+                params.flex             = params.extrusion_role == erInternalInfill && layer.object()->flex_field(region_id) != nullptr;
                 params.gyroid_optimized = (params.pattern == ipGyroid) && region_config.gyroid_optimized && !tpms_adaptive;
 
                 if (params.extrusion_role == erInternalInfill) {
@@ -1057,6 +1230,8 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.angle = calculate_infill_rotation_angle(layer.object(), layer.id(), region_config.solid_infill_direction.value,
                                                                        region_config.solid_infill_rotate_template.value);
                         params.fixed_angle = !region_config.solid_infill_rotate_template.value.empty();
+                        if (runs_along_top_above(layer, surface, region_config) || (!is_bridge && params.pattern != ipAlignedRectilinear && mirrored_in_thin_plate(layer, surface, region_config)))
+                            params.angle += float(M_PI / 2.);
                     }
                 }
                 params.bridge_angle = float(surface.bridge_angle);
@@ -1255,10 +1430,73 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 		}
     }
 
+	auto fill_with_rings = [&surface_fills, &params](size_t i, ExPolygons &&rings) {
+		params = surface_fills[i].params;
+		params.pattern = ipConcentricInternal;
+		surface_fills.emplace_back(params);
+		surface_fills.back().region_id = surface_fills[i].region_id;
+		surface_fills.back().surface.surface_type = stInternalSolid;
+		surface_fills.back().surface.thickness = surface_fills[i].surface.thickness;
+		surface_fills.back().region_id_group       = surface_fills[i].region_id_group;
+		surface_fills.back().no_overlap_expolygons = surface_fills[i].no_overlap_expolygons;
+		surface_fills.back().expolygons = std::move(rings);
+	};
+
+	const auto follows_bands = [&layer](const SurfaceFill &fill) {
+		return fill.region_id < layer.regions().size() && layer.regions()[fill.region_id]->region().config().lines_follow_bands.value;
+	};
+	if (std::any_of(surface_fills.begin(), surface_fills.end(), follows_bands)) {
+		const ExPolygons bands = bands_of(layer);
+		for (size_t i = 0, plain = surface_fills.size(); !bands.empty() && i < plain; ++i) {
+			const Surface &surface = surface_fills[i].surface;
+			if (!follows_bands(surface_fills[i]) || !surface.is_solid() || surface.is_bridge() || surface.is_nonplanar())
+				continue;
+			ExPolygons along, others;
+			for (ExPolygon &expolygon : surface_fills[i].expolygons)
+				(intersection_ex(ExPolygons{ expolygon }, bands).empty() ? others : along).emplace_back(std::move(expolygon));
+			surface_fills[i].expolygons = std::move(others);
+			if (along.empty())
+				continue;
+			params         = surface_fills[i].params;
+			params.pattern = surface.surface_type == stInternalSolid ? ipConcentricInternal : ipConcentric;
+			surface_fills.emplace_back(params);
+			surface_fills.back().region_id             = surface_fills[i].region_id;
+			surface_fills.back().surface               = surface_fills[i].surface;
+			surface_fills.back().region_id_group       = surface_fills[i].region_id_group;
+			surface_fills.back().no_overlap_expolygons = surface_fills[i].no_overlap_expolygons;
+			surface_fills.back().expolygons            = std::move(along);
+		}
+	}
+
+	const size_t plain_fills = surface_fills.size();
+	std::optional<Polygons> around_holes, around_teeth;
+	for (size_t i = 0; i < plain_fills; i++) {
+		const PrintRegionConfig &config = layer.regions()[surface_fills[i].region_id]->region().config();
+		if (surface_fills[i].surface.surface_type != stInternalSolid || !(config.reinforce_holes.value || config.reinforce_teeth.value))
+			continue;
+		Polygons washers;
+		if (config.reinforce_holes.value) {
+			if (!around_holes)
+				around_holes = offset(washers_around_holes(layer), float(scale_(0.01)));
+			washers = *around_holes;
+		}
+		if (config.reinforce_teeth.value) {
+			if (!around_teeth)
+				around_teeth = offset(narrow_teeth(layer), float(scale_(1.51)));
+			append(washers, *around_teeth);
+		}
+		ExPolygons     rings, others;
+		for (ExPolygon &expolygon : surface_fills[i].expolygons)
+			(diff_ex(ExPolygons{ expolygon }, washers).empty() ? rings : others).emplace_back(std::move(expolygon));
+		surface_fills[i].expolygons = std::move(others);
+		if (!rings.empty())
+			fill_with_rings(i, std::move(rings));
+	}
+
 	if (layer.object()->config().detect_narrow_internal_solid_infill) {
 		size_t surface_fills_size = surface_fills.size();
 		for (size_t i = 0; i < surface_fills_size; i++) {
-			if (surface_fills[i].surface.surface_type != stInternalSolid)
+			if (surface_fills[i].surface.surface_type != stInternalSolid || surface_fills[i].params.pattern == ipConcentricInternal)
 				continue;
 
 			ExPolygons normal_infill;
@@ -1271,19 +1509,13 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 				surface_fills[i].params.pattern = ipConcentricInternal;
 			}
 			else {
-				params = surface_fills[i].params;
-				params.pattern = ipConcentricInternal;
-				surface_fills.emplace_back(params);
-				surface_fills.back().region_id = surface_fills[i].region_id;
-				surface_fills.back().surface.surface_type = stInternalSolid;
-				surface_fills.back().surface.thickness = surface_fills[i].surface.thickness;
-                surface_fills.back().region_id_group       = surface_fills[i].region_id_group;
-                surface_fills.back().no_overlap_expolygons = surface_fills[i].no_overlap_expolygons;
-			    surface_fills.back().expolygons = std::move(narrow_infill);
+				fill_with_rings(i, std::move(narrow_infill));
                 surface_fills[i].expolygons = std::move(normal_infill);
 			}
 		}
 	}
+
+	turn_lines_by_colour(layer, surface_fills);
 
 	return surface_fills;
 }
@@ -1301,7 +1533,7 @@ static int infill_body(const Layer &layer, const SurfaceFill &fill, const ExPoly
         for (size_t i = 0; i < layer.lslices.size() && i < layer.lslices_separated_component_ids.size(); ++i) {
             if (! layer.lslices_bboxes[i].overlap(box))
                 continue;
-            const double overlap = area(intersection_ex(layer.lslices[i], expoly));
+            const double overlap = area(intersection(layer.lslices[i], expoly));
             if (overlap > best_overlap) {
                 best_overlap = overlap;
                 body         = int(layer.lslices_separated_component_ids[i]);
@@ -1332,16 +1564,111 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 }
 #endif
 
+static float fast_grid_direction(const Layer &layer, double turn_height)
+{
+    const int turn = int(std::floor(layer.print_z / turn_height));
+    const int line = layer.id() % 2 == 1 ? turn / 2 * 2 + 1 : (turn + 1) / 2 * 2;
+    return float(line % 3 * M_PI / 3.);
+}
+
+static void split_fast_grid(const Layer &layer, std::vector<SurfaceFill> &fills)
+{
+    const size_t plain_fills = fills.size();
+    for (size_t i = 0; i < plain_fills; ++ i) {
+        if (fills[i].params.pattern != ipFastGrid || fills[i].expolygons.empty())
+            continue;
+        const LayerRegion       &layerm = *layer.regions()[fills[i].region_id];
+        const PrintRegionConfig &config = layerm.region().config();
+        const SurfaceFill        plain  = fills[i];
+        const double nozzle  = plain.params.flow.nozzle_diameter();
+        const double limit   = config.infill_combination_max_layer_height.get_abs_value(nozzle);
+        const double tallest = (limit > 0. ? std::min(limit, nozzle) : nozzle) + EPSILON;
+        const double usual   = layer.object()->config().layer_height.value;
+        const double line    = layerm.region().flow(*layer.object(), frInfill, 2. * usual < tallest ? 2. * usual : usual, false).spacing();
+        const double pitch   = 200. * line / plain.params.density;
+        const double turn    = std::max(4. * usual, 0.8 * pitch);
+        auto pairs_with = [&](const Layer *other) {
+            return other != nullptr && layer.lower_layer != nullptr && other->lower_layer != nullptr && ! config.z_rivets.value && other->height + layer.height < tallest;
+        };
+        auto not_shared_with = [&](const Layer *other) {
+            if (! pairs_with(other))
+                return plain.expolygons;
+            ExPolygons sparse;
+            for (const LayerRegion *region : other->regions()) {
+                const PrintRegionConfig &same = region->region().config();
+                if (same.sparse_infill_pattern.value != config.sparse_infill_pattern.value || same.sparse_infill_density.value != config.sparse_infill_density.value ||
+                    same.infill_direction.value != config.infill_direction.value || same.sparse_infill_line_width != config.sparse_infill_line_width ||
+                    same.sparse_infill_rotate_template.value != config.sparse_infill_rotate_template.value || same.fill_multiline.value != config.fill_multiline.value ||
+                    same.z_rivets.value != config.z_rivets.value)
+                    continue;
+                for (const Surface &surface : region->fill_surfaces.surfaces)
+                    if (surface.surface_type == stInternal)
+                        sparse.emplace_back(surface.expolygon);
+            }
+            return opening_ex(diff_ex(plain.expolygons, sparse), float(plain.params.flow.scaled_width()));
+        };
+        auto add = [&](ExPolygons &&expolygons, float direction, const Flow &flow) {
+            if (expolygons.empty())
+                return;
+            fills.emplace_back(plain);
+            fills.back().params.angle   += direction;
+            fills.back().params.density  = float(100. * plain.params.spacing / pitch);
+            fills.back().params.flow     = flow;
+            fills.back().expolygons      = std::move(expolygons);
+        };
+        const ExPolygons first = not_shared_with(layer.lower_layer);
+        const ExPolygons last  = not_shared_with(layer.upper_layer);
+        const float      own   = fast_grid_direction(layer, turn);
+        const float      other = layer.lower_layer != nullptr ? fast_grid_direction(*layer.lower_layer, turn) : own + float(M_PI / 3.);
+        if (pairs_with(layer.lower_layer))
+            add(diff_ex(plain.expolygons, first), own, layerm.flow(frInfill, layer.height + layer.lower_layer->height));
+        add(ExPolygons(first), own, plain.params.flow);
+        add(ExPolygons(last), other, plain.params.flow);
+        fills[i].expolygons.clear();
+    }
+}
+
+static void lay_thin_wall_joins(ExtrusionEntityCollection &fill, double direction, const Flow &thin)
+{
+    const Vec2d along(std::cos(direction), std::sin(direction));
+    for (ExtrusionEntity *&entity : fill.entities) {
+        const auto *path = dynamic_cast<const ExtrusionPath *>(entity);
+        if (path == nullptr)
+            continue;
+        auto        split  = std::make_unique<ExtrusionMultiPath>();
+        const auto &points = path->polyline.points;
+        for (size_t i = 1; i < points.size(); ++ i) {
+            const Vec2d step = (points[i].to_point() - points[i - 1].to_point()).cast<double>();
+            const bool  join = std::abs(cross2(along, step)) > 0.01 * step.norm();
+            if (split->empty() || (split->paths.back().height != path->height) != join) {
+                split->paths.emplace_back(*path);
+                split->paths.back().polyline.points.assign(1, points[i - 1]);
+                if (join) {
+                    split->paths.back().mm3_per_mm = thin.mm3_per_mm();
+                    split->paths.back().height     = thin.height();
+                }
+            }
+            split->paths.back().polyline.points.emplace_back(points[i]);
+        }
+        if (! path->can_reverse())
+            split->set_reverse();
+        delete entity;
+        entity = split.release();
+    }
+}
+
 void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLightning::Generator* lightning_generator)
 {
 	for (LayerRegion *layerm : m_regions)
 		layerm->fills.clear();
+	top_textured = false;
 
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
 #endif
     LockRegionParam lock_param;
     std::vector<SurfaceFill>     surface_fills = group_fills(*this, lock_param);
+    split_fast_grid(*this, surface_fills);
 	const Slic3r::BoundingBox bbox 			= this->object()->bounding_box();
 	const auto                resolution 	= this->object()->print()->config().resolution.value;
 
@@ -1365,6 +1692,8 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         f->fixed_angle = surface_fill.params.fixed_angle;
         const FillAdaptive::Octrees *octrees = fill_octrees ? fill_octrees->region(surface_fill.region_id) : nullptr;
         f->tpms_radial_field   = this->object()->tpms_radial_field(surface_fill.params.tpms_adaptive);
+        if (surface_fill.params.flex)
+            f->flex_field      = this->object()->flex_field(surface_fill.region_id);
         f->print_config        = &this->object()->print()->config();
         f->print_object_config = &this->object()->config();
 		if (surface_fill.params.pattern == ipConcentricInternal) {
@@ -1372,13 +1701,21 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
             assert(fill_concentric != nullptr);
             fill_concentric->print_config        = &this->object()->print()->config();
             fill_concentric->print_object_config = &this->object()->config();
+            fill_concentric->spread_starts       = m_regions[surface_fill.region_id]->region().config().lines_follow_bands.value && !bands_of(*this).empty();
         } else if (surface_fill.params.pattern == ipConcentric) {
             FillConcentric *fill_concentric = dynamic_cast<FillConcentric *>(f.get());
             assert(fill_concentric != nullptr);
             fill_concentric->print_config = &this->object()->print()->config();
             fill_concentric->print_object_config = &this->object()->config();
+            fill_concentric->spread_starts = m_regions[surface_fill.region_id]->region().config().lines_follow_bands.value && !bands_of(*this).empty();
         } else if (surface_fill.params.pattern == ipLightning)
             dynamic_cast<FillLightning::Filler*>(f.get())->generator = lightning_generator;
+        else if (surface_fill.params.pattern == ipAdaptiveTriangles)
+            dynamic_cast<FillAdaptiveTriangles::Filler *>(f.get())->field = this->object()->adaptive_triangles_field(surface_fill.region_id);
+        else if (auto *staggered = dynamic_cast<FillStaggered*>(f.get())) {
+            staggered->layer   = this;
+            staggered->ceiling = staggered_ceiling(*this->object(), m_regions[surface_fill.region_id]->region().config());
+        }
         bool using_internal_flow = ! surface_fill.surface.is_solid() && ! surface_fill.params.bridge;
         double link_max_length = 0.;
         if (! surface_fill.params.bridge) {
@@ -1388,7 +1725,8 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
             if (surface_fill.params.density > 80.)
                 link_max_length = 3. * f->spacing;
 #endif
-        }
+        } else if (flex_infill(m_regions[surface_fill.region_id]->region().config()) || strip_pairs(this->object()->config()) > 0)
+            link_max_length = 3. * surface_fill.params.spacing;
 
         LayerRegion* layerm = this->m_regions[surface_fill.region_id];
 
@@ -1452,20 +1790,16 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 			params.can_reverse = false;
 		auto &dst_entities = m_regions[surface_fill.region_id]->fills.entities;
 		const size_t wo_floor_dst_size_before = dst_entities.size();
+		const GapFillTarget gap_fill_target = f->print_object_config->gap_fill_target.value;
+		const bool may_gap_fill =
+			gap_fill_target != gftNowhere &&
+			!(surface_fill.surface.surface_type == stInternalSolid && gap_fill_target != gftEverywhere) &&
+			!is_bridge(params.extrusion_role);
 		for (ExPolygon& expoly : surface_fill.expolygons) {
 
             const int body = infill_body(*this, surface_fill, expoly);
             f->set_bounding_box(body >= 0 ? this->object()->separated_body_bboxes()[body] : bbox);
             f->adapt_fill_octree = octrees ? octrees->get(body) : nullptr;
-
-            f->no_overlap_expolygons = intersection_ex(surface_fill.no_overlap_expolygons, ExPolygons() = {expoly}, ApplySafetyOffset::Yes);
-            if (params.symmetric_infill_y_axis) {
-                params.symmetric_y_axis = f->extended_object_bounding_box().center().x();
-                expoly.symmetric_y(params.symmetric_y_axis);
-            }
-
-			f->spacing = surface_fill.params.spacing;
-			surface_fill.surface.expolygon = std::move(expoly);
 
 			if(surface_fill.params.bridge && surface_fill.surface.is_external() && surface_fill.params.density > 99.0){
 				params.density = layerm->region().config().bridge_density.get_abs_value(1.0);
@@ -1481,11 +1815,32 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
                 if (f->layer_id > 0 && f->layer_id <= elefant_layers)
                     params.density = 1.0f - (1.0f - elefant_density) * (elefant_layers - (f->layer_id - 1)) / elefant_layers;
             }
+
+            if (!surface_fill.no_overlap_expolygons.empty() &&
+                (surface_fill.params.pattern == ipConcentricInternal || (may_gap_fill && params.density >= 1.f)))
+                f->no_overlap_expolygons = intersection_ex(surface_fill.no_overlap_expolygons, expoly, ApplySafetyOffset::Yes);
+            else
+                f->no_overlap_expolygons.clear();
+
+            if (params.symmetric_infill_y_axis) {
+                params.symmetric_y_axis = f->extended_object_bounding_box().center().x();
+                expoly.symmetric_y(params.symmetric_y_axis);
+            }
+
+			f->spacing = surface_fill.params.spacing;
+			surface_fill.surface.expolygon = std::move(expoly);
+
             ExtrusionEntitiesPtr &region_fills = m_regions[surface_fill.region_id]->fills.entities;
             const size_t fills_begin = region_fills.size();
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
 				region_fills);
+            if (surface_fill.params.bridge && surface_fill.surface.is_bridge() && surface_fill.params.flow.height() > this->height + EPSILON)
+                for (size_t i = fills_begin; i < region_fills.size(); ++ i)
+                    fit_supported_bridge_lines(*this, surface_fill.surface.expolygon, f->spacing / params.density, region_fills[i]);
+            if (surface_fill.params.pattern == ipFastGrid && surface_fill.params.flow.height() > this->height + EPSILON)
+                for (size_t i = fills_begin; i < region_fills.size(); ++ i)
+                    lay_thin_wall_joins(*static_cast<ExtrusionEntityCollection *>(region_fills[i]), f->angle, layerm->flow(frInfill, this->height));
             for (size_t i = fills_begin; i < region_fills.size(); ++ i)
                 mark_fill_provenance(region_fills[i], surface_fill.surface, this->id());
 		}
@@ -1495,6 +1850,8 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 				tag_wave_overhang_floor_recursive(dst_entities[i], dist);
 		}
     }
+
+	print_wall_strips(*this);
 
 	for (LayerRegion *layerm : m_regions)
 	    for (const ExtrusionEntity *thin_fill : layerm->thin_fills.entities) {
@@ -1513,6 +1870,7 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
 {
     LockRegionParam skin_inner_param;
     std::vector<SurfaceFill> surface_fills = group_fills(*this, skin_inner_param);
+    split_fast_grid(*this, surface_fills);
 	const Slic3r::BoundingBox bbox = this->object()->bounding_box();
 	const auto                resolution = this->object()->print()->config().resolution.value;
 
@@ -1551,6 +1909,10 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
         case ipHilbertCurve:
         case ipArchimedeanChords:
         case ipOctagramSpiral:
+        case ipFastGrid:
+        case ipAdaptiveTriangles:
+        case ipOneStroke:
+        case ipStaggeredTriangles:
         case ipZigZag:
         case ipCrossZag:
 		case ipLockedZag: break;
@@ -1568,11 +1930,15 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
         f->fixed_angle = surface_fill.params.fixed_angle;
         const FillAdaptive::Octrees *octrees = fill_octrees ? fill_octrees->region(surface_fill.region_id) : nullptr;
         f->tpms_radial_field   = this->object()->tpms_radial_field(surface_fill.params.tpms_adaptive);
+        if (surface_fill.params.flex)
+            f->flex_field      = this->object()->flex_field(surface_fill.region_id);
         f->print_config        = &this->object()->print()->config();
         f->print_object_config = &this->object()->config();
 
         if (surface_fill.params.pattern == ipLightning)
             dynamic_cast<FillLightning::Filler *>(f.get())->generator = lightning_generator;
+        else if (surface_fill.params.pattern == ipAdaptiveTriangles)
+            dynamic_cast<FillAdaptiveTriangles::Filler *>(f.get())->field = this->object()->adaptive_triangles_field(surface_fill.region_id);
 
         double link_max_length = 0.;
         if (!surface_fill.params.bridge) {
@@ -1711,6 +2077,10 @@ void Layer::make_ironing()
                     Geometry::deg2rad(config.top_layer_direction.value) :
                     calculate_infill_rotation_angle(this->object(), this->id(), config.solid_infill_direction.value, config.solid_infill_rotate_template.value);
                 double ironing_angle = (config.ironing_angle_fixed ? 0. : top_layer_base_angle) + config.ironing_angle * M_PI / 180.;
+                if (!config.ironing_angle_fixed && !top_layer_direction_set && config.top_surface_pattern.value != ipAlignedRectilinear &&
+                    std::any_of(layerm->fill_surfaces.surfaces.begin(), layerm->fill_surfaces.surfaces.end(),
+                                [&](const Surface &surface) { return surface.surface_type == stTop && mirrored_in_thin_plate(*this, surface, config); }))
+                    ironing_angle += 0.5 * M_PI;
                 if (config.align_infill_direction_to_model) {
                     auto m = this->object()->trafo().matrix();
                     ironing_angle += atan2((double)m(1, 0), (double)m(0, 0));
@@ -1793,6 +2163,7 @@ void Layer::make_ironing()
 			}
             double ironing_areas_offset = ironing_params.inset == 0 ? float(scale_(0.5 * nozzle_dmr)) : scale_(ironing_params.inset);
 			ironing_areas = intersection_ex(polys, offset(this->lslices, - ironing_areas_offset));
+			ironing_areas = opening_ex(ironing_areas, float(scale_(0.5 * nozzle_dmr)));
 		}
 
         f->spacing = ironing_params.line_spacing;
@@ -1803,22 +2174,25 @@ void Layer::make_ironing()
 		float  extrusion_width  = Flow::rounded_rectangle_extrusion_width_from_spacing(float(nozzle_dmr), float(extrusion_height));
 		double flow_mm3_per_mm = nozzle_dmr * extrusion_height;
         Surface surface_fill(stTop, ExPolygon());
-        for (ExPolygon &expoly : ironing_areas) {
-			surface_fill.expolygon = std::move(expoly);
-			Polylines polylines;
-			try {
-				polylines = f->fill_surface(&surface_fill, fill_params);
-			} catch (InfillFailedException &) {
+        for (TurnedLines &lines : split_by_direction(this->turned_lines, std::move(ironing_areas), float(scale_(nozzle_dmr)))) {
+			f->angle = float(ironing_params.angle) + lines.angle;
+			for (ExPolygon &expoly : lines.area) {
+				surface_fill.expolygon = std::move(expoly);
+				Polylines polylines;
+				try {
+					polylines = f->fill_surface(&surface_fill, fill_params);
+				} catch (InfillFailedException &) {
+				}
+				if (! polylines.empty()) {
+					ExtrusionEntityCollection *eec = nullptr;
+					ironing_params.layerm->fills.entities.push_back(eec = new ExtrusionEntityCollection());
+					eec->no_sort = true;
+					extrusion_entities_append_paths(
+						eec->entities, std::move(polylines),
+						erIroning,
+						flow_mm3_per_mm, extrusion_width, float(extrusion_height));
+				}
 			}
-	        if (! polylines.empty()) {
-				ExtrusionEntityCollection *eec = nullptr;
-		        ironing_params.layerm->fills.entities.push_back(eec = new ExtrusionEntityCollection());
-				eec->no_sort = true;
-		        extrusion_entities_append_paths(
-		            eec->entities, std::move(polylines),
-		            erIroning,
-		            flow_mm3_per_mm, extrusion_width, float(extrusion_height));
-		    }
 		}
 
 		i = j;

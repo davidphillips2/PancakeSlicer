@@ -1,12 +1,18 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="orca-parity" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="./logo.svg" />
-    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="preload" href="./logo.svg" as="image" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png?v=2" />
+    <link rel="manifest" href="./manifest.json" crossorigin="use-credentials" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#181818" />
     <meta name="color-scheme" content="dark" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="PancakeSlicer" />
     <title>PancakeSlicer</title>
     <!-- The startup reads, fetched while the scripts download rather than after they run (~3 s later on a slow link). -->
     <link rel="preload" href="./api/library" as="fetch" crossorigin />
@@ -16,10 +22,45 @@
     <link rel="preload" href="./api/folders" as="fetch" crossorigin />
     <link rel="preload" href="./api/healthz" as="fetch" crossorigin />
     <link rel="preload" href="./api/catalog/printers" as="fetch" crossorigin />
-    <style>html,body{margin:0;background:#383536;color:#F6F3F4;font:400 14px/20px system-ui,-apple-system,"Segoe UI",sans-serif}.boot{display:grid;place-items:center;height:100dvh;margin:0}</style>
+    <style>html,body{margin:0;background:#2a2a2a;color:#f5f5f5;font:400 13px/18px system-ui,-apple-system,"Segoe UI",sans-serif}html[data-theme=light],html[data-theme=light] body{background:#e0e0e0;color:#111}.shell{visibility:hidden}:where(.orca-parity) .shell{visibility:var(--shell,hidden)}.shell-line{display:grid;grid-template-columns:minmax(0,1fr) min(50%,168px);align-items:center;column-gap:8px;min-height:28px;padding:0 8px 0 16px}html:is([data-page=projects],[data-page=device],[data-page=library],[data-page=settings]) .shell .main,html[data-page=projects] .shell .tabbar,[data-rail=hidden] .shell .sidebar{display:none}.shell:not([data-placed]) .sidebar>*{visibility:hidden}</style>
+    <script>if(document.documentElement.dataset.theme==='system')document.documentElement.dataset.theme=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'</script>
   </head>
   <body>
-    <div id="root"><p class="boot" role="status">Loading PancakeSlicer…</p></div>
+    <div id="root"><div class="app shell" role="status" aria-label="Loading PancakeSlicer" inert>
+      <header class="topbar compact-topbar"><div class="topbar-project-context"><button type="button" class="app-menu-button"><img src="./logo.svg" width="20" height="20" alt="" /><span class="caret caret-down app-menu-caret"><svg viewBox="0 0 10 10" width="10" height="10"><path d="M2 3.5 5 6.5 8 3.5" /></svg></span></button><span class="projects-menu"><button type="button" class="menu-title projects-button">Projects</button><button type="button" class="menu-title projects-recent" aria-label="Recent projects"><span class="caret caret-down"><svg viewBox="0 0 10 10" width="10" height="10"><path d="M2 3.5 5 6.5 8 3.5" /></svg></span></button></span><button type="button" class="menu-title">File</button><button type="button" class="menu-title settings-button">Settings</button></div><div class="tabbar"><div class="seg slant-seg view-switch"><button type="button" class="view-tab" aria-label="Prepare" aria-pressed="true"><span>Prepare</span></button><button type="button" class="view-tab" aria-label="Preview" aria-pressed="false"><span>Preview</span></button><button type="button" class="view-tab" aria-label="Device" aria-pressed="false"><span>Device</span></button><button type="button" class="view-tab" aria-label="Library" aria-pressed="false"><span>Library</span></button></div></div></header>
+      <div class="main"><div class="workspace-rail"><div class="workspace-settings-body"><aside class="sidebar">
+        <section class="rail-section"><header class="rail-head"><h2 class="rail-title"><span class="rail-fold"><span class="caret"></span><span class="rail-title-text">Printer</span></span></h2></header><div class="rail-row rail-printer"><div class="rail-lead" style="min-height:57.6px"><span class="rail-cover skel-block"></span></div><div class="rail-printer-controls"><span class="skel-block" style="flex:1 1 0;height:50px"></span><span class="skel-block" style="flex:1 1 0;height:50px"></span></div></div><div class="rail-slots"><div class="rail-tiles" data-few><div class="rail-tile-group"><span class="rail-tile-lane skel-line">&nbsp;</span><div class="rail-tile-row"><span class="rail-tile skel-block"></span><span class="rail-tile skel-block"></span><span class="rail-tile skel-block"></span><span class="rail-tile skel-block"></span></div></div></div><div class="rail-slot-edit"><div class="rail-edit-row"><span class="skel-line" style="width:36px">&nbsp;</span><span class="skel-block" style="width:20px;height:20px"></span><span class="skel-block" style="height:32px"></span><span class="rail-tail"><span class="icon-btn"></span></span></div></div></div></section>
+        <section class="rail-section process-section"><header class="rail-head"><h2 class="rail-title"><span class="rail-fold"><span class="caret"></span><span class="rail-title-text">Print settings</span></span></h2></header><div class="rail-row rail-row-wide"><span class="skel-block" style="height:32px"></span></div><div class="rail-row rail-row-wide"><span class="skel-block" style="height:32px"></span></div><div class="settings-skeleton"><div class="settings-skeleton-tabs"><span class="skel-line" style="width:56px;height:20px"></span><span class="skel-line" style="width:64px;height:20px"></span><span class="skel-line" style="width:52px;height:20px"></span><span class="skel-line" style="width:60px;height:20px"></span></div><div class="shell-line"><span class="skel-line" style="width:70%;height:10px"></span><span class="skel-block" style="height:26px"></span></div><div class="shell-line"><span class="skel-line" style="width:63%;height:10px"></span><span class="skel-block" style="height:26px"></span></div><div class="shell-line"><span class="skel-line" style="width:56%;height:10px"></span><span class="skel-block" style="height:26px"></span></div><div class="shell-line"><span class="skel-line" style="width:49%;height:10px"></span><span class="skel-block" style="height:26px"></span></div><div class="shell-line"><span class="skel-line" style="width:42%;height:10px"></span><span class="skel-block" style="height:26px"></span></div><div class="shell-line"><span class="skel-line" style="width:35%;height:10px"></span><span class="skel-block" style="height:26px"></span></div></div></section>
+      </aside></div></div><div class="canvas-area"></div></div>
+    </div></div>
+    <script>
+      (() => {
+        const page = document.documentElement.dataset, boot = JSON.parse(document.getElementById('pancake-boot')?.textContent ?? '{}');
+        for (const tab of document.querySelectorAll('.shell .view-tab[aria-pressed]')) tab.setAttribute('aria-pressed', tab.getAttribute('aria-label').toLowerCase() === (page.page ?? 'prepare'));
+        const rail = document.querySelector('.shell .sidebar'), make = (tag, name, style, parent) => { const el = document.createElement(tag); el.className = name; Object.assign(el.style, style); parent.append(el); return el; };
+        try {
+          const layout = window.railLayout ?? JSON.parse(localStorage.getItem('pancake.rail-layout.v2'));
+          if (!layout?.sections.length || boot.printer && boot.printer !== layout.printer || Math.abs(rail.getBoundingClientRect().width - layout.width) >= 1) return;
+          const box = document.createDocumentFragment(), part = (name) => rail.querySelector(name), tiles = part('.rail-tile-row'), parts = { printer: part('.rail-printer'), slots: part('.rail-slots'), panel: part('.settings-skeleton') };
+          tiles.replaceChildren(...Array.from({ length: Math.max(1, layout.slots) }, () => tiles.firstElementChild.cloneNode()));
+          part('.rail-tiles').toggleAttribute('data-few', layout.slots <= 4);
+          parts.slots.style.marginTop = 0;
+          for (const { height, rows } of layout.sections) {
+            const section = make('section', 'rail-section', { height: `${height}px`, position: 'relative', flex: 'none' }, box);
+            for (const r of rows) {
+              const row = make('div', '', { position: 'absolute', left: 0, right: 0, top: `${r.top}px`, height: `${r.height}px` }, section);
+              if (r.head !== undefined) { const fold = make('span', 'rail-fold', {}, make('h2', 'rail-title', {}, make('header', 'rail-head', {}, row))); make('span', 'caret', {}, fold); make('span', 'rail-title-text', {}, fold).textContent = r.head; }
+              else if (parts[r.group]) row.append(parts[r.group]);
+              else make('span', 'skel-block', { gridColumn: r.group === 'wide' ? 1 : 2, height: `${r.group === 'wide' ? 32 : Math.min(32, Math.max(8, r.height - 12))}px` }, make('div', r.group === 'wide' ? 'rail-row rail-row-wide' : 'rail-row', { height: '100%' }, row));
+            }
+          }
+          rail.replaceChildren(box);
+        } catch {
+        } finally {
+          document.querySelector('.shell').dataset.placed = '';
+        }
+      })();
+    </script>
     <noscript>PancakeSlicer requires JavaScript. Enable it and reload the page.</noscript>
     <script type="module" src="/src/bootstrap.ts"></script>
   </body>

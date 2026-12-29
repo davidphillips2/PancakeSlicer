@@ -2,10 +2,11 @@ import type { SliceInput } from './api/blobs';
 import type { Config, JobLibrary, ProjectValues } from './api/types';
 import { OPTIONS, jobValue } from './options';
 import { filamentColor } from './plater/filamentColor';
-import { meshSignature, plateDescription } from './plater/geometry';
+import { instanceBox, meshSignature, parsePoints, plateDescription } from './plater/geometry';
 import { projectEdits, projectInstances } from './plater/projectTransforms';
 import { effectiveLayerHeight } from './profiles/context';
-import { effectiveConfig, getState, presetEdits, printerPreset, resolvePreset, type LayerEvent, type Mix, type State } from './state/store';
+import { effectiveConfig, getState, presetEdits, printerPreset, resolvePreset, type LayerEvent, type Mix, type PlateObject, type State } from './state/store';
+import { readsStressFile } from './stress';
 import { slotFilaments, slotIds, slotMixes } from './profiles/slots';
 import { plateSlots } from './printers/slot-check';
 
@@ -23,8 +24,6 @@ export function outputKind(s = getState()): 'gcode' | 'gcode.3mf' {
   return m?.vendor === 'BBL' ? 'gcode.3mf' : 'gcode';
 }
 
-export const MIX_KEYS = ['filament_is_mixed', 'filament_mixed_components', 'filament_mixed_sublayer_ratios', 'filament_mixed_gradient',
-  'filament_mixed_gradient_range', 'filament_mixed_gradient_curve', 'filament_mixed_gradient_per_part'];
 
 export function projectValues(s = getState()): ProjectValues {
   const own = (c: Config): Config => {
@@ -100,11 +99,25 @@ export function jobFields(s: State, saving = false) {
 
 export const firstLayer = (s: State) => Number(effectiveConfig(s, 'process').initial_layer_print_height) || 0.2;
 
+export function aloneOnBed(o: PlateObject, s: State): PlateObject {
+  const area = parsePoints(printerPreset(s)?.config.printable_area), xs = area.map((p) => p.x), ys = area.map((p) => p.y);
+  const inst = { ...o.instances[0], z: 0 }, box = instanceBox(o, inst);
+  return { ...o, instances: [{ ...inst, x: inst.x + (Math.min(...xs) + Math.max(...xs)) / 2 - (box.min.x + box.max.x) / 2,
+    y: inst.y + (Math.min(...ys) + Math.max(...ys)) / 2 - (box.min.y + box.max.y) / 2 }] };
+}
+
+const signatures = new WeakMap<State, string>();
 export function plateSignature(s: State): string {
+  let known = signatures.get(s);
+  if (known === undefined) signatures.set(s, known = describePlate(s));
+  return known;
+}
+
+function describePlate(s: State): string {
   return JSON.stringify({
     ...jobFields(s),
     resolved: [effectiveConfig(s, 'machine'), effectiveConfig(s, 'process'), ...slotFilaments(s).map((_, i) => effectiveConfig(s, 'filament', i))],
-    plate: s.project ? undefined : plateDescription(s.objects, firstLayer(s)),
+    plate: s.project ? undefined : plateDescription(s.objects, firstLayer(s), readsStressFile(s)),
     files: s.project ? [fileId(s.project), ...projectEdits(s).added.map(meshSignature), ...projectEdits(s).volumes.map(({ o }) => meshSignature(o))] : s.objects.map(meshSignature),
   }, (key, value) => key === 'transform' && Array.isArray(value) ? value.map((v: number) => Math.round(v * 1e6) / 1e6)
     : value && typeof value === 'object' && !Array.isArray(value)

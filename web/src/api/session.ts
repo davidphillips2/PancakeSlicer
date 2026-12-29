@@ -1,2 +1,2 @@
-import { pageId } from '../tabs';
-export const sessionId: string = pageId;
+import { randomId } from '../random-id';
+export const sessionId: string = randomId().replace(/-/g, '');

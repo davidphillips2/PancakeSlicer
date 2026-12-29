@@ -36,26 +36,6 @@ type libraryStore struct {
 	parsed     *resolve.Library
 	parsedSize int64
 	parsedTime time.Time
-	watch   sync.Mutex
-	changed chan struct{}
-}
-
-func (l *libraryStore) written() {
-	l.watch.Lock()
-	if l.changed != nil {
-		close(l.changed)
-	}
-	l.changed = make(chan struct{})
-	l.watch.Unlock()
-}
-
-func (l *libraryStore) wait() <-chan struct{} {
-	l.watch.Lock()
-	defer l.watch.Unlock()
-	if l.changed == nil {
-		l.changed = make(chan struct{})
-	}
-	return l.changed
 }
 
 type libraryEnvelope struct {
@@ -119,11 +99,6 @@ type libraryMigration struct {
 const libraryFile = "library.json"
 
 
-
-func (l *libraryStore) stored(e *libraryEnvelope) *resolve.Library {
-	lib, _ := l.catalog.ReadLibrary(e.Document)
-	return lib
-}
 
 func (s *Server) libraryDocument() (*resolve.Library, error) {
 	l := s.library
@@ -222,7 +197,35 @@ func (l *libraryStore) read() (*libraryEnvelope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Uh-oh, we couldn't upgrade the profile library: %w", err)
 	}
+	dropHostSecrets(e.Document)
 	return &e, nil
+}
+
+func dropHostSecrets(document map[string]json.RawMessage) {
+	if !bytes.Contains(document["printers"], []byte("printhost_")) {
+		return
+	}
+	var printers []map[string]json.RawMessage
+	if json.Unmarshal(document["printers"], &printers) != nil {
+		return
+	}
+	dropped := false
+	for _, printer := range printers {
+		var machine map[string]json.RawMessage
+		if json.Unmarshal(printer["machine"], &machine) != nil {
+			continue
+		}
+		before := len(machine)
+		delete(machine, "printhost_apikey")
+		delete(machine, "printhost_password")
+		if len(machine) != before {
+			printer["machine"], _ = json.Marshal(machine)
+			dropped = true
+		}
+	}
+	if dropped {
+		document["printers"], _ = json.Marshal(printers)
+	}
 }
 
 func foldFilaments(doc map[string]json.RawMessage, catalog *resolve.Catalog) ([]string, error) {
@@ -366,11 +369,11 @@ func (l *libraryStore) upgradeToV11(c *upgradeContext, doc map[string]json.RawMe
 		return nil, err
 	}
 	laid, err := layoutTraylessSlots(doc, l.catalog, func() (map[string][]map[int]int, error) {
-		raw, err := c.workspace()
-		if err != nil || raw == nil {
-			return nil, err
+		w, err := c.workspace()
+		if err != nil {
+			return nil, fmt.Errorf("workspace.json: %w", err)
 		}
-		return projectNozzleVotes(raw)
+		return projectNozzleVotes(w), nil
 	})
 	if err != nil {
 		return nil, err
@@ -987,11 +990,7 @@ func (l *libraryStore) write(e *libraryEnvelope) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(filepath.Join(l.dir, libraryFile), append(raw, '\n')); err != nil {
-		return err
-	}
-	l.written()
-	return nil
+	return writeFileAtomic(filepath.Join(l.dir, libraryFile), append(raw, '\n'))
 }
 
 func (l *libraryStore) reset(epoch string) error {
@@ -1000,9 +999,10 @@ func (l *libraryStore) reset(epoch string) error {
 	return l.write(&libraryEnvelope{Document: emptyLibrary(epoch), Operations: map[string]libraryReceipt{}})
 }
 
-func (s *Server) libraryRoutes(mux *http.ServeMux) {
+func (s *Server) libraryRoutes(mux router) {
 	l := s.library
 	mux.HandleFunc("GET /api/print-catalog", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", catalogCache)
 		writeJSON(w, 200, printCatalog())
 	})
 	mux.HandleFunc("GET /api/library", func(w http.ResponseWriter, r *http.Request) {
@@ -1013,10 +1013,15 @@ func (s *Server) libraryRoutes(mux *http.ServeMux) {
 			libraryFailure(w, 503, "library_unavailable", "Oops! Couldn't read profiles: "+storageCause(err), "retry_storage", 0)
 			return
 		}
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", privateRevalidate)
 		writeJSON(w, 200, l.libraryAnswer(e, nil))
 	})
 
+	mux.HandleFunc("GET /api/library/{kind}", s.listLibraryItems)
+	mux.HandleFunc("POST /api/library/{kind}", s.changeLibraryItem)
+	mux.HandleFunc("GET /api/library/{kind}/{id}", s.getLibraryItem)
+	mux.HandleFunc("PATCH /api/library/{kind}/{id}", s.changeLibraryItem)
+	mux.HandleFunc("DELETE /api/library/{kind}/{id}", s.changeLibraryItem)
 	mux.HandleFunc("PUT /api/library", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		var in struct {
@@ -1028,91 +1033,106 @@ func (s *Server) libraryRoutes(mux *http.ServeMux) {
 			libraryFailure(w, 400, "library_invalid", "operationId, expectedRevision and a complete document are required.", "reload", 0)
 			return
 		}
-		digest := workspaceDigest([]any{in.ExpectedRevision, in.Document})
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		e, err := l.read()
-		if err != nil {
-			libraryFailure(w, 503, "library_unavailable", "Oops! Couldn't read the stored library, so nothing was changed.", "retry_storage", 0)
+		l.put(w, s, in.OperationID, in.ExpectedRevision, in.Document)
+	})
+}
+
+func (l *libraryStore) put(w http.ResponseWriter, s *Server, operation string, expected uint64, document map[string]json.RawMessage) {
+	digest := workspaceDigest([]any{expected, document})
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, err := l.read()
+	if err != nil {
+		libraryFailure(w, 503, "library_unavailable", "Oops! Couldn't read the stored library, so nothing was changed.", "retry_storage", 0)
+		return
+	}
+	revision := resolve.LibraryRevision(e.Document)
+	if receipt, ok := e.Operations[operation]; ok {
+		if receipt.Digest != digest {
+			libraryFailure(w, 409, "operation_conflict", "Heads up — this operation ID was already used for different changes.", "reload", revision)
 			return
 		}
-		revision := resolve.LibraryRevision(e.Document)
-		if receipt, ok := e.Operations[in.OperationID]; ok {
-			if receipt.Digest != digest {
-				libraryFailure(w, 409, "operation_conflict", "Heads up — this operation ID was already used for different changes.", "reload", revision)
-				return
-			}
-			writeJSON(w, 200, l.libraryAnswer(e, map[string]any{"revision": receipt.Revision, "operationId": in.OperationID}))
-			return
+		writeJSON(w, 200, l.libraryAnswer(e, map[string]any{"revision": receipt.Revision, "operationId": operation}))
+		return
+	}
+	if stringValue(document["epoch"]) != stringValue(e.Document["epoch"]) {
+		libraryFailure(w, 409, "library_reset", "Profiles were reset! Give them a reload.", "reload", revision)
+		return
+	}
+	if expected != revision || resolve.LibraryRevision(document) != revision {
+		libraryFailure(w, 409, "revision_conflict", "The library changed elsewhere — reload it and reapply your change.", "reload", revision)
+		return
+	}
+	previous, err := l.catalog.ReadLibrary(e.Document)
+	if err != nil {
+		var schema int
+		json.Unmarshal(e.Document["schema"], &schema)
+		if schema > librarySchema {
+			libraryFailure(w, 409, "library_newer", "Heads up — this library was saved by a newer PancakeSlicer, so we left it untouched. Update PancakeSlicer to edit it!", "update", revision)
+		} else {
+			libraryFailure(w, 409, "library_unreadable", "Oops! Couldn't read the stored library, so we left it untouched: "+err.Error(), "restore_backup", revision)
 		}
-		if stringValue(in.Document["epoch"]) != stringValue(e.Document["epoch"]) {
-			libraryFailure(w, 409, "library_reset", "Profiles were reset! Give them a reload.", "reload", revision)
-			return
-		}
-		if in.ExpectedRevision != revision || resolve.LibraryRevision(in.Document) != revision {
-			libraryFailure(w, 409, "revision_conflict", "The library changed elsewhere — reload it and reapply your change.", "reload", revision)
-			return
-		}
-		previous := l.stored(e)
-		if previous != nil {
-			if dropped := droppedProfiles(previous, in.Document); len(dropped) > 0 {
-				owner, profile := slotUser(in.Document, dropped)
-				if profile.Name == "" {
-					if owner, profile, err = s.workspace.profileReference(dropped); err != nil {
-						libraryFailure(w, 503, "workspace_unavailable", "Oops! Couldn't read your saved projects, so we didn't delete any profiles.", "retry_storage", revision)
-						return
-					}
-				}
-				if profile.Name != "" {
-					message := owner + " uses " + profile.Name + ". Archive it instead."
-					if profile.Archived {
-						message = owner + " uses " + profile.Name + ", so it stays archived."
-					}
-					libraryFailure(w, 409, "profile_referenced", message, "archive_profile", revision)
+		return
+	}
+	if previous != nil {
+		if dropped := droppedProfiles(previous, document); len(dropped) > 0 {
+			owner, profile := slotUser(document, dropped)
+			if profile.Name == "" {
+				if owner, profile, err = s.workspace.profileReference(dropped); err != nil {
+					libraryFailure(w, 503, "workspace_unavailable", "Oops! Couldn't read your saved projects, so we didn't delete any profiles.", "retry_storage", revision)
 					return
 				}
-				dropCalibrations(in.Document, dropped)
 			}
-		}
-		stampEdited(in.Document, e.Document, time.Now().UTC())
-		if err := l.deviceDefaults(in.Document); err != nil {
-			libraryFailure(w, 400, "library_invalid", err.Error(), "repair_profiles", revision)
-			return
-		}
-		next, err := l.catalog.ParseLibrary(in.Document, previous)
-		if err != nil {
-			libraryFailure(w, 400, "library_invalid", err.Error(), "repair_profiles", revision)
-			return
-		}
-		if previous != nil {
-			if livePrinters(previous) > 0 && livePrinters(next) == 0 {
-				libraryFailure(w, 409, "last_printer", "Keep at least one printer!", "reload", revision)
+			if profile.Name != "" {
+				message := owner + " uses " + profile.Name + ". Archive it instead."
+				if profile.Archived {
+					message = owner + " uses " + profile.Name + ", so it stays archived."
+				}
+				libraryFailure(w, 409, "profile_referenced", message, "archive_profile", revision)
 				return
 			}
+			dropCalibrations(document, dropped)
 		}
-		if name := editedWhileRemoved(e.Document, in.Document); name != "" {
-			libraryFailure(w, 409, "removed", name+" was removed in another window, so this change wasn't saved.", "reload", revision)
+	}
+	dropHostSecrets(document)
+	stampEdited(document, e.Document, time.Now().UTC())
+	if err := l.deviceDefaults(document); err != nil {
+		libraryFailure(w, 400, "library_invalid", err.Error(), "repair_profiles", revision)
+		return
+	}
+	next, err := l.catalog.ParseLibrary(document, previous)
+	if err != nil {
+		libraryFailure(w, 400, "library_invalid", err.Error(), "repair_profiles", revision)
+		return
+	}
+	if previous != nil {
+		if livePrinters(previous) > 0 && livePrinters(next) == 0 {
+			libraryFailure(w, 409, "last_printer", "Keep at least one printer!", "reload", revision)
 			return
 		}
-		if kind, taken := takenName(previous, next); taken != "" {
-			libraryFailure(w, 409, "name_taken", "Oops! There's already a "+kind+" named "+taken+".", "rename", revision)
-			return
-		}
-		if sameLibraryDocument(in.Document, e.Document) {
-			writeJSON(w, 200, l.libraryAnswer(e, map[string]any{"revision": revision, "operationId": in.OperationID}))
-			return
-		}
-		in.Document["revision"] = json.RawMessage(fmt.Sprint(revision + 1))
-		e.Document = in.Document
-		putReceipt(e.Operations, in.OperationID, libraryReceipt{Digest: digest, Revision: revision + 1}, func(r libraryReceipt) uint64 { return r.Seq },
-			func(r libraryReceipt, seq uint64) libraryReceipt { r.Seq = seq; return r })
-		if err := l.write(e); err != nil {
-			libraryFailure(w, storageStatus(err), "library_write_failed", "Uh-oh, couldn't save profiles ("+storageCause(err)+").", "retry_storage", revision)
-			return
-		}
-		s.reconcileConnections(in.Document, "library save")
-		writeJSON(w, 200, l.libraryAnswer(e, map[string]any{"revision": revision + 1, "operationId": in.OperationID}))
-	})
+	}
+	if name := editedWhileRemoved(e.Document, document); name != "" {
+		libraryFailure(w, 409, "removed", name+" was removed in another window, so this change wasn't saved.", "reload", revision)
+		return
+	}
+	if kind, taken := takenName(previous, next); taken != "" {
+		libraryFailure(w, 409, "name_taken", "Oops! There's already a "+kind+" named "+taken+".", "rename", revision)
+		return
+	}
+	if sameLibraryDocument(document, e.Document) {
+		writeJSON(w, 200, l.libraryAnswer(e, map[string]any{"revision": revision, "operationId": operation}))
+		return
+	}
+	document["revision"] = json.RawMessage(fmt.Sprint(revision + 1))
+	e.Document = document
+	putReceipt(e.Operations, operation, libraryReceipt{Digest: digest, Revision: revision + 1}, func(r libraryReceipt) uint64 { return r.Seq },
+		func(r libraryReceipt, seq uint64) libraryReceipt { r.Seq = seq; return r })
+	if err := l.write(e); err != nil {
+		libraryFailure(w, storageStatus(err), "library_write_failed", "Uh-oh, couldn't save profiles ("+storageCause(err)+").", "retry_storage", revision)
+		return
+	}
+	s.reconcileConnections(document, "library save")
+	writeJSON(w, 200, l.libraryAnswer(e, map[string]any{"revision": revision + 1, "operationId": operation}))
 }
 
 func editedWhileRemoved(previous, next map[string]json.RawMessage) string {

@@ -104,8 +104,6 @@ async function finish(id: number, soup: Float32Array, item?: number, progress?: 
   const shown = crisp(drawn.positions, drawn.index, true);
   checkShells(id, positions, index, item);
   const keep = positions.slice(), keepIndex = index.slice();
-  const hullSource = keep.length <= 150_000 ? keep
-    : display && display.positions.length <= 150_000 ? display.positions.slice() : null;
   const motionSource = drawn.index.length >= 3 * 50_000 ? { positions: drawn.positions.slice(), index: drawn.index.slice() } : null;
   post({ type: 'mesh', id, item, stats, positions, index, normals, display: shown, contentSignature, simplification, ...box, radius: Math.sqrt(r2) }, [positions.buffer, index.buffer, normals.buffer, ...buffers(shown)]);
   return async () => {
@@ -118,7 +116,7 @@ async function finish(id: number, soup: Float32Array, item?: number, progress?: 
     const t0 = performance.now();
     const bvh = buildBvh(keep, keepIndex);
     post({ type: 'bvh', id, item, bvh, ms: performance.now() - t0 }, [bvh.bounds.buffer, bvh.nodes.buffer, bvh.tris.buffer]);
-    const hull = hullSource ? hullPoints(hullSource) : new Float32Array(0);
+    const hull = hullPoints(keep);
     post({ type: 'hull', id, item, hull }, [hull.buffer]);
   };
 }

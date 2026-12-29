@@ -3,13 +3,14 @@ import * as THREE from 'three';
 import { forgetCompare, setStandardData, showPrevious, startCompare, stopCompare, useCompare, useStandardData, type CompareSource } from '../compare';
 import { drawMasks, NONPLANAR_PLANAR_COLOR, type Visibility } from '../preview/colors';
 import { loadMoves, supportGrams, type PreviewData } from '../preview/data';
-import { area, curvedTopPercent, wholePartLayers, grams, microns, nativeSurfaceSummary, readRecord, supportText, type RecordSummary } from '../preview/explain-record';
+import { area, curvedTopPercent, wholePartLayers, grams, microns, nativeSurfaceSummary, readRecord, stressResults, supportText, type RecordSummary, type StressResult } from '../preview/explain-record';
 import { MoveType, spacedTime } from '../preview/format';
 import { PreviewScene } from '../preview/PreviewScene';
 import { ERROR_BINS, useSurfaceGrid } from '../preview/surface-grid';
 import { plateResults, type PlateResult } from '../recommend';
 import { getState, printerPreset, useStore } from '../state/store';
 import { colorContext, jobColours, sharedRanges, type PreviewUi } from './PreviewView';
+import { joinParts } from '../separator';
 import { Check } from './Check';
 
 const TWO_SCENE_VERTICES = 8e6;
@@ -20,7 +21,7 @@ function partBox(d: PreviewData): [THREE.Vector3, THREE.Vector3] | null {
   const p = new THREE.Vector3();
   for (let i = 1; i < d.loaded; ++i) {
     if ((d.type[i] & 0x7f) !== MoveType.Extrude || NOT_PART.has(d.role[i])) continue;
-    p.set(d.pos[i * 4], d.pos[i * 4 + 1], d.pos[i * 4 + 2]);
+    p.set(d.pos[i * 3], d.pos[i * 3 + 1], d.pos[i * 3 + 2]);
     min.min(p);
     max.max(p);
   }
@@ -43,6 +44,24 @@ function flatLines(results: PlateResult[]): string[] {
 }
 
 const time = (s: number | null) => (s == null ? '–' : spacedTime(s));
+
+const share = (v: number | null) => (v == null ? '–' : `${Math.round(v * 100)}%`);
+const degrees = (v: number | null) => (v == null ? '–' : `${v.toFixed(1)}°`);
+
+function StressTable({ result, named }: { result: StressResult; named: boolean }) {
+  const rows: [string, string, string, boolean][] = [
+    ['Alignment', share(result.flatScore), share(result.score), (result.score ?? 0) > (result.flatScore ?? 1)],
+    ['Bead angle', degrees(result.flatBead), degrees(result.bead), (result.bead ?? 90) < (result.flatBead ?? 0)],
+    ['Layer shear angle', degrees(result.flatLayer), degrees(result.layer), (result.layer ?? 90) < (result.flatLayer ?? 0)],
+  ];
+  return <table className="lg-table np-table" aria-label={named ? `${result.name} stress` : 'Stress'}>
+    <thead><tr><th>{named ? result.name : 'Stress'}</th><th>Flat</th><th>Aligned</th></tr></thead>
+    <tbody>
+      {rows.map(([label, flat, aligned, good]) => <tr key={label}><td>{label}</td><td>{flat}</td><td className={good ? 'np-good' : undefined}>{aligned}</td></tr>)}
+      <tr><td>Loaded zone</td><td colSpan={2}>{joinParts([result.loaded != null && `${Math.round(result.loaded)}%`, result.peak != null && `${result.peak.toFixed(1)} MPa peak`])}</td></tr>
+    </tbody>
+  </table>;
+}
 
 export function ViewSwitches({ ui, setUi, hasSurfaceGrid }: { ui: PreviewUi; setUi(f: (u: PreviewUi) => PreviewUi): void; hasSurfaceGrid: boolean }) {
   const previous = useRef<Pick<PreviewUi, 'view' | 'nonplanar'>>({ view: 'feature', nonplanar: 'shell' });
@@ -109,7 +128,7 @@ export function ExplainLegend(props: {
   (window as unknown as { __compare: unknown }).__compare = { state: cmp, summary: s, standard: std, stdData, rows };
 
   const summary = nativeSurfaceSummary(record);
-  const flat = flatLines(results);
+  const flat = flatLines(results), stress = stressResults(record);
   return (
     <section className="lg-section np-legend" aria-label="Curved">
       <div className="np-head">
@@ -121,6 +140,7 @@ export function ExplainLegend(props: {
       </div>
       </div>
       {flat.map((line) => <div className="lg-row np-flat" role="status" key={line}>{line}</div>)}
+      {stress.map((result, i) => <StressTable key={i} result={result} named={stress.length > 1} />)}
       {ui.surface && hasSurfaceGrid ? (
         <>
           <div className="lg-sec label-caps">Top error (µm)</div>

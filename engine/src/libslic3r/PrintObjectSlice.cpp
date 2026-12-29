@@ -17,15 +17,26 @@
 #include <vector>
 #include <utility>
 
+#include "Format/NativeStep.hpp"
+#include "HiddenColours.hpp"
+#include "HoveringFeet.hpp"
+#include "HangingHoles.hpp"
+#include "JointGaps.hpp"
+#include "LineDirections.hpp"
 #include "Nonplanar/CurvedTopsSurface.hpp"
+#include "FlatFaces.hpp"
+#include "RoundCurves.hpp"
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
+#include "GripRibs.hpp"
 #include "ElephantFootCompensation.hpp"
 #include "ExPolygon.hpp"
 #include "Exception.hpp"
 #include "Flow.hpp"
 #include "I18N.hpp"
+#include "InsertPauses.hpp"
 #include "Layer.hpp"
+#include "LayerGaps.hpp"
 #include "Model.hpp"
 #include "GCode/ClearanceRepair.hpp"
 #include "Nonplanar/HeadEnvelope.hpp"
@@ -41,7 +52,8 @@
 #include "Nonplanar/Slant.hpp"
 #include "Nonplanar/MultiplanarConfirm.hpp"
 #include "Nonplanar/NpField.hpp"
-#include "Nonplanar/OneShotField.hpp"
+#include "Nonplanar/FieldProfile.hpp"
+#include "Nonplanar/OneShotState.hpp"
 #include "Nonplanar/OrientationField.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "ObjectID.hpp"
@@ -54,6 +66,7 @@
 #include "PrintConfig.hpp"
 #include "PrintBase.hpp"
 #include "ShortestPath.hpp"
+#include "SidewaysHoles.hpp"
 #include "AABBMesh.hpp"
 #include "libslic3r.h"
 #include "TriangleMeshSlicer.hpp"
@@ -269,6 +282,11 @@ static std::vector<VolumeSlices> slice_volumes_inner(
             if (! out.empty() && out.back().slices.empty())
                 out.pop_back();
         }
+
+    if (print_object_config.round_coarse_curves.value && !is_mm_painted &&
+        std::none_of(model_volumes.cbegin(), model_volumes.cend(), [](const ModelVolume *mv) { return mv->is_fuzzy_skin_painted(); }))
+        for (VolumeSlices &volume : out)
+            tbb::parallel_for(size_t(0), volume.slices.size(), [&volume](size_t i) { round_coarse_curves(volume.slices[i]); });
 
     return out;
 }
@@ -689,6 +707,8 @@ void reGroupingLayerPolygons(std::vector<groupedVolumeSlices>& gvss, ExPolygons 
                         epsIndex[ie] = iv;
                     }
                 }
+                if (epsIndex[ie] < 0 && !gvssc.empty())
+                    epsIndex[ie] = 0;
             }
         });
 
@@ -821,6 +841,8 @@ void PrintObject::slice()
     }
     if (Nonplanar::wave_enabled(*this))
         m_config.nonplanar_mode.value = NonplanarMode::Off;
+    if (!Nonplanar::OneShotBuilt && m_config.nonplanar_mode.value == NonplanarMode::OneShot)
+        throw Slic3r::SlicingError(Nonplanar::OneShotUnavailable);
     bool oneshot = !Nonplanar::wave_enabled(*this) && Nonplanar::oneshot_requested(*this);
     const int raft_before = m_config.raft_layers.value;
     if (m_oneshot && m_oneshot->plinth_applied) {
@@ -860,7 +882,7 @@ void PrintObject::slice()
         try {
             auto f = std::make_shared<const Nonplanar::NpField>(
                 Nonplanar::load_npfield_for(m_config.nonplanar_field_file.value, box, Nonplanar::plate_offset(*this)));
-            if (Nonplanar::in_plane_spread(*f) < Nonplanar::OneShotState::ZOnlySpread) {
+            if (Nonplanar::in_plane_spread(*f) < Nonplanar::PlanarFieldSpread) {
                 zonly_field                   = std::move(f);
                 m_field_zonly                 = true;
                 m_config.nonplanar_mode.value = NonplanarMode::Off;
@@ -897,12 +919,19 @@ void PrintObject::slice()
     m_belt_min_z              = 0.;
     m_belt_global_z_offset    = 0.;
     this->clear_layers();
-    const auto object_layers = generate_object_layers(m_slicing_params, layer_height_profile, m_config.precise_z_height.value);
+    const auto object_layers = generate_object_layers(*this, m_slicing_params, layer_height_profile);
     m_auto_z_contouring = Nonplanar::auto_z_contouring(*this, object_layers);
     m_layers = new_layers(this, object_layers);
+    settle_flat_faces(*this);
+    keep_layer_gaps_open(*this, m_layers);
     this->slice_volumes();
     m_print->throw_if_canceled();
-    if (const RepairedMeshErrors repaired = this->model_object()->get_object_stl_stats().repaired_errors; repaired.repaired()) {
+    extend_hovering_feet(*this);
+    keep_joint_gaps(*this);
+    m_print->throw_if_canceled();
+    if (const RepairedMeshErrors repaired = this->model_object()->get_object_stl_stats().repaired_errors;
+        repaired.edges_fixed > 0 || repaired.facets_reversed > 0 || repaired.backwards_edges > 0 || repaired.duplicate_facets > 0 ||
+        repaired.nonmanifold_edges > 0 || repaired.holes_filled > 0 || repaired.facets_removed > repaired.degenerate_facets) {
         const std::string message = (boost::format(_u8L("%1%: mesh repaired on load: %2%.")) % this->model_object()->name % repaired.summary()).str();
         BOOST_LOG_TRIVIAL(warning) << message;
         this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "mesh_repaired", warning_object(this->model_object()->name) }, message);
@@ -923,6 +952,8 @@ void PrintObject::slice()
 #endif
 
     this->_transform_hole_to_polyholes();
+    step_hanging_holes(*this);
+    add_grip_ribs(*this);
 
     groupingVolumesForBrim(this, m_layers, firstLayerReplacedBy);
 
@@ -1009,7 +1040,7 @@ void PrintObject::slice()
         m_auto_support = !m_auto_floating_planar && seed >= MinFloatingSeed;
         BOOST_LOG_TRIVIAL(info) << "Support guard " << this->model_object()->name << ": Orca's check " << int(m_auto_support_need)
                                 << ", largest region starting in the air " << seed << " mm2" << (m_auto_support ? ", supported" : "");
-    } else if (oneshot_support && !m_layers.empty())
+    } else if ((oneshot_support || (m_native_field && m_config.nonplanar_mode.value == NonplanarMode::Slant)) && !m_layers.empty())
         m_auto_support_need = this->is_support_necessary();
 
     this->set_done(posSlice);
@@ -1145,16 +1176,24 @@ PrintObject::find_nonplanar_surfaces()
                 }
             }
 
-            for (NonplanarSurfaces::iterator it = volume_surfaces.begin(); it!=volume_surfaces.end();) {
-                if(check_nonplanar_collisions((*it))) {
+            std::vector<char> collides(volume_surfaces.size(), 0);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, volume_surfaces.size(), 1), [&](const tbb::blocked_range<size_t> &range) {
+                for (size_t i = range.begin(); i < range.end(); ++i)
+                    collides[i] = check_nonplanar_collisions(volume_surfaces[i]);
+            });
+            size_t kept = 0;
+            for (size_t i = 0; i < volume_surfaces.size(); ++i) {
+                if (collides[i]) {
                     BOOST_LOG_TRIVIAL(trace) << "Find nonplanar surfaces - deleted one surface due to collision";
                     ++rejections.collision;
-                    note_curved_drop(m_curved_dropped, *it, "access");
-                    it = volume_surfaces.erase(it);
+                    note_curved_drop(m_curved_dropped, volume_surfaces[i], "access");
                 } else {
-                    it++;
+                    if (kept != i)
+                        volume_surfaces[kept] = std::move(volume_surfaces[i]);
+                    ++kept;
                 }
             }
+            volume_surfaces.erase(volume_surfaces.begin() + kept, volume_surfaces.end());
 
             BOOST_LOG_TRIVIAL(info) << "Find nonplanar surfaces - found " << volume_surfaces.size() << " in " << (*it)->name;
             note_curved_surface_rejections(*this, rejections);
@@ -1426,6 +1465,45 @@ void apply_fuzzy_skin_segmentation(PrintObject &print_object, ThrowOnCancel thro
 }
 
 
+static void widen_first_layer(std::vector<std::vector<ExPolygons>> &region_slices, const ExPolygons &halfway, double rise)
+{
+    Polygons first, second;
+    for (const std::vector<ExPolygons> &by_layer : region_slices) {
+        polygons_append(first, by_layer[0]);
+        polygons_append(second, by_layer[1]);
+    }
+    const ExPolygons foot = union_ex(first), above = union_ex(second);
+    const ExPolygons hanging = diff_ex(above, offset_ex(foot, float(scale_(1.2 * rise))));
+    if (foot.empty() || hanging.empty())
+        return;
+    const auto width = [](const ExPolygons &band) {
+        double around = 0.;
+        for (const Polygon &loop : to_polygons(band))
+            around += loop.length();
+        return 2. * area(band) / std::max(around, 1.);
+    };
+    ExPolygons slopes;
+    for (const ExPolygon &edge : diff_ex(above, foot)) {
+        const ExPolygons inner = intersection_ex(ExPolygons{ edge }, halfway), outer = diff_ex(ExPolygons{ edge }, halfway);
+        if (inner.empty() || outer.empty())
+            continue;
+        append(slopes, intersection_ex(inner, offset_ex(outer, float(1.6 * width(outer)))));
+        append(slopes, intersection_ex(outer, offset_ex(inner, float(1.6 * width(inner)))));
+    }
+    slopes = closing_ex(slopes, float(scale_(0.01)));
+    for (const ExPolygon &island : foot)
+        for (Polygon hole : island.holes) {
+            hole.make_counter_clockwise();
+            if (diff_ex(ExPolygons{ ExPolygon(hole) }, above).empty())
+                slopes = diff_ex(slopes, ExPolygons{ ExPolygon(hole) });
+        }
+    slopes = offset_ex(intersection_ex(slopes, offset_ex(hanging, float(scale_(2. * rise)))), float(scale_(0.01)));
+    if (slopes.empty())
+        return;
+    for (std::vector<ExPolygons> &by_layer : region_slices)
+        by_layer[0] = union_ex(by_layer[0], intersection_ex(slopes, by_layer[1]));
+}
+
 void PrintObject::slice_volumes()
 {
     BOOST_LOG_TRIVIAL(info) << "Slicing volumes..." << log_memory_info();
@@ -1444,15 +1522,28 @@ void PrintObject::slice_volumes()
     }
 
     std::vector<float>                   slice_zs      = zs_from_layers(m_layers);
+    NativeStep *step = NativeStep::find(this);
+    auto slice_planes = [&](const std::vector<float> &zs, bool primary) {
+        if (step) {
+            std::vector<VolumeSlices> slices;
+            slices.push_back({model_object()->volumes.front()->id(), step->slice(zs, throw_on_cancel_callback, primary)});
+            return slices;
+        }
+        return slice_volumes_inner(print->config(), this->config(), this->trafo_centered(), this->model_object()->volumes,
+                                   m_shared_regions->layer_ranges, zs, throw_on_cancel_callback, primary ? &m_belt_min_z : nullptr);
+    };
     std::vector<VolumeSlices> objSliceByVolume;
-    if (!slice_zs.empty()) {
-        objSliceByVolume = slice_volumes_inner(
-            print->config(), this->config(), this->trafo_centered(),
-            this->model_object()->volumes, m_shared_regions->layer_ranges, slice_zs, throw_on_cancel_callback,
-            &m_belt_min_z);
-    }
+    if (!slice_zs.empty())
+        objSliceByVolume = slice_planes(slice_zs, true);
 
-    firstLayerObjSliceByVolume = objSliceByVolume;
+    const ModelVolumePtrs &volumes = this->model_object()->volumes;
+    if (std::count_if(volumes.begin(), volumes.end(), [](const ModelVolume *volume) { return volume->is_model_part(); }) > 1)
+        firstLayerObjSliceByVolume = objSliceByVolume;
+    else {
+        firstLayerObjSliceByVolume.clear();
+        for (const VolumeSlices &volume : objSliceByVolume)
+            firstLayerObjSliceByVolume.push_back({ volume.volume_id, { volume.slices.begin(), volume.slices.begin() + std::min<size_t>(1, volume.slices.size()) } });
+    }
 
     std::vector<std::vector<ExPolygons>> region_slices =
         slices_to_regions(print->config(), *this, this->model_object()->volumes, *m_shared_regions, slice_zs,
@@ -1469,8 +1560,7 @@ void PrintObject::slice_volumes()
             }
         if (any) {
             std::vector<std::vector<ExPolygons>> low = slices_to_regions(print->config(), *this, this->model_object()->volumes,
-                *m_shared_regions, low_zs, slice_volumes_inner(print->config(), this->config(), this->trafo_centered(),
-                    this->model_object()->volumes, m_shared_regions->layer_ranges, low_zs, throw_on_cancel_callback),
+                *m_shared_regions, low_zs, slice_planes(low_zs, false),
                 PrintObject::clip_multipart_objects, throw_on_cancel_callback);
             Nonplanar::HeightField planar_surface;
             Nonplanar::Mask planar_nodes;
@@ -1481,7 +1571,8 @@ void PrintObject::slice_volumes()
                 const BoundingBoxf bounds((bbox.min.head<2>().array() / pitch).floor().matrix() * pitch - Vec2d::Constant(pitch),
                                           (bbox.max.head<2>().array() / pitch).ceil().matrix() * pitch + Vec2d::Constant(pitch));
                 const Nonplanar::HeightField grid(bounds, pitch);
-                planar_surface = Nonplanar::sample_top_surface(mesh.imesh, bbox.max.z() + 1.,
+                planar_surface = step ? step->top_surface(grid, slicing_parameters().object_print_z_min, throw_on_cancel_callback) :
+                    Nonplanar::sample_top_surface(mesh.imesh, bbox.max.z() + 1.,
                     slicing_parameters().object_print_z_min, grid, throw_on_cancel_callback);
                 Nonplanar::Mask candidate(planar_surface.data().size(), 0);
                 for (size_t j = 0; j < candidate.size(); ++j)
@@ -1560,6 +1651,15 @@ void PrintObject::slice_volumes()
                 });
         }
     }
+    if (m_config.widen_round_bottom.value && m_layers.size() > 1 && m_config.raft_layers.value == 0 && !print->config().belt_printer.value) {
+        const std::vector<float> halfway{ float(0.5 * (m_layers[0]->slice_z + m_layers[1]->slice_z)) };
+        ExPolygons               slice;
+        for (std::vector<ExPolygons> &by_layer : slices_to_regions(print->config(), *this, this->model_object()->volumes, *m_shared_regions, halfway,
+                 slice_planes(halfway, false),
+                 PrintObject::clip_multipart_objects, throw_on_cancel_callback))
+            append(slice, std::move(by_layer.front()));
+        widen_first_layer(region_slices, union_ex(slice), m_layers[1]->slice_z - m_layers[0]->slice_z);
+    }
     if (const std::vector<ExPolygons> *native = Nonplanar::NativeSliceOverride::find(this->model_object()->name);
         native != nullptr && region_slices.size() == 1)
         for (size_t layer_id = 0; layer_id < region_slices.front().size(); ++layer_id)
@@ -1619,6 +1719,10 @@ void PrintObject::slice_volumes()
 
     this->apply_conical_overhang();
 
+    if (!m_multiplanar && !m_native_field && !m_field && !print->config().belt_printer.value)
+        fit_sideways_holes(*this);
+    m_print->throw_if_canceled();
+
     if (const auto& volumes = this->model_object()->volumes;
         m_print->config().filament_diameter.size() > 1 &&
         std::find_if(volumes.begin(), volumes.end(), [](const ModelVolume* v) { return !v->mmu_segmentation_facets.empty(); }) != volumes.end()) {
@@ -1647,6 +1751,12 @@ void PrintObject::slice_volumes()
         BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - Fuzzy skin segmentation";
         apply_fuzzy_skin_segmentation(*this, [print]() { print->throw_if_canceled(); });
     }
+
+    merge_hidden_colours(*this);
+    m_print->throw_if_canceled();
+
+    turn_colours_into_line_directions(*this);
+    m_print->throw_if_canceled();
 
     InterlockingGenerator::generate_interlocking_structure(this, [print]() { print->throw_if_canceled(); });
     m_print->throw_if_canceled();
@@ -1953,6 +2063,12 @@ std::vector<Polygons> PrintObject::slice_support_volumes(const ModelVolumeType m
                         *to_merge[i] = union_(*to_merge[i]);
             });
         }
+    }
+    if (model_volume_type == ModelVolumeType::SUPPORT_BLOCKER && m_config.pause_for_inserts.value) {
+        slices.resize(this->layer_count());
+        for (const InsertPocket &pocket : insert_pockets(*this))
+            for (size_t k = pocket.bottom; k <= pocket.roof; ++k)
+                append(slices[k], offset(pocket.outline, float(scale_(1.))));
     }
     return slices;
 }

@@ -45,7 +45,6 @@
 #include "Interface_Static.hxx"
 #include "XCAFDoc_DocumentTool.hxx"
 #include "XCAFDoc_ShapeTool.hxx"
-#include "XCAFApp_Application.hxx"
 #include "NCollection_Sequence.hxx"
 #include "TDF_Label.hxx"
 #include "TopoDS_Solid.hxx"
@@ -259,6 +258,7 @@ Step::Step(fs::path path, ImportStepProgressFn stepFn, StepIsUtf8Fn isUtf8Fn):
 {
     m_path = path.string();
     m_app->NewDocument(TCollection_ExtendedString("BinXCAF"), m_doc);
+    XCAFDoc_DocumentTool::Set(m_doc->Main());
 }
 
 Step::Step(std::string path, ImportStepProgressFn stepFn, StepIsUtf8Fn isUtf8Fn) :
@@ -267,6 +267,7 @@ Step::Step(std::string path, ImportStepProgressFn stepFn, StepIsUtf8Fn isUtf8Fn)
     m_utf8Fn(isUtf8Fn)
 {
     m_app->NewDocument(TCollection_ExtendedString("BinXCAF"), m_doc);
+    XCAFDoc_DocumentTool::Set(m_doc->Main());
 }
 
 Step::~Step()
@@ -320,7 +321,7 @@ Step::Step_Status Step::load()
         load_result = true;
         task_result = true;
     }));
-    while (!task_result) {
+    while (m_stepFn && !task_result) {
         boost::this_thread::sleep_for(boost::chrono::milliseconds(200));
         update_process(LOAD_STEP_STAGE_READ_FILE, progress, 10, cb_cancel);
         if (cb_cancel) {
@@ -470,7 +471,7 @@ Step::Step_Status Step::mesh(Model* model,
         task_result = true;
     }));
 
-    while (!task_result) {
+    while (m_stepFn && !task_result) {
         boost::this_thread::sleep_for(boost::chrono::milliseconds(300));
         if (progress_2 > 0) {
             update_process(LOAD_STEP_STAGE_GET_MESH, static_cast<int>(progress_2 * 100), 100, cb_cancel);

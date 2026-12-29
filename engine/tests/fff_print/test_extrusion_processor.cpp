@@ -5,7 +5,6 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
-#include <catch2/benchmark/catch_benchmark.hpp>
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/GCode.hpp"
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
@@ -22,7 +21,7 @@
 #include "libslic3r/Line.hpp"
 #include "libslic3r/Point.hpp"
 #include <cstddef>
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Config.hpp"
@@ -667,13 +666,4 @@ TEST_CASE("Caged external overhangs are slowed when printed by object or through
     info_feed_rates("caged slope", feed_rates);
     REQUIRE_FALSE(feed_rates.empty());
     REQUIRE(*std::max_element(feed_rates.begin(), feed_rates.end()) < caged_slow_speed * MM_PER_MIN);
-}
-
-TEST_CASE("Benchmark caged overhang interior sampling", "[ExtrusionProcessor][!benchmark]"){
-    const char* wall_generator = GENERATE("classic", "arachne");
-
-    BENCHMARK(wall_generator)
-    {
-        return caged_overhang_gcode(wall_generator);
-    };
 }

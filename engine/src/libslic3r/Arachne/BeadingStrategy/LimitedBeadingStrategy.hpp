@@ -4,6 +4,8 @@
 #ifndef LIMITED_BEADING_STRATEGY_H
 #define LIMITED_BEADING_STRATEGY_H
 
+#include <optional>
+
 #include <string>
 
 #include "BeadingStrategy.hpp"
@@ -32,6 +34,9 @@ public:
 protected:
     const coord_t max_bead_count;
     const BeadingStrategyPtr parent;
+
+private:
+    mutable std::optional<Beading> m_full;
 };
 
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
@@ -128,6 +129,7 @@ def main():
     ap.add_argument('--output', required=True, type=Path)
     ap.add_argument('--reference', type=Path)
     ap.add_argument('--command-prefix', default='[]')
+    ap.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     args = ap.parse_args()
     command_prefix = json.loads(args.command_prefix)
     if not isinstance(command_prefix, list) or not all(isinstance(item, str) for item in command_prefix):
@@ -152,7 +154,9 @@ def main():
               'binary_sha256': digest(args.tool), 'resources_sha256': resources_hash, 'resource_file_count': resources_count, 'platform': {'os': {'win32':'windows','darwin':'darwin','linux':'linux'}[sys.platform], 'arch': {'AMD64':'x86_64','x86_64':'x86_64','aarch64':'arm64','arm64':'arm64'}[__import__('platform').machine()]},
               'audits': {}, 'identity': {}, 'ready': False}
     write(args.output/'qualification.json', result)
-    for name, case in cases.items():
+
+    def run_case(name, case):
+        audited = identity = None
         out = args.output/name
         out.mkdir(exist_ok=True)
         (out/'data').mkdir(exist_ok=True)
@@ -191,20 +195,35 @@ def main():
             contacts = pc['clearance'].get('hit_moves')
             hits = 0 if checks.get('clearance_0_hits') is True else contacts
             good = pc.get('ok') is True and passed == len(checks) == case['audit_checks'] and hits == 0 and verifier_hits == 0 and machine_hits == 0
-            result['audits'][name] = {'passed': passed, 'total': len(checks), 'expected': case['audit_checks'],
-                                     'hit_moves': hits, 'clearance_hit_moves': hits, 'contact_moves': contacts,
-                                     'collision_tolerance': pc['clearance'].get('collision_tolerance'),
-                                     'verifier': verifier, 'ok': good, 'gcode_sha256': digest(out/'out.gcode'),
-                                     'package_sha256': digest(out/'out.gcode.3mf'), 'report_sha256': digest(out/'print_check.json')}
-            write(args.output/'qualification.json', result)
+            audited = {'passed': passed, 'total': len(checks), 'expected': case['audit_checks'],
+                       'hit_moves': hits, 'clearance_hit_moves': hits, 'contact_moves': contacts,
+                       'collision_tolerance': pc['clearance'].get('collision_tolerance'),
+                       'verifier': verifier, 'ok': good, 'gcode_sha256': digest(out/'out.gcode'),
+                       'package_sha256': digest(out/'out.gcode.3mf'), 'report_sha256': digest(out/'print_check.json')}
             if not good:
-                raise RuntimeError(f'{name}: reference audit failed')
+                return audited, identity
         if args.reference:
-            result['identity'][name] = compare_case(args.reference/name, out)
+            identity = compare_case(args.reference/name, out)
             if name in {'benchy','benchy_flat'}:
-                result['identity'][name]['geometry'] = geometry.compare(args.reference/name/'out.gcode',out/'out.gcode')
-            write(args.output/'qualification.json', result)
-        print(name, json.dumps(result['audits'].get(name, result['identity'].get(name, {}))), flush=True)
+                identity['geometry'] = geometry.compare(args.reference/name/'out.gcode',out/'out.gcode')
+        return audited, identity
+
+    with ThreadPoolExecutor(max(1, min(args.jobs, len(cases)))) as pool:
+        futures = {name: pool.submit(run_case, name, case) for name, case in cases.items()}
+        try:
+            for name, future in futures.items():
+                audited, identity = future.result()
+                if audited:
+                    result['audits'][name] = audited
+                if identity:
+                    result['identity'][name] = identity
+                write(args.output/'qualification.json', result)
+                if audited and not audited['ok']:
+                    raise RuntimeError(f'{name}: reference audit failed')
+                print(name, json.dumps(audited or identity or {}), flush=True)
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
     if digest(args.tool) != result['binary_sha256'] or resource_digest(args.resources)[0] != resources_hash:
         raise RuntimeError('Engine or resources changed during qualification')
     expected_audits = {name for name, case in cases.items() if case['audit_checks']}

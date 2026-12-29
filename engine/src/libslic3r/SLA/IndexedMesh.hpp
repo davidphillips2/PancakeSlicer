@@ -12,9 +12,6 @@
 
 #include <libslic3r/Point.hpp>
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-  #include "libslic3r/SLA/Hollowing.hpp"
-#endif
 
 struct indexed_triangle_set;
 
@@ -34,9 +31,6 @@ class IndexedMesh {
     
     std::unique_ptr<AABBImpl> m_aabb;
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-    std::vector<DrainHole> m_holes;
-#endif
 
     template<class M> void init(const M &mesh, bool calculate_epsilon);
 
@@ -95,13 +89,6 @@ public:
         }
     };
 
-#ifdef SLIC3R_HOLE_RAYCASTER
-    void load_holes(const std::vector<DrainHole>& holes) {
-        m_holes = holes;
-    }
-
-    hit_result filter_hits(const std::vector<IndexedMesh::hit_result>& obj_hits) const;
-#endif
 
     void enable_column_cache();
 

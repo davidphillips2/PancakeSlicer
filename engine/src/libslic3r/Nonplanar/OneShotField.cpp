@@ -1,4 +1,6 @@
 #include "OneShotField.hpp"
+#include "FieldProfile.hpp"
+#include "OrientationField.hpp"
 #include "libslic3r/Nonplanar/Research.hpp"
 #include "Sha256.hpp"
 
@@ -16,6 +18,7 @@
 #include "StudentNet.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/format.hpp"
+#include "libslic3r/I18N.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/GCode/ToolKinematics.hpp"
 #include "libslic3r/LocalesUtils.hpp"
@@ -694,7 +697,7 @@ bool admit_time_cut(const PrintObject &object, OneShotState &state, std::vector<
     for (NpField &c : cuts) {
         OneShotState trial = state;
         trial.solved       = std::make_shared<const NpField>(std::move(c));
-        trial.z_only       = in_plane_spread(*trial.solved) < OneShotState::ZOnlySpread;
+        trial.z_only       = in_plane_spread(*trial.solved) < PlanarFieldSpread;
         if (!trial.z_only)
             continue;
         double        t_native;
@@ -818,7 +821,7 @@ bool admit_lean_offer(const PrintObject &object, OneShotState &state, std::vecto
     if (!best)
         return false;
     state.solved = best;
-    state.z_only = in_plane_spread(*best) < OneShotState::ZOnlySpread;
+    state.z_only = in_plane_spread(*best) < PlanarFieldSpread;
     state.time_cut_note += ", the lean adopted";
     return true;
 }
@@ -1028,30 +1031,99 @@ void measured_export_check(PrintObject &object, OneShotState &state, const std::
     state.measured_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-double in_plane_spread(const NpField &f)
+void solve_oneshot(PrintObject &object)
 {
-    double spread = 0.;
-    for (size_t k = 0; k < f.dims[2]; ++k) {
-        double lo = Inf, hi = -Inf;
-        for (size_t i = 0; i < f.dims[0]; ++i)
-            for (size_t j = 0; j < f.dims[1]; ++j)
-                lo = std::min(lo, double(f.phi[f.index(i, j, k)])), hi = std::max(hi, double(f.phi[f.index(i, j, k)]));
-        spread = std::max(spread, 0.5 * (hi - lo));
-    }
-    return spread;
+    OneShotState &state = object.oneshot_state();
+    if (state.solved || take_injected_oneshot(state))
+        return;
+    auto solve = [&object, &state]() {
+        const std::unique_ptr<ToolKinematics> kinematics = make_tool_kinematics(object.print()->config());
+        const double max_tilt = std::max(0., field_tilt_budget(*kinematics) - Geometry::deg2rad(5.));
+        OneShotAbortReason   abort;
+        NpField              field;
+        std::vector<NpField> time_cut;
+        const bool           anchor = state.measured_anchor || state.offer == OneShotState::Offer::Control;
+        if (state.raw && state.raw->cap_scale == state.cap_scale && state.raw->anchor == anchor) {
+            field    = state.raw->field;
+            time_cut = state.raw->time_cut;
+        } else try {
+            field = one_shot_field(object, slicing_frame_mesh(object), max_tilt, [&object]() { throw_if_canceled(object); }, state.student,
+                                   state.polish_k, abort, &time_cut);
+            if (abort.kind == OneShotAbort::None)
+                state.raw = std::make_shared<const OneShotState::RawSolve>(OneShotState::RawSolve{ field, time_cut, state.cap_scale, anchor });
+        } catch (const std::bad_alloc &) {
+            throw Slic3r::SlicingError(Slic3r::format(_u8L("One-shot field ran out of memory on %1%."),
+                                                      object.model_object()->name));
+        }
+        if (abort.kind == OneShotAbort::Infeasible)
+            throw Slic3r::SlicingError(Slic3r::format(_u8L("One-shot field went out of bounds on %1% (%2%)."),
+                                                      object.model_object()->name, abort.what));
+        if (abort.kind != OneShotAbort::None)
+            throw Slic3r::SlicingError(Slic3r::format(_u8L("One-shot field hit its safety cap on %1% (%2%)."),
+                                                      object.model_object()->name, abort.what));
+        state.solved                  = std::make_shared<const NpField>(std::move(field));
+        state.z_only                  = in_plane_spread(*state.solved) < PlanarFieldSpread;
+        state.max_time_ratio_override = max_time_ratio_override();
+        state.time_cut_note.clear();
+        state.auto_weighed = false;
+        state.route.reset();
+        state.plinth_layers = 0;
+        admit_lean_offer(object, state, time_cut);
+        admit_time_cut(object, state, time_cut);
+        if (state.offer == OneShotState::Offer::Auto)
+            return;
+        if (state.offer != OneShotState::Offer::Control)
+            choose_route(object, state);
+    };
+    solve();
+    measured_export_check(object, state, [&state, &solve]() {
+        state.solved.reset();
+        solve();
+    });
 }
 
-constexpr double TopSpreadLayers = 6.;
+namespace {
 
-static std::vector<double> tops_profile(const std::vector<double> &tops)
+double solved_term(const OneShotState &state, const char *name)
 {
-    std::vector<double> out { 0., tops.front() };
-    for (size_t j = 1; j < tops.size(); ++j) {
-        const double below = tops[j - 1], h = tops[j] - below;
-        out.insert(out.end(), { below, h, tops[j] - 1e-4, h });
-    }
-    out.insert(out.end(), { tops.back(), out.back() });
+    if (state.solved)
+        for (const auto &[key, value] : state.solved->terms)
+            if (key == name)
+                return value;
+    return 0.;
+}
+
+}
+
+double OneShotState::time_ratio() const { return solved_term(*this, "stat_T_ratio"); }
+double OneShotState::time_cap() const { return solved_term(*this, "stat_T_cap"); }
+
+std::string OneShotState::offers() const
+{
+    std::string out;
+    if (!solved)
+        return out;
+    out += time_cut_note;
+    const std::string prefix = "stat_offer_J_";
+    for (const auto &[key, value] : solved->terms)
+        if (key.compare(0, prefix.size(), prefix) == 0) {
+            const std::string name = key.substr(prefix.size());
+            out += (out.empty() ? ", offers: " : ", ") + name + " " +
+                   (std::isnan(value) ? std::string("none") :
+                                        Slic3r::format("J %1$.0f %2%", value,
+                                                       solved_term(*this, ("stat_offer_feasible_" + name).c_str()) > 0.5 ? "feasible" : "infeasible"));
+        }
     return out;
+}
+
+std::string OneShotState::floating_decision() const
+{
+    if (std::isnan(measured_floating))
+        return {};
+    return Slic3r::format(", floating %1$.1f mm (control %2%) -> %3%", measured_floating,
+                          std::isnan(control_floating) ? std::string("not sliced: under any bar") : Slic3r::format("%1$.1f", control_floating),
+                          offer == Offer::Control ? "control" : offer == Offer::NormalSupport ? "normal(auto) support" : offer == Offer::Auto ? "Auto" :
+                          offer == Offer::Planar ? "planar" : "body");
 }
 
 static std::vector<double> capped_tops(const std::vector<double> &tops, double min_h, double max_h)
@@ -1088,124 +1160,6 @@ static std::vector<double> capped_tops(const std::vector<double> &tops, double m
         out.push_back(below);
     }
     return out;
-}
-
-std::vector<double> layer_profile(const NpField &f, double first_layer, double top, double min_h, double max_h,
-                                  const std::vector<std::pair<double, double>> &planar_bands, double planar_h)
-{
-    if (!f.layer_tops.empty())
-        return tops_profile(f.layer_tops);
-    std::vector<double> z(f.dims[2]), phi(f.dims[2]);
-    for (size_t k = 0; k < f.dims[2]; ++k) {
-        double sum = 0.;
-        for (size_t i = 0; i < f.dims[0]; ++i)
-            for (size_t j = 0; j < f.dims[1]; ++j)
-                sum += f.phi[f.index(i, j, k)];
-        z[k]   = f.node(0, 0, k).z();
-        phi[k] = sum / double(f.dims[0] * f.dims[1]);
-    }
-    auto inverse = [&](double level) {
-        for (size_t k = 1; k < z.size(); ++k)
-            if (phi[k] >= level)
-                return z[k - 1] + (z[k] - z[k - 1]) * (level - phi[k - 1]) / std::max(phi[k] - phi[k - 1], 1e-12);
-        return z.back() + (level - phi.back());
-    };
-    std::vector<double> out { 0., first_layer };
-    double              below = first_layer;
-    for (int j = 1; below < top - 1e-6; ++j) {
-        double h = std::clamp(inverse(first_layer + j * f.h) - below, min_h, max_h);
-        if (planar_h > 0. && std::any_of(planar_bands.begin(), planar_bands.end(),
-                                         [&](const auto &b) { return below + h > b.first && below < b.second; })) {
-            const double next = first_layer + std::ceil((below + min_h - first_layer) / planar_h - 1e-6) * planar_h;
-            h = std::min(next - below, max_h);
-            while (inverse(first_layer + (j + 1) * f.h) < below + h + min_h)
-                ++j;
-        }
-        if (const double rest = top - below; rest - h < std::max(min_h, 0.5 * f.h))
-            h = rest <= max_h ? rest : 0.5 * rest;
-        if (smooth_layers() && planar_h <= 0.) {
-            const double rest = top - below, h0 = std::clamp(inverse(first_layer + j * f.h) - below, min_h, max_h);
-            if (rest < TopSpreadLayers * h0 && rest > h0 + 1e-6) {
-                size_t parts = size_t(std::ceil(rest / h0 - 1e-9));
-                while (parts > 1 && rest / double(parts) < min_h)
-                    --parts;
-                h = std::min(rest / double(std::max<size_t>(parts, 1)), max_h);
-            }
-        }
-        out.insert(out.end(), { below, h, std::min(below + h, top) - 1e-4, h });
-        below += h;
-    }
-    out.insert(out.end(), { top, out.back() });
-    return out;
-}
-
-std::vector<std::pair<double, double>> supported_underside_bands(const indexed_triangle_set &mesh, int threshold_deg, double band)
-{
-    const double cos_s = std::cos(double(threshold_deg) * M_PI / 180.);
-    float        bed   = std::numeric_limits<float>::max();
-    for (const stl_vertex &v : mesh.vertices)
-        bed = std::min(bed, v.z());
-    std::vector<std::pair<double, double>> bands;
-    for (const stl_triangle_vertex_indices &t : mesh.indices) {
-        const Vec3d a = mesh.vertices[t[0]].cast<double>(), b = mesh.vertices[t[1]].cast<double>(), c = mesh.vertices[t[2]].cast<double>();
-        const Vec3d n = (b - a).cross(c - a);
-        const double lo = std::min({ a.z(), b.z(), c.z() }), hi = std::max({ a.z(), b.z(), c.z() });
-        if (n.norm() > 1e-9 && -n.z() >= cos_s * n.norm() && lo > double(bed) + EPSILON)
-            bands.emplace_back(lo - band, hi + band);
-    }
-    std::sort(bands.begin(), bands.end());
-    std::vector<std::pair<double, double>> merged;
-    for (const auto &b : bands)
-        if (!merged.empty() && b.first <= merged.back().second)
-            merged.back().second = std::max(merged.back().second, b.second);
-        else
-            merged.push_back(b);
-    return merged;
-}
-
-namespace {
-
-double solved_term(const OneShotState &state, const char *name)
-{
-    if (state.solved)
-        for (const auto &[key, value] : state.solved->terms)
-            if (key == name)
-                return value;
-    return 0.;
-}
-
-}
-
-double OneShotState::time_ratio() const { return solved_term(*this, "stat_T_ratio"); }
-double OneShotState::time_cap() const { return solved_term(*this, "stat_T_cap"); }
-bool OneShotState::combine_infill() const { return solved_term(*this, "stat_infill_separate") < 0.5; }
-
-std::string OneShotState::offers() const
-{
-    std::string out;
-    if (!solved)
-        return out;
-    out += time_cut_note;
-    const std::string prefix = "stat_offer_J_";
-    for (const auto &[key, value] : solved->terms)
-        if (key.compare(0, prefix.size(), prefix) == 0) {
-            const std::string name = key.substr(prefix.size());
-            out += (out.empty() ? ", offers: " : ", ") + name + " " +
-                   (std::isnan(value) ? std::string("none") :
-                                        Slic3r::format("J %1$.0f %2%", value,
-                                                       solved_term(*this, ("stat_offer_feasible_" + name).c_str()) > 0.5 ? "feasible" : "infeasible"));
-        }
-    return out;
-}
-
-std::string OneShotState::floating_decision() const
-{
-    if (std::isnan(measured_floating))
-        return {};
-    return Slic3r::format(", floating %1$.1f mm (control %2%) -> %3%", measured_floating,
-                          std::isnan(control_floating) ? std::string("not sliced: under any bar") : Slic3r::format("%1$.1f", control_floating),
-                          offer == Offer::Control ? "control" : offer == Offer::NormalSupport ? "normal(auto) support" : offer == Offer::Auto ? "Auto" :
-                          offer == Offer::Planar ? "planar" : "body");
 }
 
 NpField one_shot_field(const PrintObject &object, const indexed_triangle_set &mesh, double tilt_max, const std::function<void()> &cancel,
@@ -2524,7 +2478,7 @@ bool choose_route_once(PrintObject &object, OneShotState &state, double fan_step
                 for (const stl_vertex &v : mesh.vertices)
                     box.merge(v.cast<double>());
                 NpField given = load_npfield_for(o->root_phi, box, plate_offset(object));
-                if (given.layer_tops.empty() && !(in_plane_spread(given) < OneShotState::ZOnlySpread))
+                if (given.layer_tops.empty() && !(in_plane_spread(given) < PlanarFieldSpread))
                     throw Slic3r::RuntimeError("it is not z-only and carries no layer tops, and a route's root prints planar layers");
                 o->root = std::make_shared<const NpField>(std::move(given));
                 log << "offer " << o->cuts << ": its root prints the arm's field; ";

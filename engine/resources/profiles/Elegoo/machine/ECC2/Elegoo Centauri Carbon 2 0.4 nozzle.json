@@ -5,6 +5,7 @@
 	"from": "system",
 	"setting_id": "hjSig28o75Oxgd7J",
 	"instantiation": "true",
+	"nonplanar_head": "elegoo-centauri-carbon-2",
 	"nozzle_diameter": [
 		"0.4"
 	],

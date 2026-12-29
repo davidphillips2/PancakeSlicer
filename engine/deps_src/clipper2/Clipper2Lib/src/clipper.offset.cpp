@@ -9,6 +9,7 @@
 
 #include "clipper2/clipper.h"
 #include "clipper2/clipper.offset.h"
+#include "clipper.wide.h"
 
 #ifdef USINGZ
 namespace Clipper2Lib_Z {
@@ -141,8 +142,15 @@ inline void NegatePath(PathD& path)
 //------------------------------------------------------------------------------
 
 ClipperOffset::Group::Group(const Paths64& _paths, JoinType _join_type, EndType _end_type):
-	paths_in(_paths), join_type(_join_type), end_type(_end_type)
+	paths_in(_paths), join_type(_join_type), end_type(_end_type) {}
+
+ClipperOffset::Group::Group(Paths64&& _paths, JoinType _join_type, EndType _end_type):
+	paths_in(std::move(_paths)), join_type(_join_type), end_type(_end_type) {}
+
+void ClipperOffset::Group::Prepare()
 {
+	if (is_prepared) return;
+	is_prepared = true;
 	bool is_joined =
 		(end_type == EndType::Polygon) ||
 		(end_type == EndType::Joined);
@@ -153,21 +161,14 @@ ClipperOffset::Group::Group(const Paths64& _paths, JoinType _join_type, EndType 
 	{
 		bool is_neg_area;
 		GetLowestClosedPathInfo(paths_in, lowest_path_idx, is_neg_area);
-		// the lowermost path must be an outer path, so if its orientation is negative,
-		// then flag the whole group is 'reversed' (will negate delta etc.)
-		// as this is much more efficient than reversing every path.
-    is_reversed = lowest_path_idx.has_value() && is_neg_area;
+		is_reversed = lowest_path_idx.has_value() && is_neg_area;
 	}
 	else
 	{
-    lowest_path_idx.reset();
+		lowest_path_idx.reset();
 		is_reversed = false;
 	}
 }
-
-//------------------------------------------------------------------------------
-// ClipperOffset methods
-//------------------------------------------------------------------------------
 
 void ClipperOffset::AddPath(const Path64& path, JoinType jt_, EndType et_)
 {
@@ -180,8 +181,133 @@ void ClipperOffset::AddPaths(const Paths64 &paths, JoinType jt_, EndType et_)
     groups_.emplace_back(paths, jt_, et_);
 }
 
+void ClipperOffset::AddPaths(Paths64&& paths, JoinType jt_, EndType et_)
+{
+	if (paths.size() == 0) return;
+    groups_.emplace_back(std::move(paths), jt_, et_);
+}
+
+#ifdef CLIPPER2_LANES
+LANE_TARGET static inline __m512d Times(__m512d a, __m512d b)
+{
+	return _mm512_mul_round_pd(a, b, _MM_FROUND_CUR_DIRECTION);
+}
+
+LANE_TARGET static inline void Zip(void* points, __m512i x, __m512i y)
+{
+	_mm512_storeu_si512(points, _mm512_permutex2var_epi64(x, _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11), y));
+	_mm512_storeu_si512(static_cast<char*>(points) + 64, _mm512_permutex2var_epi64(x, _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15), y));
+}
+
+LANE_TARGET static void UnitNormals(const Point64* points, PointD* normals)
+{
+	__m512i x, y, next_x, next_y;
+	Unzip(points, x, y);
+	Unzip(points + 1, next_x, next_y);
+	const __mmask8 apart = _mm512_cmpneq_epi64_mask(x, next_x) | _mm512_cmpneq_epi64_mask(y, next_y);
+	const __m512d dx = _mm512_cvtepi64_pd(_mm512_sub_epi64(next_x, x));
+	const __m512d dy = _mm512_cvtepi64_pd(_mm512_sub_epi64(next_y, y));
+	const __m512d length = _mm512_sqrt_pd(_mm512_add_pd(Times(dx, dx), Times(dy, dy)));
+	const __m512d inverse = _mm512_div_pd(_mm512_set1_pd(1.0), length);
+	const __m512d normal_y = _mm512_xor_pd(Times(dx, inverse), _mm512_set1_pd(-0.0));
+	Zip(normals, _mm512_maskz_mov_epi64(apart, _mm512_castpd_si512(Times(dy, inverse))),
+		_mm512_maskz_mov_epi64(apart, _mm512_castpd_si512(normal_y)));
+}
+
+static void BuildNormalsWide(const Path64& path, PathD& norms)
+{
+	const size_t count = path.size();
+	norms.resize(count);
+	size_t i = 0;
+	for (; i + 9 <= count; i += 8) UnitNormals(path.data() + i, norms.data() + i);
+	if (i == count) return;
+	Point64 points[9];
+	PointD normals[8];
+	std::copy(path.begin() + i, path.end(), points);
+	std::fill(points + count - i, points + 9, path.front());
+	UnitNormals(points, normals);
+	std::copy(normals, normals + count - i, norms.begin() + i);
+}
+
+LANE_TARGET static __mmask8 SingleCorners(const Point64* points, const PointD* normals, double delta, double least_cos, Point64* out)
+{
+	__m512i prev_x, prev_y, x, y, next_x, next_y, prev_nx, prev_ny, nx, ny;
+	Unzip(points, prev_x, prev_y);
+	Unzip(points + 1, x, y);
+	Unzip(points + 2, next_x, next_y);
+	Unzip(normals, prev_nx, prev_ny);
+	Unzip(normals + 1, nx, ny);
+	const __m512d kx = _mm512_castsi512_pd(prev_nx), ky = _mm512_castsi512_pd(prev_ny);
+	const __m512d jx = _mm512_castsi512_pd(nx), jy = _mm512_castsi512_pd(ny);
+	const __m512d sines = _mm512_sub_pd(Times(jy, kx), Times(ky, jx));
+	const __m512d cosines = _mm512_add_pd(Times(jx, kx), Times(jy, ky));
+	const __m512d deltas = _mm512_set1_pd(delta);
+	const __m512d turns = _mm512_add_pd(_mm512_set1_pd(1.0), cosines);
+	const __mmask8 apart = _mm512_cmpneq_epi64_mask(x, prev_x) | _mm512_cmpneq_epi64_mask(y, prev_y);
+	const __mmask8 concave = _mm512_cmp_pd_mask(cosines, _mm512_set1_pd(-0.999), _CMP_GT_OQ) &
+		_mm512_cmp_pd_mask(Times(sines, deltas), _mm512_setzero_pd(), _CMP_LT_OQ);
+	const __m512d reach = _mm512_div_pd(_mm512_abs_pd(Times(deltas, sines)), turns);
+	const __m512d needed = Times(Times(_mm512_set1_pd(4.0), reach), reach);
+	const __m512d back_x = _mm512_cvtepi64_pd(_mm512_sub_epi64(prev_x, x)), back_y = _mm512_cvtepi64_pd(_mm512_sub_epi64(prev_y, y));
+	const __m512d ahead_x = _mm512_cvtepi64_pd(_mm512_sub_epi64(x, next_x)), ahead_y = _mm512_cvtepi64_pd(_mm512_sub_epi64(y, next_y));
+	const __mmask8 crowded =
+		_mm512_cmp_pd_mask(needed, _mm512_add_pd(Times(back_x, back_x), Times(back_y, back_y)), _CMP_GT_OQ) |
+		_mm512_cmp_pd_mask(needed, _mm512_add_pd(Times(ahead_x, ahead_x), Times(ahead_y, ahead_y)), _CMP_GT_OQ);
+	const __mmask8 mitered = _mm512_cmp_pd_mask(cosines, _mm512_set1_pd(least_cos), _CMP_GT_OQ);
+	const __m512d scale = _mm512_div_pd(deltas, turns);
+	const __m512d far_x = _mm512_add_pd(_mm512_cvtepi64_pd(x), Times(_mm512_add_pd(kx, jx), scale));
+	const __m512d far_y = _mm512_add_pd(_mm512_cvtepi64_pd(y), Times(_mm512_add_pd(ky, jy), scale));
+	const __m512d most = _mm512_set1_pd(4e18), half = _mm512_set1_pd(0.5), minus_half = _mm512_set1_pd(-0.5);
+	const __mmask8 fits = _mm512_cmp_pd_mask(_mm512_abs_pd(far_x), most, _CMP_LT_OQ) & _mm512_cmp_pd_mask(_mm512_abs_pd(far_y), most, _CMP_LT_OQ);
+	const __m512i one = _mm512_set1_epi64(1);
+	__m512i whole_x = _mm512_cvttpd_epi64(far_x), whole_y = _mm512_cvttpd_epi64(far_y);
+	const __m512d rest_x = _mm512_sub_pd(far_x, _mm512_cvtepi64_pd(whole_x)), rest_y = _mm512_sub_pd(far_y, _mm512_cvtepi64_pd(whole_y));
+	whole_x = _mm512_mask_add_epi64(whole_x, _mm512_cmp_pd_mask(rest_x, half, _CMP_GE_OQ), whole_x, one);
+	whole_x = _mm512_mask_sub_epi64(whole_x, _mm512_cmp_pd_mask(rest_x, minus_half, _CMP_LE_OQ), whole_x, one);
+	whole_y = _mm512_mask_add_epi64(whole_y, _mm512_cmp_pd_mask(rest_y, half, _CMP_GE_OQ), whole_y, one);
+	whole_y = _mm512_mask_sub_epi64(whole_y, _mm512_cmp_pd_mask(rest_y, minus_half, _CMP_LE_OQ), whole_y, one);
+	Zip(out, whole_x, whole_y);
+	return apart & fits & ((concave & ~crowded) | (~concave & mitered));
+}
+
+void ClipperOffset::OffsetCorners(const Path64& path)
+{
+	const size_t count = path.size();
+	const double least_cos = join_type_ == JoinType::Round ? 2.0 :
+		join_type_ == JoinType::Miter ? std::min(0.999, temp_lim_ - 1) : 0.999;
+	Point64 points[10], block[8];
+	PointD normals[9];
+	for (size_t j = 0; j < count; j += 8)
+	{
+		const size_t used = std::min<size_t>(8, count - j);
+		__mmask8 single;
+		if (j > 0 && j + 9 <= count)
+			single = SingleCorners(path.data() + j - 1, norms.data() + j - 1, group_delta_, least_cos, block);
+		else
+		{
+			for (size_t i = 0; i < used + 2; ++i) points[i] = path[j + i == 0 ? count - 1 : j + i > count ? 0 : j + i - 1];
+			for (size_t i = 0; i < used + 1; ++i) normals[i] = norms[j + i == 0 ? count - 1 : j + i - 1];
+			std::fill(points + used + 2, points + 10, points[used + 1]);
+			std::fill(normals + used + 1, normals + 9, normals[used]);
+			single = SingleCorners(points, normals, group_delta_, least_cos, block);
+		}
+		if (single == 0xff && used == 8)
+		{
+			path_out.insert(path_out.end(), block, block + 8);
+			continue;
+		}
+		for (size_t i = 0; i < used; ++i)
+			if (single >> i & 1) path_out.push_back(block[i]);
+			else OffsetCorner(path, j + i, j + i ? j + i - 1 : count - 1, j + i + 1 == count ? 0 : j + i + 1);
+	}
+}
+#endif
+
 void ClipperOffset::BuildNormals(const Path64& path)
 {
+#ifdef CLIPPER2_LANES
+	if (use_lanes && !path.empty()) return BuildNormalsWide(path, norms);
+#endif
 	norms.clear();
 	norms.reserve(path.size());
 	if (path.size() == 0) return;
@@ -374,12 +500,9 @@ void ClipperOffset::OffsetPoint(Group& group, const Path64& path, size_t j, size
 		DoSquare(path, j, k);
 }
 
-// Orca: join concave corners at the crossing of both edge offsets where safe, 3-point loops make dense inward offsets slow.
 static bool OffsetConcaveCrossing(const Path64& path, const PathD& norms, size_t j, size_t k, size_t next,
-	double delta, Path64& path_out)
+	double delta, double sin_a, double cos_a, Path64& path_out)
 {
-	const double sin_a = CrossProduct(norms[j], norms[k]);
-	const double cos_a = DotProduct(norms[j], norms[k]);
 	if (cos_a <= -0.999 || sin_a * delta >= 0) return false;
 	const double x = std::fabs(delta * sin_a) / (1 + cos_a);
 	if (4 * x * x > DistanceSqr(path[k], path[j]) || 4 * x * x > DistanceSqr(path[j], path[next])) return false;
@@ -392,14 +515,66 @@ static bool OffsetConcaveCrossing(const Path64& path, const PathD& norms, size_t
 	return true;
 }
 
+void ClipperOffset::OffsetCorner(const Path64& path, size_t j, size_t k, size_t next)
+{
+	if (path[j] == path[k]) return;
+	double sin_a = CrossProduct(norms[j], norms[k]);
+	double cos_a = DotProduct(norms[j], norms[k]);
+	if (OffsetConcaveCrossing(path, norms, j, k, next, group_delta_, sin_a, cos_a, path_out)) return;
+	if (sin_a > 1.0) sin_a = 1.0;
+	else if (sin_a < -1.0) sin_a = -1.0;
+	if (std::fabs(group_delta_) <= floating_point_tolerance)
+	{
+		path_out.emplace_back(path[j]);
+		return;
+	}
+	if (cos_a > -0.999 && (sin_a * group_delta_ < 0))
+	{
+#ifdef USINGZ
+		path_out.emplace_back(GetPerpendic(path[j], norms[k], group_delta_), path[j].z);
+		path_out.emplace_back(path[j]);
+		path_out.emplace_back(GetPerpendic(path[j], norms[j], group_delta_), path[j].z);
+#else
+		path_out.emplace_back(GetPerpendic(path[j], norms[k], group_delta_));
+		path_out.emplace_back(path[j]);
+		path_out.emplace_back(GetPerpendic(path[j], norms[j], group_delta_));
+#endif
+	}
+	else if (cos_a > 0.999 && join_type_ != JoinType::Round)
+		DoMiter(path, j, k, cos_a);
+	else if (join_type_ == JoinType::Miter)
+	{
+		if (cos_a > temp_lim_ - 1) DoMiter(path, j, k, cos_a);
+		else DoSquare(path, j, k);
+	}
+	else if (join_type_ == JoinType::Round)
+		DoRound(path, j, k, std::atan2(sin_a, cos_a));
+	else if (join_type_ == JoinType::Bevel)
+		DoBevel(path, j, k);
+	else
+		DoSquare(path, j, k);
+}
+
 void ClipperOffset::OffsetPolygon(Group& group, const Path64& path)
 {
 	path_out.clear();
-	for (Path64::size_type j = 0, k = path.size() - 1; j < path.size(); k = j, ++j)
-		if (deltaCallback64_ || path[j] == path[k] ||
-			!OffsetConcaveCrossing(path, norms, j, k, j + 1 == path.size() ? 0 : j + 1, group_delta_, path_out))
+	path_out.reserve(path.size());
+	const size_t n = path.size();
+	if (deltaCallback64_)
+	{
+		for (size_t j = 0, k = n - 1; j < n; k = j, ++j)
 			OffsetPoint(group, path, j, k);
-    solution->emplace_back(path_out);
+	}
+#ifdef CLIPPER2_LANES
+	else if (use_lanes && std::fabs(group_delta_) > floating_point_tolerance)
+		OffsetCorners(path);
+#endif
+	else
+	{
+		for (size_t j = 0, k = n - 1; j < n; k = j, ++j)
+			OffsetCorner(path, j, k, j + 1 == n ? 0 : j + 1);
+	}
+	solution->emplace_back(std::move(path_out));
 }
 
 void ClipperOffset::OffsetOpenJoined(Group& group, const Path64& path)
@@ -474,7 +649,7 @@ void ClipperOffset::OffsetOpenPath(Group& group, const Path64& path)
 
 	for (size_t j = highI -1, k = highI; j > 0; k = j, --j)
 		OffsetPoint(group, path, j, k);
-    solution->emplace_back(path_out);
+    solution->emplace_back(std::move(path_out));
 }
 
 void ClipperOffset::DoGroupOffset(Group& group)
@@ -600,6 +775,13 @@ void ClipperOffset::ExecuteInternal(double delta)
 {
 	error_code_ = 0;
 	if (groups_.size() == 0) return;
+#ifndef USINGZ
+	if (groups_.size() == 1 && !deltaCallback64_ && groups_[0].end_type == EndType::Polygon &&
+		(groups_[0].join_type == JoinType::Miter || groups_[0].join_type == JoinType::Square) &&
+		FlatSweepOffset(groups_[0].paths_in, delta, groups_[0].join_type == JoinType::Square ? 1.0 : miter_limit_,
+			preserve_collinear_, reverse_solution_, solution, solution_tree)) return;
+#endif
+	for (Group& group : groups_) group.Prepare();
 	solution->reserve(CalcSolutionCapacity());
 
 	if (std::abs(delta) < 0.5) // ie: offset is insignificant
@@ -630,10 +812,32 @@ void ClipperOffset::ExecuteInternal(double delta)
 	if (!solution->size()) return;
 
 	bool paths_reversed = CheckReverseOrientation();
-	//clean up self-intersections ...
-	Clipper64 c;
+	thread_local Clipper64 tl_c;
+	thread_local bool tl_c_in_use = false;
+	struct ScopedOffsetClipper {
+		Clipper64* ptr;
+		bool borrowed;
+		std::optional<Clipper64> fallback;
+		ScopedOffsetClipper() {
+			if (!tl_c_in_use) {
+				tl_c_in_use = true;
+				ptr = &tl_c;
+				borrowed = true;
+			} else {
+				fallback.emplace();
+				ptr = &(*fallback);
+				borrowed = false;
+			}
+		}
+		~ScopedOffsetClipper() {
+			if (borrowed) {
+				ptr->ClearReuse();
+				tl_c_in_use = false;
+			}
+		}
+	} scoped_c;
+	Clipper64& c = *scoped_c.ptr;
 	c.PreserveCollinear(preserve_collinear_);
-	//the solution should retain the orientation of the input
 	c.ReverseSolution(reverse_solution_ != paths_reversed);
 #ifdef USINGZ
 	auto fp = std::bind(&ClipperOffset::ZCB, this, std::placeholders::_1,
@@ -645,16 +849,16 @@ void ClipperOffset::ExecuteInternal(double delta)
 	if (solution_tree)
 	{
 		if (paths_reversed)
-			c.Execute(ClipType::Union, FillRule::Negative, *solution_tree);
+			c.ExecuteReuse(ClipType::Union, FillRule::Negative, *solution_tree);
 		else
-			c.Execute(ClipType::Union, FillRule::Positive, *solution_tree);
+			c.ExecuteReuse(ClipType::Union, FillRule::Positive, *solution_tree);
 	}
 	else
 	{
 		if (paths_reversed)
-			c.Execute(ClipType::Union, FillRule::Negative, *solution);
+			c.ExecuteReuse(ClipType::Union, FillRule::Negative, *solution);
 		else
-			c.Execute(ClipType::Union, FillRule::Positive, *solution);
+			c.ExecuteReuse(ClipType::Union, FillRule::Positive, *solution);
 	}
 }
 
@@ -671,9 +875,9 @@ void ClipperOffset::Execute(double delta, PolyTree64& polytree)
 {
 	polytree.Clear();
 	solution_tree = &polytree;
-	solution = new Paths64();
+	Paths64 tmp_solution;
+	solution = &tmp_solution;
 	ExecuteInternal(delta);
-	delete solution;
 	solution = nullptr;
 }
 

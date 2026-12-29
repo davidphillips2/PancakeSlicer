@@ -9,14 +9,14 @@
 #include <memory>
 #define calib_pressure_advance_dd
 
-#include "GCodeWriter.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "BoundingBox.hpp"
 #include "CustomGCode.hpp"
 
 namespace Slic3r {
 
 class GCode;
+class GCodeWriter;
 class Model;
 class ModelObject;
 
@@ -201,7 +201,7 @@ public:
 protected:
     CalibPressureAdvance()  = default;
     CalibPressureAdvance(const DynamicPrintConfig& config) : m_config(config){};
-    CalibPressureAdvance(const FullPrintConfig &config) { m_config.apply(config); };
+    CalibPressureAdvance(const FullPrintConfig &config);
     ~CalibPressureAdvance() = default;
 
     enum class DrawDigitMode { Left_To_Right, Bottom_To_Top };
@@ -356,7 +356,7 @@ private:
 
     Calib_Params m_params;
 
-    std::shared_ptr<GCodeWriter> m_writer{std::make_shared<GCodeWriter>()};
+    std::shared_ptr<GCodeWriter> m_writer;
     Vec3d              m_starting_point;
     bool               m_is_start_point_fixed = false;
 

@@ -24,7 +24,7 @@
 #include <math.h>
 #include "libslic3r/Arachne/utils/ExtrusionJunction.hpp"
 #include "libslic3r/PerimeterGenerator.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Layer.hpp"
 
 using namespace Slic3r;

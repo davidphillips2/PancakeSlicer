@@ -126,7 +126,7 @@ export const grams = (g: number | null) => (g == null ? '–' : `${g.toFixed(2)}
 export const supportText = (g: number | null) => (g == null ? '–' : g > 0 ? `${g.toFixed(2)} g` : '0 g');
 export const area = (mm2: number) => `${mm2 < 10 ? mm2.toFixed(1) : Math.round(mm2)} mm²`;
 
-export type PlanarLimit = 'access' | 'angle' | 'height' | 'area' | 'budget' | 'base' | 'hits';
+export type PlanarLimit = 'access' | 'head_unknown' | 'angle' | 'height' | 'area' | 'budget' | 'base' | 'hits';
 export interface ObjectResult { name: string; style: string; fact: string; curved: boolean; ledge: boolean; pct: number | null;
   topMm2: number;
   printedFlat: boolean;
@@ -225,66 +225,22 @@ export function slantFact(s: NonNullable<ObjectResult['slant']>): string {
   return `Slanted ${deg(s.angle)} toward ${deg(s.dir)}${s.angle < s.asked - 0.05 ? ` (asked ${deg(s.asked)})` : ''}${s.why ? `: ${s.why}` : ''}`;
 }
 
-const FALLBACK_REASONS: Record<string, [string, string]> = {
-  flat: ['flat', 'flat: planar layers print it exactly'],
-  planar_patch: ['flat', 'tilted plane: planar layers, Z contoured'],
-  flat_ground: ['flat', 'flat ground: planar layers, Z contoured, print it exactly'],
-  flat_sliver: ['flat', 'a sliver beside flat ground, printed with it'],
-  steep: ['wall', 'steeper than a curved bead follows (atan(h/w)): planar layers, Z contoured'],
-  steep_strip: ['wall', 'a steep strip between curved tops: planar layers, Z contoured'],
-  narrow: ['wall', 'narrower than half a road: the contoured planar top measured better'],
-  outline: ['outline', 'outline between surface samples'],
-  near_bed: ['fallback', 'too close to the first layer for a shell'],
-  no_transition_layer: ['fallback', 'no planar layer under the first shell within the bead range'],
-  no_pieces: ['fallback', 'the bands laid no road there'],
-  shell_height: ['unreachable', 'shell layer too thick for the nozzle'],
-  edge: ['fallback', 'edge of a curved top: near the bed, too steep or narrower than a road'],
-  head: ['fallback', 'the print head cannot reach it'],
-  untagged: ['fallback', 'no reason recorded'],
-};
 
-export interface ReportObject {
-  name: string;
-  mode: string;
-  topPatches: number;
-  otherPatches: number;
-  bands: number;
-  curvedTop: number;
-  planarTop: number;
-  flatTop: number;
-  planarReason: string;
-  flatReason: string;
-  share?: number;
-  supportFree?: number;
-  orientation?: string;
-}
 
-type ReportFallbackJson = { reason?: string; class?: string; why?: string; area_mm2?: number; top?: boolean };
 
-function fromReportJson(r: Rec) {
-  const clearance = (r.clearance ?? {}) as Rec;
-  const objects = ((r.objects ?? []) as Rec[]).map((o): ReportObject => {
-    const mainReason = (fallback: boolean) => {
-      const by = new Map<string, [number, string]>();
-      for (const f of (o.fallbacks ?? []) as ReportFallbackJson[]) {
-        if (!f.top || (f.class === 'fallback') !== fallback) continue;
-        const tag = f.reason ?? '', prev = by.get(tag);
-        by.set(tag, [(prev?.[0] ?? 0) + (num(f.area_mm2) ?? 0), f.why || FALLBACK_REASONS[tag]?.[1] || tag]);
-      }
-      return [...by.values()].sort((a, b) => b[0] - a[0])[0]?.[1] ?? '-';
-    };
-    return {
-      name: String(o.name ?? ''), mode: String(o.mode ?? 'off'), topPatches: num(o.top_patches) ?? 0,
-      otherPatches: num(o.other_patches) ?? 0, bands: num(o.bands) ?? 0, curvedTop: num(o.curved_top_mm2) ?? 0,
-      planarTop: num(o.planar_top_mm2) ?? 0, flatTop: num(o.flat_top_mm2) ?? 0,
-      planarReason: mainReason(true), flatReason: mainReason(false), share: num(o.curved_share) ?? undefined,
-      supportFree: num(o.support_free_mm2) ?? 0, orientation: String(o.orientation ?? ''),
-    };
-  });
-  return {
-    head: String(r.head ?? ''), verified: !!clearance.checked, hits: num(clearance.hits) ?? 0,
-    timeS: num(r.time_s) ?? 0, curvedS: num(r.curved_time_s) ?? 0, objects,
-  };
+
+export interface StressResult { name: string; score: number | null; flatScore: number | null; bead: number | null; flatBead: number | null;
+  layer: number | null; flatLayer: number | null; loaded: number | null; peak: number | null }
+
+export function stressResults(record: Rec | undefined): StressResult[] {
+  if (!record || record.status === 'error') return [];
+  return (reportedObjects(record) as (ReportTop & { name?: string; stress?: Rec })[]).flatMap(({ name, stress: s }) => s && typeof s === 'object' ? [{
+    name: String(name ?? '').replace(/\.[^.]+$/, ''),
+    score: num(s.bead_alignment_score), flatScore: num(s.flat_bead_alignment_score),
+    bead: num(s.bead_angle_median_deg), flatBead: num(s.flat_bead_angle_median_deg),
+    layer: num(s.layer_angle_median_deg), flatLayer: num(s.flat_layer_angle_median_deg),
+    loaded: num(s.loaded_pct), peak: num(s.peak_mpa),
+  }] : []);
 }
 
 export function curvedTopPercent(record: Rec | undefined): number | null {
@@ -295,52 +251,6 @@ export function curvedTopPercent(record: Rec | undefined): number | null {
   return Math.min(tops.some((r) => r.pct! < 100) ? 99 : 100, Math.max(1, Math.round(share)));
 }
 
-export function readReport(record: Rec | undefined) {
-  if (!record || record.status !== 'sliced') return null;
-  const report = record.nonplanar_report as Rec | undefined;
-  if (report && typeof report === 'object') {
-    const own = (report.objects ?? []) as { patches?: unknown[]; fallbacks?: unknown[] }[];
-    return own.some((o) => o.patches?.length || o.fallbacks?.length) ? fromReportJson(report) : null;
-  }
-  const objects = (record.objects ?? []) as { id?: number; name?: string; mode?: string }[];
-  if (!objects.some((o) => o.mode && o.mode !== 'off')) return null;
-  const patches = (((record.results ?? {}) as Rec).patches ?? []) as (Patch & { band?: number | null })[];
-  const text = (record.text_summary ?? {}) as Rec;
-  const v = ((record.totals ?? {}) as Rec).verifier as Rec | undefined;
-  const mainReason = (areas: Map<string, number>) => {
-    const tag = [...areas].sort((a, b) => b[1] - a[1])[0]?.[0];
-    return tag === undefined ? '-' : FALLBACK_REASONS[tag]?.[1] ?? tag;
-  };
-  const out: ReportObject[] = objects.map((o, i) => {
-    const own = patches.filter((p) => (p.object_id ?? 0) === (o.id ?? i));
-    const top = own.filter((p) => p.kind === 'top');
-    const planar = new Map<string, number>(), flat = new Map<string, number>();
-    let planarTop = 0, flatTop = 0;
-    for (const p of own.filter((q) => q.kind === 'fallback')) {
-      const reason = p.reason_tags?.[0] ?? 'untagged', area = num(p.area_mm2) ?? 0;
-      if (!(area > 0) || reason === 'bottom' || reason.startsWith('overhang')) continue;
-      const exact = (FALLBACK_REASONS[reason]?.[0] ?? 'fallback') !== 'fallback';
-      const by = exact ? flat : planar;
-      by.set(reason, (by.get(reason) ?? 0) + area);
-      if (exact) flatTop += area; else planarTop += area;
-    }
-    return {
-      name: String(o.name ?? ''), mode: String(o.mode ?? 'off'), topPatches: top.length,
-      otherPatches: own.filter((p) => p.kind !== 'top' && p.kind !== 'fallback').length,
-      bands: top.reduce((m, p) => Math.max(m, (num(p.band) ?? -1) + 1), 0),
-      curvedTop: top.reduce((a, p) => a + (num(p.area_mm2) ?? 0), 0), planarTop, flatTop,
-      planarReason: mainReason(planar), flatReason: mainReason(flat),
-    };
-  });
-  return {
-    head: String(((record.inputs ?? {}) as Rec & { head?: { id?: string } }).head?.id ?? ''),
-    verified: !!v?.ran,
-    hits: num(v?.hit_moves) ?? 0,
-    timeS: num(text.estimated_time_s) ?? 0,
-    curvedS: (num(text.nonplanar_extrude_time_s) ?? 0) + (num(text.nonplanar_other_time_s) ?? 0),
-    objects: out,
-  };
-}
 
 export function nativeSurfaceSummary(record: Rec): string | null {
   const report = record.nonplanar_report as { objects?: {

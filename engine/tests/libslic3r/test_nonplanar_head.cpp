@@ -423,28 +423,3 @@ TEST_CASE("slope_cap_minorant caps every slope and stays close to the exact cap"
             REQUIRE(cap.at(qx, qy) >= exact_reduced(qx, qy) - 1e-4);
         }
 }
-
-TEST_CASE("Box kernels on 1000 x 1000 nodes with 20 boxes", "[Nonplanar][HeadEnvelope][Benchmark][.]")
-{
-    std::mt19937 rng(7);
-    const double pitch = 0.2;
-    HeightField  S     = random_field(rng, 1000, pitch, false);
-    HeadEnvelope head;
-    while (head.boxes.size() < 20) {
-        const HeadEnvelope more = random_head(rng, pitch * 10.);
-        head.boxes.insert(head.boxes.end(), more.boxes.begin(), more.boxes.end());
-    }
-    head.boxes.resize(20);
-    const auto t0 = std::chrono::steady_clock::now();
-    const HeightField one_pass = head_lipschitz_minorant(S, head, 1);
-    const auto t1 = std::chrono::steady_clock::now();
-    const HeightField safe = min_safe_tip_height(S, head, S);
-    const auto t2 = std::chrono::steady_clock::now();
-    const HeightField fixed = head_lipschitz_minorant(S, head, 1000);
-    const auto t3 = std::chrono::steady_clock::now();
-    WARN("minorant, one pass: " << std::chrono::duration<double>(t1 - t0).count() << " s; to the fixed point: "
-                                << std::chrono::duration<double>(t3 - t2).count() << " s; min_safe_tip_height: "
-                                << std::chrono::duration<double>(t2 - t1).count() << " s");
-    CHECK(one_pass.nx() == 1000);
-    CHECK(safe.nx() == 1000);
-}

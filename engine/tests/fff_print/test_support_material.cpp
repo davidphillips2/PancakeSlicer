@@ -15,7 +15,7 @@
 #include "libslic3r/PrintBase.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/libslic3r.h"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include <map>
 #include <math.h>
 #include <mutex>
@@ -137,7 +137,8 @@ static std::vector<PrintBase::SlicingStatus> support_needed_statuses(bool no_che
     Slic3r::Model model;
     Slic3r::Test::init_print({ support_capital() }, print, model, {
         { "enable_support",         0 },
-        { "enforce_support_layers", 0 }
+        { "enforce_support_layers", 0 },
+        { "wave_overhangs",         0 }
     });
     print.set_no_check_flag(no_check);
 

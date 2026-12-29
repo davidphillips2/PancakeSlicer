@@ -65,6 +65,7 @@ export default function ContextMenu() {
       { label: 'Remove instance', shortcut: '-', action: removeInstance, disabled: o.instances.length < 2, tip: 'Remove one instance of the selected object' },
       { label: 'Set number of instances...', action: () => void setInstanceCount(), disabled: !editable, tip: 'Change the number of instances of the selected object' },
       { label: 'Fill bed with instances...', action: fillBed, disabled: !editable, tip: 'Fill the remaining space on the bed with copies of the selected object' },
+      { label: 'Stack copies...', action: () => void import('../plater/stack').then((m) => m.openStack(o.id)), disabled: !editable || !!o.project, tip: 'Print copies on top of each other, with a thin gap so they come apart' },
       'sep' as const,
     ]),
     ...(all && !s.project ? [{ label: 'Assemble', tip: 'Combine the selected objects into a single multi-part object', disabled: ids.length < 2,
@@ -88,10 +89,12 @@ export default function ContextMenu() {
       { label: 'To Objects', action: () => void toolbarOperation('split'), tip: 'Split the selected object into multiple objects' },
       { label: 'To Parts', action: () => void toolbarOperation('split-parts'), disabled: !!o?.volumes?.length, tip: 'Split the selected object into multiple parts' },
     ] }]),
-    ...(all ? [{ label: 'Merge', action: () => void ops().then((m) => m.mergeObjects(ids)), disabled: !!s.project || ids.length < 2,
+    ...(all ? [{ label: 'Auto orient', action: () => void toolbarOperation('orient'), disabled: !editable || !!s.project }, { label: 'Merge', action: () => void ops().then((m) => m.mergeObjects(ids)), disabled: !!s.project || ids.length < 2,
       tip: 'Merge the selected objects into a single multi-part object' },
       { label: 'Paste Process Settings', action: () => void ops().then((m) => m.pasteSettings(ids.map((id) => ({ object: id })))), disabled: s.settingsClipboard?.kind !== 'object' || !!s.project, tip: 'Paste Process Settings' }] : [
       { label: 'Auto orient', action: () => void toolbarOperation('orient'), disabled: !editable, tip: 'Automatically orient the object for better print quality' },
+      ...(menu.spot && !o.project && !o.native ? [{ label: 'Print a test piece of this spot', action: () => void import('../plater/testPiece').then((m) => m.addTestPiece(o, menu.spot!.instance, menu.spot!)),
+        disabled: !canAddPlate(s), tip: 'Put a small block around the spot you clicked on a new plate, to check the fit before printing the whole part' }] : []),
       { label: 'Scale to build volume', action: () => void ops().then((m) => m.scaleToBuildVolume(o.id)), disabled: !editable || !!o.project, tip: 'Scale the selected object to fit the build volume' },
       ...(o.units ? [{ label: `Restore to ${o.units}`, action: () => void ops().then((m) => m.convertUnits(o.id, null)), disabled: !editable || !!o.project }]
         : [{ label: 'Convert from inch', action: () => void ops().then((m) => m.convertUnits(o.id, 'inch')), disabled: !editable || !!o.project },
@@ -106,6 +109,8 @@ export default function ContextMenu() {
     { label: 'Mirror', disabled: !editable, tip: 'Mirror object', sub: ([0, 1, 2] as const).map((a) => (
       { label: `Along ${'XYZ'[a]} Axis`, action: () => void mirrorSelection(a), tip: `Mirror along the ${'XYZ'[a]} Axis` })) },
     ...(all ? [] : [{ label: 'Rename', action: () => startRename(o.id), disabled: !!o.project }]),
+    { label: all ? 'Write names underneath' : 'Write name underneath', disabled: !editable || !s.api || !!s.api.mock, tip: 'Cut the name into the first layer so you can tell printed parts apart',
+      action: () => void import('../plater/nameBelow').then((m) => m.writeNames(all ? ids : [o.id])) },
     { label: 'Delete', shortcut: 'Del', action: removeSelected, tip: 'Delete the selected object' },
     'sep',
     ...addVolumes,
@@ -138,7 +143,7 @@ export default function ContextMenu() {
   return <ActionMenu items={items} label="Context menu" at={{ x: menu.x, y: menu.y }} onClose={close} />;
 }
 
-const FLUSH: [string, string][] = [['flush_into_infill', "Flush into objects' infill"], ['flush_into_objects', 'Flush into this object'], ['flush_into_support', "Flush into objects' support"]];
+const FLUSH: [string, string][] = [['flush_into_infill', "Flush into objects' infill"], ['flush_into_objects', 'Flush into this object'], ['flush_into_support', "Flush into objects' support"], ['purge_inside_part', 'Purge inside the part']];
 const on = (v: unknown) => v === true || v === 1 || v === '1' || v === 'true';
 
 function flushOptions(s: State, o: PlateObject): Item[] {
@@ -148,6 +153,6 @@ function flushOptions(s: State, o: PlateObject): Item[] {
   const tower = on(global.enable_prime_tower);
   return [{ label: 'Flush Options', sub: FLUSH.map(([key, label]) => {
     const value = on(key in o.settings ? o.settings[key] : global[key]);
-    return { label, checked: value, disabled: !tower, action: () => updateObject(o.id, { settings: { ...o.settings, [key]: !value } }, label) };
+    return { label, checked: value, disabled: !tower && key !== 'purge_inside_part', action: () => updateObject(o.id, { settings: { ...o.settings, [key]: !value } }, label) };
   }) }];
 }

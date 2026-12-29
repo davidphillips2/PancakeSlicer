@@ -27,6 +27,7 @@ namespace Slic3r::FillLightning
 inline coord_t locator_cell_size() { return scaled<coord_t>(4.); }
 
 class Node;
+class OutlineBlocks;
 
 using NodeSPtr = std::shared_ptr<Node>;
 
@@ -53,7 +54,7 @@ public:
     void propagateToNextLayer
     (
         std::vector<NodeSPtr>& next_trees,
-        const Polygons& next_outlines,
+        const OutlineBlocks& next_outlines,
         const EdgeGrid::Grid& outline_locator,
         coord_t prune_distance,
         coord_t smooth_magnitude,
@@ -81,7 +82,7 @@ protected:
 
     NodeSPtr deepCopy() const;
 
-    bool realign(const Polygons& outlines, const EdgeGrid::Grid& outline_locator, std::vector<NodeSPtr>& rerooted_parts);
+    bool realign(const OutlineBlocks& outlines, const EdgeGrid::Grid& outline_locator, std::vector<NodeSPtr>& rerooted_parts);
 
     struct RectilinearJunction
     {
@@ -123,7 +124,6 @@ protected:
 #endif
 };
 
-bool inside(const Polygons &polygons, const Point &p);
 bool lineSegmentPolygonsIntersection(const Point& a, const Point& b, const EdgeGrid::Grid& outline_locator, Point& result, coord_t within_max_dist);
 
 inline BoundingBox get_extents(const NodeSPtr &root_node)

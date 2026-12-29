@@ -38,11 +38,18 @@ public:
 
     std::vector<Elem> getNearby(const Point &query_pt, coord_t radius) const;
 
-    bool processNearby(const Point &query_pt, coord_t radius, const std::function<bool(const ElemT &)> &process_func) const;
+    template<typename Process> bool processNearby(const Point &query_pt, coord_t radius, Process &&process_func) const
+    {
+        return SquareGrid::processNearby(query_pt, radius, [&process_func, this](const GridPoint &grid_pt) {
+            const auto grid_range = m_grid.equal_range(grid_pt);
+            for (auto iter = grid_range.first; iter != grid_range.second; ++iter)
+                if (!process_func(iter->second))
+                    return false;
+            return true;
+        });
+    }
 
 protected:
-    bool processFromCell(const GridPoint &grid_pt, const std::function<bool(const Elem &)> &process_func) const;
-
     GridMap m_grid;
 };
 
@@ -53,29 +60,13 @@ template<class ElemT> SparseGrid<ElemT>::SparseGrid(coord_t cell_size, size_t el
         m_grid.reserve(elem_reserve);
 }
 
-template<class ElemT> bool SparseGrid<ElemT>::processFromCell(const GridPoint &grid_pt, const std::function<bool(const Elem &)> &process_func) const
-{
-    auto grid_range = m_grid.equal_range(grid_pt);
-    for (auto iter = grid_range.first; iter != grid_range.second; ++iter)
-        if (!process_func(iter->second))
-            return false;
-    return true;
-}
-
-template<class ElemT>
-bool SparseGrid<ElemT>::processNearby(const Point &query_pt, coord_t radius, const std::function<bool(const Elem &)> &process_func) const
-{
-    return SquareGrid::processNearby(query_pt, radius, [&process_func, this](const GridPoint &grid_pt) { return processFromCell(grid_pt, process_func); });
-}
-
 template<class ElemT> std::vector<typename SparseGrid<ElemT>::Elem> SparseGrid<ElemT>::getNearby(const Point &query_pt, coord_t radius) const
 {
-    std::vector<Elem>                       ret;
-    const std::function<bool(const Elem &)> process_func = [&ret](const Elem &elem) {
+    std::vector<Elem> ret;
+    processNearby(query_pt, radius, [&ret](const Elem &elem) {
         ret.push_back(elem);
         return true;
-    };
-    processNearby(query_pt, radius, process_func);
+    });
     return ret;
 }
 

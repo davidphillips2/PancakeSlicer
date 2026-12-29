@@ -1,10 +1,12 @@
 #include "ExtrusionEntity.hpp"
+#include "SVG.hpp"
 #include <vector>
 #include <utility>
 #include <cstddef>
 #include "Point.hpp"
 #include <limits>
 #include <algorithm>
+#include <array>
 #include <memory>
 #include "ExPolygon.hpp"
 #include "BoundingBox.hpp"
@@ -20,6 +22,7 @@
 #endif
 
 #include "ShortestPath.hpp"
+#include "Fill/AsmFill.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "KDTreeIndirect.hpp"
 #include "MutablePriorityQueue.hpp"
@@ -55,6 +58,77 @@ static bool extrusion_entity_has_endpoints(const ExtrusionEntity *entity)
     return true;
 }
 
+template<typename KDTreeType, typename FilterFn>
+class UniqueClosestPoint
+{
+public:
+	UniqueClosestPoint(const KDTreeType &kdtree, const Vec2d &point, FilterFn &filter) : m_kdtree(kdtree), m_nodes(kdtree.nodes()), m_point(point), m_filter(filter) {}
+
+	size_t find()
+	{
+		this->visit(0, 0);
+		return m_tied ? KDTreeType::npos : m_closest;
+	}
+
+private:
+	void visit(const size_t node, const size_t dimension)
+	{
+		if (node >= m_nodes.size() || m_nodes[node] == KDTreeType::npos)
+			return;
+		const size_t idx = m_nodes[node];
+		const double offsets[2] = { m_point[0] - m_kdtree.coordinate(idx, 0), m_point[1] - m_kdtree.coordinate(idx, 1) };
+		double distance = 0.;
+		for (const double offset : offsets)
+			distance += offset * offset;
+		if (distance <= m_distance && m_filter(idx)) {
+			m_tied     = distance == m_distance;
+			m_closest  = idx;
+			m_distance = distance;
+		}
+		const double offset     = offsets[dimension];
+		const size_t left       = node * 2 + 1;
+		const size_t right      = left + 1;
+		const bool   right_near = offset > 0.;
+		this->visit(right_near ? right : left, dimension ^ 1);
+		if (offset * offset <= m_distance)
+			this->visit(right_near ? left : right, dimension ^ 1);
+	}
+
+	const KDTreeType          &m_kdtree;
+	const std::vector<size_t> &m_nodes;
+	const Vec2d                m_point;
+	FilterFn                  &m_filter;
+	size_t                     m_closest  = KDTreeType::npos;
+	double                     m_distance = std::numeric_limits<double>::max();
+	bool                       m_tied     = false;
+};
+
+template<typename KDTreeType, typename FilterFn>
+size_t closest_end_point(const KDTreeType &kdtree, const Vec2d &point, FilterFn filter)
+{
+	const size_t idx = UniqueClosestPoint<KDTreeType, FilterFn>(kdtree, point, filter).find();
+	return idx == KDTreeType::npos ? find_closest_point(kdtree, point, filter) : idx;
+}
+
+template<class EndPoint>
+static std::vector<size_t> initial_neighbors(const std::vector<EndPoint> &points, size_t excluded)
+{
+#ifdef PANCAKE_X86_ASM
+    if (points.size() >= 16 && points.size() <= 256 && AsmFill::available()) {
+        const size_t padded = (points.size() + 7) & ~size_t(7);
+        std::vector<double> coords(2 * padded);
+        for (size_t i = 0; i < points.size(); ++i) {
+            coords[i] = points[i].pos.x();
+            coords[padded + i] = points[i].pos.y();
+        }
+        std::vector<size_t> nearest(padded);
+        AsmFill::asmfill_nearest(coords.data(), coords.data() + padded, nearest.data(), points.size(), excluded);
+        return nearest;
+    }
+#endif
+    return {};
+}
+
 template<typename EndPointType, typename KDTreeType, typename CouldReverseFunc>
 std::vector<std::pair<size_t, bool>> chain_segments_closest_point(std::vector<EndPointType> &end_points, KDTreeType &kdtree, CouldReverseFunc &could_reverse_func, EndPointType &first_point)
 {
@@ -72,7 +146,7 @@ std::vector<std::pair<size_t, bool>> chain_segments_closest_point(std::vector<En
 	for (int iter = (int)num_segments - 2; iter >= 0; -- iter) {
 		EndPointType &this_point = end_points[this_idx];
     	this_point.chain_id = 1;
-		size_t next_idx = find_closest_point(kdtree, this_point.pos,
+		size_t next_idx = closest_end_point(kdtree, this_point.pos,
 			[this_idx, &end_points, &could_reverse_func](size_t idx) {
 				return (idx ^ this_idx) > 1 && end_points[idx].chain_id == 0 && ((idx & 1) == 0 || could_reverse_func(idx >> 1));
 		});
@@ -177,7 +251,7 @@ std::vector<std::pair<size_t, bool>> chain_segments_greedy_constrained_reversals
 		EndPoint *first_point = nullptr;
 		size_t    first_point_idx = std::numeric_limits<size_t>::max();
 		if (start_near != nullptr) {
-            size_t idx = find_closest_point(kdtree, start_near->template cast<double>(),
+            size_t idx = closest_end_point(kdtree, start_near->template cast<double>(),
 				[&could_reverse_func](size_t idx) { return (idx & 1) == 0 || could_reverse_func(idx >> 1); });
 			assert(idx < end_points.size());
 			first_point = &end_points[idx];
@@ -187,13 +261,16 @@ std::vector<std::pair<size_t, bool>> chain_segments_greedy_constrained_reversals
 		}
 		EndPoint *initial_point = first_point;
 		EndPoint *last_point = nullptr;
+		const auto nearest = initial_neighbors(end_points, first_point_idx);
 
 		for (EndPoint &end_point : end_points) {
 	    	assert(end_point.edge_out == nullptr);
 	    	if (&end_point != first_point) {
 		    	size_t this_idx = &end_point - &end_points.front();
-				size_t next_idx = find_closest_point(kdtree, end_point.pos, 
-					[this_idx, first_point_idx](size_t idx){ return idx != first_point_idx && (idx ^ this_idx) > 1; });
+				size_t next_idx = nearest.empty() ? size_t(-1) : nearest[this_idx];
+                if (next_idx == size_t(-1))
+                    next_idx = closest_end_point(kdtree, end_point.pos,
+                        [this_idx, first_point_idx](size_t idx){ return idx != first_point_idx && (idx ^ this_idx) > 1; });
 				assert(next_idx < end_points.size());
 				EndPoint &end_point2 = end_points[next_idx];
 				end_point.edge_out = &end_point2;
@@ -296,7 +373,7 @@ std::vector<std::pair<size_t, bool>> chain_segments_greedy_constrained_reversals
 				++ iter;
 				end_point1.edge_out = nullptr;
 		    	size_t this_idx = &end_point1 - &end_points.front();
-				size_t next_idx = find_closest_point(kdtree, end_point1.pos, [&end_points, &equivalent_chain, this_idx](size_t idx) { 
+				size_t next_idx = closest_end_point(kdtree, end_point1.pos, [&end_points, &equivalent_chain, this_idx](size_t idx) { 
 			    	assert(end_points[this_idx].edge_out == nullptr);
 			    	assert(end_points[this_idx].chain_id == 0);
 					if ((idx ^ this_idx) <= 1 || end_points[idx].chain_id != 0)
@@ -385,7 +462,7 @@ void update_end_point_in_queue(QueueType &queue, const KDTreeType &kdtree, Chain
 		size_t chain1a    = end_point.chain_id;
 		size_t chain1b    = end_points[this_idx ^ 1].chain_id;
 		size_t this_chain = chains.equivalent(std::max(chain1a, chain1b));
-		size_t next_idx = find_closest_point(kdtree, end_point.pos, [&end_points, &chains, this_idx, first_point_idx, first_point, this_chain](size_t idx) {
+		size_t next_idx = closest_end_point(kdtree, end_point.pos, [&end_points, &chains, this_idx, first_point_idx, first_point, this_chain](size_t idx) {
 	    	assert(end_points[this_idx].edge_candidate == nullptr);
 	    	assert((end_points[this_idx    ].chain_id == 0 && end_points[this_idx    ].edge_out == nullptr) ||
 	    		   (end_points[this_idx ^ 1].chain_id == 0 && end_points[this_idx ^ 1].edge_out == nullptr));
@@ -595,13 +672,16 @@ std::vector<std::pair<size_t, bool>> chain_segments_greedy_constrained_reversals
 		}
 		EndPoint *initial_point = first_point;
 		EndPoint *last_point = nullptr;
+		const auto nearest = initial_neighbors(end_points, first_point_idx);
 
 		for (EndPoint &end_point : end_points) {
 	    	assert(end_point.edge_candidate == nullptr);
 	    	if (&end_point != first_point) {
 		    	size_t this_idx = end_point.index(end_points);
-				size_t next_idx = find_closest_point(kdtree, end_point.pos, 
-					[this_idx, first_point_idx](size_t idx){ return idx != first_point_idx && (idx ^ this_idx) > 1; });
+				size_t next_idx = nearest.empty() ? size_t(-1) : nearest[this_idx];
+                if (next_idx == size_t(-1))
+                    next_idx = closest_end_point(kdtree, end_point.pos,
+                        [this_idx, first_point_idx](size_t idx){ return idx != first_point_idx && (idx ^ this_idx) > 1; });
 				assert(next_idx < end_points.size());
 				EndPoint &end_point2 = end_points[next_idx];
 				end_point.edge_candidate = &end_point2;
@@ -887,6 +967,149 @@ std::vector<std::pair<size_t, bool>> chain_extrusion_entities(std::vector<Extrus
 	return chain_extrusion_entities_impl(entities, start_near);
 }
 
+struct ChainStop
+{
+    Vec2d  in;
+    Vec2d  out;
+    size_t idx        = 0;
+    bool   reversible = false;
+    bool   reversed   = false;
+};
+
+static bool hidden_fill_reversible(const ExtrusionEntity *entity)
+{
+    const auto *fill = dynamic_cast<const ExtrusionEntityCollection *>(entity);
+    if (fill == nullptr || (fill->role() != erSolidInfill && fill->role() != erInternalBridgeInfill))
+        return false;
+    return std::all_of(fill->entities.begin(), fill->entities.end(), [](const ExtrusionEntity *ee) { return ee->can_reverse(); });
+}
+
+static void shorten_stops(std::vector<ChainStop> &stops, bool from_nozzle)
+{
+    constexpr size_t reach        = 64;
+    constexpr size_t longest_run  = 3;
+    constexpr int    max_passes   = 4;
+    const double     min_gain     = scale_(0.01);
+    const double     free_hop     = from_nozzle ? scale_(1.) : std::numeric_limits<double>::max();
+    const double     retract_cost = scale_(50.);
+    const size_t     count        = stops.size();
+
+    auto hop = [free_hop, retract_cost](size_t stop, const Vec2d &from, const Vec2d &to) {
+        const double length = (to - from).norm();
+        return stop == 0 && length > free_hop ? length + retract_cost : length;
+    };
+    auto hop_after = [&stops, &hop, count](size_t stop, const Vec2d &from, size_t at) {
+        return at + 1 < count ? hop(stop, from, stops[at + 1].in) : 0.;
+    };
+    auto turn_run = [&stops](size_t first, size_t last) {
+        std::reverse(stops.begin() + first, stops.begin() + last + 1);
+        for (size_t i = first; i <= last; ++i) {
+            std::swap(stops[i].in, stops[i].out);
+            stops[i].reversed = !stops[i].reversed;
+        }
+    };
+
+    for (int pass = 0; pass < max_passes; ++pass) {
+        bool improved = false;
+        for (size_t first = 1; first < count; ++first) {
+            const Vec2d &from      = stops[first - 1].out;
+            const double entry     = hop(first - 1, from, stops[first].in);
+            double       best_gain = min_gain;
+            size_t       best_last = count;
+            for (size_t last = first; last < std::min(count, first + reach) && stops[last].reversible; ++last) {
+                const double gain = entry + hop_after(last, stops[last].out, last) - hop(first - 1, from, stops[last].out) -
+                                    hop_after(last, stops[first].in, last);
+                if (gain > best_gain) {
+                    best_gain = gain;
+                    best_last = last;
+                }
+            }
+            if (best_last < count) {
+                turn_run(first, best_last);
+                improved = true;
+            }
+        }
+        for (size_t run = 1; run <= longest_run; ++run)
+            for (size_t first = 1; first + run <= count; ++first) {
+                const size_t last  = first + run - 1;
+                const Vec2d &in    = stops[first].in;
+                const Vec2d &out   = stops[last].out;
+                const Vec2d &from  = stops[first - 1].out;
+                const double saved = hop(first - 1, from, in) + hop_after(last, out, last) - hop_after(first - 1, from, last);
+                if (saved <= min_gain)
+                    continue;
+                const bool   turnable  = std::all_of(stops.begin() + first, stops.begin() + last + 1, [](const ChainStop &stop) { return stop.reversible; });
+                double       best_gain = min_gain;
+                size_t       best_at   = count;
+                bool         best_turn = false;
+                for (size_t at = first > reach ? first - reach : 0; at < std::min(count, last + reach); ++at) {
+                    if (at + 1 >= first && at <= last)
+                        continue;
+                    const Vec2d &before   = stops[at].out;
+                    const double open     = saved + hop_after(at, before, at);
+                    const double straight = open - hop(at, before, in) - hop_after(last, out, at);
+                    const double turned   = turnable ? open - hop(at, before, out) - hop_after(last, in, at) : 0.;
+                    if (std::max(straight, turned) > best_gain) {
+                        best_gain = std::max(straight, turned);
+                        best_at   = at;
+                        best_turn = turned > straight;
+                    }
+                }
+                if (best_at == count)
+                    continue;
+                if (best_turn)
+                    turn_run(first, last);
+                if (best_at > last)
+                    std::rotate(stops.begin() + first, stops.begin() + last + 1, stops.begin() + best_at + 1);
+                else
+                    std::rotate(stops.begin() + best_at + 1, stops.begin() + first, stops.begin() + last + 1);
+                improved = true;
+            }
+        if (!improved)
+            break;
+    }
+}
+
+template<typename EndPointFunc, typename ReversibleFunc>
+static void shorten_chain(std::vector<std::pair<size_t, bool>> &chain, const Point *start_near, EndPointFunc end_point, ReversibleFunc reversible)
+{
+    const size_t offset = start_near != nullptr ? 1 : 0;
+    if (chain.size() + offset < 2)
+        return;
+
+    std::vector<ChainStop> stops;
+    stops.reserve(chain.size() + offset);
+    if (start_near != nullptr)
+        stops.push_back({ start_near->cast<double>(), start_near->cast<double>() });
+    for (const auto &[idx, reversed] : chain)
+        stops.push_back({ end_point(idx, !reversed).template cast<double>(), end_point(idx, reversed).template cast<double>(), idx, reversible(idx), reversed });
+    shorten_stops(stops, start_near != nullptr);
+    for (size_t i = 0; i < chain.size(); ++i)
+        chain[i] = { stops[i + offset].idx, stops[i + offset].reversed };
+}
+
+template<typename EntityPtr>
+static std::vector<std::pair<size_t, bool>> chain_extrusion_entities_short(const std::vector<EntityPtr> &entities, const Point *start_near)
+{
+    std::vector<std::pair<size_t, bool>> chain = chain_extrusion_entities_impl(entities, start_near);
+    shorten_chain(chain, start_near,
+        [&entities](size_t idx, bool first) { return first ? entities[idx]->first_point() : entities[idx]->last_point(); },
+        [&entities](size_t idx) { return entities[idx]->is_loop() || entities[idx]->can_reverse() || hidden_fill_reversible(entities[idx]); });
+    for (auto &[idx, reversed] : chain)
+        reversed = reversed && !entities[idx]->is_loop();
+    return chain;
+}
+
+std::vector<std::pair<size_t, bool>> chain_line_ends(const std::vector<std::pair<Point, Point>> &ends)
+{
+    auto end_point = [&ends](size_t idx, bool first) -> const Point& { return first ? ends[idx].first : ends[idx].second; };
+    std::vector<std::pair<size_t, bool>> chain = chain_segments_greedy<Point, decltype(end_point)>(end_point, ends.size(), nullptr);
+    shorten_chain(chain, nullptr, end_point, [](size_t) { return true; });
+    for (auto &[idx, reversed] : chain)
+        reversed = reversed && (ends[idx].second - ends[idx].first).cast<double>().norm() > scale_(0.2);
+    return chain;
+}
+
 template<typename EntityPtr>
 static void remove_entities_without_endpoints(std::vector<EntityPtr> &entities)
 {
@@ -917,7 +1140,7 @@ void chain_and_reorder_extrusion_entities(std::vector<ExtrusionEntity*> &entitie
 void chain_and_reorder_extrusion_entities(std::vector<ExtrusionEntity*> &entities, const Point *start_near)
 {
     remove_entities_without_endpoints(entities);
-	reorder_extrusion_entities(entities, chain_extrusion_entities(entities, start_near));
+	reorder_extrusion_entities(entities, chain_extrusion_entities_short(entities, start_near));
 }
 
 void chain_and_reorder_extrusion_entities(std::vector<const ExtrusionEntity*> &entities, const Point &start_near,
@@ -926,7 +1149,7 @@ void chain_and_reorder_extrusion_entities(std::vector<const ExtrusionEntity*> &e
     remove_entities_without_endpoints(entities);
     std::vector<const ExtrusionEntity*> out;
     out.reserve(entities.size());
-    for (const auto &[idx, reverse] : chain_extrusion_entities_impl(entities, &start_near)) {
+    for (const auto &[idx, reverse] : chain_extrusion_entities_short(entities, &start_near)) {
         if (reverse) {
             ExtrusionEntity *clone = reversed_clones.emplace_back(entities[idx]->clone()).get();
             clone->reverse();
@@ -1188,59 +1411,102 @@ static inline std::pair<double, size_t> minimum_crossover_cost(
 	const std::pair<size_t, size_t>   &span1, const ConnectionCost &cost1,
 	const std::pair<size_t, size_t>   &span2, const ConnectionCost &cost2,
 	const std::pair<size_t, size_t>   &span3, const ConnectionCost &cost3,
-	const double					   cost_current)
+	const double					   cost_limit)
 {
-	auto connection_cost = [&edges](
-		const std::pair<size_t, size_t> &span1, const ConnectionCost &cost1, bool reversed1, bool flipped1,
-		const std::pair<size_t, size_t> &span2, const ConnectionCost &cost2, bool reversed2, bool flipped2,
-		const std::pair<size_t, size_t> &span3, const ConnectionCost &cost3, bool reversed3, bool flipped3) {
-		auto first_point = [&edges](const std::pair<size_t, size_t> &span, bool flipped) { return flipped ? edges[span.first].p2 : edges[span.first].p1; };
-		auto last_point  = [&edges](const std::pair<size_t, size_t> &span, bool flipped) { return flipped ? edges[span.second - 1].p1 : edges[span.second - 1].p2; };
-		auto point       = [first_point, last_point](const std::pair<size_t, size_t> &span, bool start, bool flipped) { return start ? first_point(span, flipped) : last_point(span, flipped); };
-		auto cost        = [](const ConnectionCost &acost, bool flipped) { 
-			assert(acost.cost >= 0. && acost.cost_flipped >= 0.);
-			return flipped ? acost.cost_flipped : acost.cost;
-		};
-		auto simple_span_ignore = [](const std::pair<size_t, size_t>& span, bool reversed) {
-			return span.first + 1 == span.second && reversed;
-		};
-		assert(span1.first < span1.second);
-		assert(span2.first < span2.second);
-		assert(span3.first < span3.second);
-		return 
-			simple_span_ignore(span1, reversed1) || simple_span_ignore(span2, reversed2) || simple_span_ignore(span3, reversed3) ?
-				std::numeric_limits<double>::max() :
-				cost(cost1, flipped1) + cost(cost2, flipped2) + cost(cost3, flipped3) +
-					(point(span2, ! reversed2, flipped2) - point(span1, reversed1, flipped1)).norm() + 
-					(point(span3, ! reversed3, flipped3) - point(span2, reversed2, flipped2)).norm();
+	assert(span1.first < span1.second);
+	assert(span2.first < span2.second);
+	assert(span3.first < span3.second);
+
+	struct Span { const Vec2d *pt[4]; double x[4], y[4], cost[4]; };
+	auto make_span = [&edges](const std::pair<size_t, size_t> &span, const ConnectionCost &cost) {
+		const double unused = span.first + 1 == span.second ? std::numeric_limits<double>::max() : 0.;
+		Span out { { &edges[span.second - 1].p2, &edges[span.second - 1].p1, &edges[span.first].p1, &edges[span.first].p2 }, {}, {},
+				   { cost.cost, cost.cost_flipped, std::max(cost.cost, unused), std::max(cost.cost_flipped, unused) } };
+		for (size_t i = 0; i < 4; ++ i) {
+			out.x[i] = out.pt[i]->x();
+			out.y[i] = out.pt[i]->y();
+		}
+		return out;
 	};
+	const Span ends1 = make_span(span1, cost1);
+	const Span ends2 = make_span(span2, cost2);
+	const Span ends3 = make_span(span3, cost3);
 
-#ifndef NDEBUG
-	{
-		double c = connection_cost(span1, cost1, false, false, span2, cost2, false, false, span3, cost3, false, false);
-		assert(std::abs(c - cost_current) < SCALED_EPSILON);
-	}
-#endif
+	using Lengths = std::array<std::array<double, 4>, 4>;
+	auto measure = [](const Span &from, const Span &to) {
+		Lengths out;
+		for (size_t i = 0; i < 4; ++ i)
+			for (size_t j = 0; j < 4; ++ j) {
+				const double x = to.x[j] - from.x[i], y = to.y[j] - from.y[i];
+				out[i][j] = std::sqrt(x * x + y * y);
+			}
+		return out;
+	};
+	Lengths lengths12 = measure(ends1, ends2);
+	Lengths lengths13 = measure(ends1, ends3);
+	Lengths lengths23 = measure(ends2, ends3);
 
-	double cost_min = cost_current;
+	auto too_long = [cost_limit](const double low) { return low * (1. - 1e-12) >= cost_limit; };
+	auto cheapest = [](const Span &before, const Span &middle, const Span &after, const auto &length_before, const auto &length_after, const bool skip_unchanged) {
+		double low = std::numeric_limits<double>::max();
+		for (size_t state = 0; state < 4; ++ state) {
+			const double unchanged_before = before.cost[0] + length_before(0, state ^ 2), unchanged_after = after.cost[0] + length_after(state, 2);
+			double low_before = std::numeric_limits<double>::max(), low_after = std::numeric_limits<double>::max();
+			for (size_t other = 1; other < 4; ++ other) {
+				low_before = std::min(low_before, before.cost[other] + length_before(other, state ^ 2));
+				low_after  = std::min(low_after,  after.cost[other]  + length_after(state, other ^ 2));
+			}
+			const double joined = skip_unchanged && state == 0 ?
+				std::min(std::min(unchanged_before, low_before) + low_after, low_before + std::min(unchanged_after, low_after)) :
+				std::min(unchanged_before, low_before) + std::min(unchanged_after, low_after);
+			low = std::min(low, middle.cost[state] + joined);
+		}
+		return low;
+	};
+	const bool skip1 = too_long(cheapest(ends1, ends2, ends3,
+		[&lengths12](size_t tail, size_t head) { return lengths12[tail][head]; }, [&lengths23](size_t tail, size_t head) { return lengths23[tail][head]; }, true));
+	const bool skip2 = too_long(cheapest(ends1, ends3, ends2,
+		[&lengths13](size_t tail, size_t head) { return lengths13[tail][head]; }, [&lengths23](size_t tail, size_t head) { return lengths23[head][tail]; }, false));
+	const bool skip3 = too_long(cheapest(ends2, ends1, ends3,
+		[&lengths12](size_t tail, size_t head) { return lengths12[head][tail]; }, [&lengths13](size_t tail, size_t head) { return lengths13[tail][head]; }, false));
+	if (skip1 && skip2 && skip3)
+		return std::make_pair(cost_limit, size_t(0));
+
+	auto measure_exactly = [](const Span &from, const Span &to, Lengths &out) {
+		for (size_t i = 0; i < 4; ++ i)
+			for (size_t j = 0; j < 4; ++ j)
+				out[i][j] = (*to.pt[j] - *from.pt[i]).norm();
+	};
+	measure_exactly(ends1, ends2, lengths12);
+	measure_exactly(ends1, ends3, lengths13);
+	measure_exactly(ends2, ends3, lengths23);
+	const bool single1 = span1.first + 1 == span1.second;
+	const bool single2 = span2.first + 1 == span2.second;
+	const bool single3 = span3.first + 1 == span3.second;
+
+	double cost_min = cost_limit;
 	size_t flip_min = 0;
 	for (size_t i = 0; i < (1 << 6); ++ i) {
-		double c1 = (i == 0) ? cost_current : 
-			        connection_cost(span1, cost1, (i & 1) != 0, (i & (1 << 1)) != 0, span2, cost2, (i & (1 << 2)) != 0, (i & (1 << 3)) != 0, span3, cost3, (i & (1 << 4)) != 0, (i & (1 << 5)) != 0);
-		double c2 = connection_cost(span1, cost1, (i & 1) != 0, (i & (1 << 1)) != 0, span3, cost3, (i & (1 << 2)) != 0, (i & (1 << 3)) != 0, span2, cost2, (i & (1 << 4)) != 0, (i & (1 << 5)) != 0);
-		double c3 = connection_cost(span2, cost2, (i & 1) != 0, (i & (1 << 1)) != 0, span1, cost1, (i & (1 << 2)) != 0, (i & (1 << 3)) != 0, span3, cost3, (i & (1 << 4)) != 0, (i & (1 << 5)) != 0);
-		if (c1 < cost_min) {
-			cost_min = c1;
-			flip_min = i;
-		}
-		if (c2 < cost_min) {
-			cost_min = c2;
-			flip_min = i + (1 << 6);
-		}
-		if (c3 < cost_min) {
-			cost_min = c3;
-			flip_min = i + (2 << 6);
-		}
+		const bool   reversed1 = (i & 1) != 0, reversed2 = (i & (1 << 2)) != 0, reversed3 = (i & (1 << 4)) != 0;
+		const bool   flipped1  = (i & (1 << 1)) != 0, flipped2 = (i & (1 << 3)) != 0, flipped3 = (i & (1 << 5)) != 0;
+		const size_t tail1 = 2 * size_t(reversed1) + flipped1, tail2 = 2 * size_t(reversed2) + flipped2;
+		const size_t head2 = 2 * size_t(! reversed2) + flipped2, head3 = 2 * size_t(! reversed3) + flipped3;
+		auto cost = [](const ConnectionCost &acost, bool flipped) { return flipped ? acost.cost_flipped : acost.cost; };
+		if (! skip1 && i != 0 && ! (single1 && reversed1) && ! (single2 && reversed2) && ! (single3 && reversed3))
+			if (const double c = cost(cost1, flipped1) + cost(cost2, flipped2) + cost(cost3, flipped3) + lengths12[tail1][head2] + lengths23[tail2][head3]; c < cost_min) {
+				cost_min = c;
+				flip_min = i;
+			}
+		if (! skip2 && ! (single1 && reversed1) && ! (single3 && reversed2) && ! (single2 && reversed3))
+			if (const double c = cost(cost1, flipped1) + cost(cost3, flipped2) + cost(cost2, flipped3) + lengths13[tail1][head2] + lengths23[head3][tail2]; c < cost_min) {
+				cost_min = c;
+				flip_min = i + (1 << 6);
+			}
+		if (! skip3 && ! (single2 && reversed1) && ! (single1 && reversed2) && ! (single3 && reversed3))
+			if (const double c = cost(cost2, flipped1) + cost(cost1, flipped2) + cost(cost3, flipped3) + lengths12[head2][tail1] + lengths13[tail2][head3]; c < cost_min) {
+				cost_min = c;
+				flip_min = i + (2 << 6);
+			}
 	}
 	return std::make_pair(cost_min, flip_min);
 }
@@ -1474,7 +1740,7 @@ static inline void reorder_by_two_exchanges_with_segment_flipping(std::vector<Fl
 						std::swap(a, b);
 					std::pair<double, size_t> cost_and_flip = minimum_crossover_cost(edges, 
 						std::make_pair(size_t(0), a), connections[a - 1], std::make_pair(a, b), connections[b - 1] - connections[a], std::make_pair(b, edges.size()), connections.back() - connections[b],
-						connections.back().cost);
+						crossover_cost_min);
 					if (cost_and_flip.second > 0 && cost_and_flip.first < crossover_cost_min) {
 						crossover_pos_min  = j;
 						crossover_cost_min = cost_and_flip.first;

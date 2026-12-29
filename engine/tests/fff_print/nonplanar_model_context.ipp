@@ -8,17 +8,20 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/miniz_extension.hpp"
+#include <boost/optional.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/xml_parser.hpp>
 #include <boost/uuid/detail/sha1.hpp>
+#include <expat.h>
 #include <miniz.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -64,6 +67,49 @@ Json context_transform(const Transform3d &transform)
     return rows;
 }
 
+boost::optional<boost::property_tree::ptree> read_build_items(mz_zip_archive &archive)
+{
+    struct Reader
+    {
+        boost::property_tree::ptree build;
+        std::unique_ptr<XML_ParserStruct, decltype(&XML_ParserFree)> parser{ XML_ParserCreate(nullptr), &XML_ParserFree };
+        int  depth = 0;
+        bool model = false, seen = false, inside = false;
+
+        static void XMLCALL start(void *user, const char *name, const char **attributes)
+        {
+            Reader &reader = *static_cast<Reader *>(user);
+            const int depth = reader.depth++;
+            if (depth == 0)
+                reader.model = std::strcmp(name, "model") == 0;
+            else if (depth == 1 && reader.model && !reader.seen && std::strcmp(name, "build") == 0)
+                reader.seen = reader.inside = true;
+            else if (depth == 2 && reader.inside && std::strcmp(name, "item") == 0) {
+                boost::property_tree::ptree &item = reader.build.add_child("item", boost::property_tree::ptree());
+                for (; attributes[0] != nullptr; attributes += 2)
+                    if (std::strcmp(attributes[0], "objectid") == 0)
+                        item.put("<xmlattr>.objectid", attributes[1]);
+            }
+        }
+        static void XMLCALL end(void *user, const char *)
+        {
+            Reader &reader = *static_cast<Reader *>(user);
+            if (--reader.depth == 1)
+                reader.inside = false;
+        }
+        static size_t read(void *user, mz_uint64, const void *data, size_t size)
+        {
+            Reader &reader = *static_cast<Reader *>(user);
+            return XML_Parse(reader.parser.get(), static_cast<const char *>(data), int(size), 0) == XML_STATUS_OK ? size : 0;
+        }
+    } reader;
+    XML_SetUserData(reader.parser.get(), &reader);
+    XML_SetElementHandler(reader.parser.get(), &Reader::start, &Reader::end);
+    if (!mz_zip_reader_extract_file_to_callback(&archive, "3D/3dmodel.model", &Reader::read, &reader, 0) || !reader.seen)
+        return boost::none;
+    return reader.build;
+}
+
 using ContextInstances = std::map<ObjectID, Json>;
 ContextInstances context_instances(const std::string &path, const Model &model, const std::vector<SavedInstance> &saved)
 {
@@ -82,14 +128,7 @@ ContextInstances context_instances(const std::string &path, const Model &model, 
         mz_zip_archive archive{};
         if (!open_zip_reader(&archive, path)) throw std::runtime_error("cannot read project membership: " + path);
         ScopeGuard close([&] { close_zip_reader(&archive); });
-        boost::property_tree::ptree tree;
-        size_t size = 0;
-        if (void *data = mz_zip_reader_extract_file_to_heap(&archive, "3D/3dmodel.model", &size, 0)) {
-            std::istringstream in(std::string(static_cast<const char *>(data), size));
-            mz_free(data);
-            boost::property_tree::read_xml(in, tree);
-        }
-        const auto build = tree.get_child_optional("model.build");
+        const auto build = read_build_items(archive);
         std::vector<int> order;
         std::map<int, size_t> counts;
         if (build)

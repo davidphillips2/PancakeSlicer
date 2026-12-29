@@ -1,6 +1,5 @@
 import type { Config, ConfigValue } from './api/types';
 import type { IconId } from './components/icons';
-import { OPTIONS } from './options';
 import { STYLE_NAMES, styleOf, type StyleId } from './style-names';
 
 export { styleOf, type StyleId };
@@ -29,15 +28,8 @@ export const STYLES: Style[] = [
 
 export const styleById = (id: StyleId) => STYLES.find((s) => s.id === id)!;
 
-export const isRotary = (machine: Config) => String(machine.nonplanar_kinematics ?? 'none') !== 'none';
 
-const asText = (v: ConfigValue | undefined) => (Array.isArray(v) ? String(v[0] ?? '') : String(v ?? ''));
 
-export function modeLabel(c: Config) {
-  const mode = asText(c.nonplanar_mode) || 'off';
-  const def = OPTIONS.nonplanar_mode;
-  return def?.enum_labels?.[def.enum_values?.indexOf(mode) ?? -1] ?? mode;
-}
 
 const same = (key: string, a: ConfigValue | undefined, b: ConfigValue | undefined) => sameValue(key, a ?? '', b ?? '');
 
@@ -62,4 +54,3 @@ function writeStyle(id: StyleId, objectId?: number) {
   if (drop.length) removeObjectOptions(objectId, drop);
 }
 
-export const processShortName = (name: string) => name.replace(/\s*@.*$/, '');

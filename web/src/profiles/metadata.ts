@@ -29,13 +29,6 @@ export function modelLabel(config: Config, vendor: string, model?: string): stri
   const full = first(config.printer_model) || model || '', brand = vendorLabel(config, vendor);
   return full.startsWith(`${brand} `) ? full.slice(brand.length + 1) : full;
 }
-export function printerLine(config: Config, vendor: string, model?: string): string {
-  const nozzle = first(config.nozzle_diameter);
-  return [modelLabel(config, vendor, model), nozzle && `${nozzle} mm`].filter(Boolean).join(SEP);
-}
-export function processMode(config: Config): string {
-  return profileSummary('process', config).split(SEP).pop() ?? '';
-}
 
 export const DEFAULT_FILAMENT_COLOUR = '#F2754E';
 export function printerCover(vendor:string,config:Config,model?:string):string|undefined {

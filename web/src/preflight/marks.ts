@@ -9,10 +9,10 @@ export function mountMarks(scene: THREE.Scene, render: () => void): () => void {
   const root = new THREE.Group();
   root.renderOrder = 3;
   scene.add(root);
-  const tint = (opacity: number) => new THREE.MeshBasicMaterial({ color: css('--danger', '#c62828'), transparent: true, opacity, depthWrite: false, depthTest: false,
+  const tint = (opacity: number, through = false) => new THREE.MeshBasicMaterial({ color: css('--danger', '#c62828'), transparent: true, opacity, depthWrite: false, depthTest: !through,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4, side: THREE.DoubleSide });
   const line = (opacity: number) => new THREE.LineBasicMaterial({ color: css('--danger', '#c62828'), transparent: true, opacity });
-  const mats = { face: tint(0.5), faceHot: tint(0.85), edge: line(0.6), edgeHot: line(1) };
+  const mats = { face: tint(0.5), faceHot: tint(0.85, true), edge: line(1) };
   const geos = new Map<string, THREE.BufferGeometry>();
 
   const facets = (i: Issue) => {
@@ -48,10 +48,11 @@ export function mountMarks(scene: THREE.Scene, render: () => void): () => void {
         const o = s.objects.find((x) => x.id === i.objectId);
         if (!o) continue;
         const hit = hot === i.key;
+        if (!hit && !i.tris.length) continue;
         const g = i.tris.length ? facets(i) : outline(i);
         seen.add([...geos].find(([, v]) => v === g)![0]);
         for (const inst of o.instances) {
-          const m = i.tris.length ? new THREE.Mesh(g, hit ? mats.faceHot : mats.face) : new THREE.LineSegments(g, hit ? mats.edgeHot : mats.edge);
+          const m = i.tris.length ? new THREE.Mesh(g, hit ? mats.faceHot : mats.face) : new THREE.LineSegments(g, mats.edge);
           m.matrixAutoUpdate = false;
           m.matrix.copy(instanceMatrix(o, inst));
           root.add(m);

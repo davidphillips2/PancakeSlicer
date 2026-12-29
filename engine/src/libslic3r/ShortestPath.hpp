@@ -33,18 +33,23 @@ void                                 chain_and_reorder_extrusion_paths(std::vect
 
 Polylines 							 chain_polylines(Polylines &&src, const Point *start_near = nullptr);
 inline Polylines 					 chain_polylines(const Polylines& src, const Point* start_near = nullptr) { Polylines tmp(src); return chain_polylines(std::move(tmp), start_near); }
+std::vector<std::pair<size_t, bool>> chain_line_ends(const std::vector<std::pair<Point, Point>> &ends);
+
 template<typename T> inline void reorder_by_shortest_traverse(std::vector<T> &polylines_out)
 {
-    Points start_point;
-    start_point.reserve(polylines_out.size());
-    for (const T& contour : polylines_out) start_point.push_back(contour.points.front());
+    std::vector<std::pair<Point, Point>> ends;
+    ends.reserve(polylines_out.size());
+    for (const T &line : polylines_out)
+        ends.emplace_back(line.points.front(), line.points.back());
 
-    std::vector<Points::size_type> order = chain_points(start_point);
-
-    std::vector<T> Temp = polylines_out;
-    polylines_out.erase(polylines_out.begin(), polylines_out.end());
-
-    for (size_t i:order) polylines_out.emplace_back(std::move(Temp[i]));
+    std::vector<T> ordered;
+    ordered.reserve(polylines_out.size());
+    for (const auto &[idx, reversed] : chain_line_ends(ends)) {
+        ordered.emplace_back(std::move(polylines_out[idx]));
+        if (reversed)
+            ordered.back().reverse();
+    }
+    polylines_out = std::move(ordered);
 }
 
 

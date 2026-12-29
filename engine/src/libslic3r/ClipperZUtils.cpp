@@ -3,6 +3,7 @@
 
 #include <clipper2/clipper2_z.hpp>
 #include <cstddef>
+#include <optional>
 #include "Point.hpp"
 
 namespace Slic3r {
@@ -47,7 +48,38 @@ double area(const ZPath &path)
 
 ZPaths clip_zpaths(ClipType clip_type, const ZPaths &subject, bool subject_open, const ZPaths &clip, const ZFillCallback &zfill, bool preserve_collinear)
 {
-    C2::Clipper64 clipper;
+    if (subject.empty() && (clip_type == ctIntersection || clip_type == ctDifference || clip.empty()))
+        return {};
+    if (clip.empty() && clip_type == ctIntersection)
+        return {};
+    thread_local C2::Clipper64 tl_clipper;
+    thread_local bool          tl_in_use = false;
+    struct ScopedZClipper {
+        C2::Clipper64               *ptr;
+        bool                         borrowed;
+        std::optional<C2::Clipper64> fallback;
+        ScopedZClipper()
+        {
+            if (! tl_in_use) {
+                tl_in_use = true;
+                ptr       = &tl_clipper;
+                borrowed  = true;
+            } else {
+                fallback.emplace();
+                ptr      = &(*fallback);
+                borrowed = false;
+            }
+        }
+        ~ScopedZClipper()
+        {
+            if (borrowed) {
+                ptr->SetZCallback(nullptr);
+                ptr->ClearReuse();
+                tl_in_use = false;
+            }
+        }
+    } scoped;
+    C2::Clipper64 &clipper = *scoped.ptr;
     clipper.PreserveCollinear(preserve_collinear);
     if (zfill)
         clipper.SetZCallback([&zfill](const C2::Point64 &e1bot, const C2::Point64 &e1top, const C2::Point64 &e2bot, const C2::Point64 &e2top, C2::Point64 &pt) {
@@ -63,12 +95,16 @@ ZPaths clip_zpaths(ClipType clip_type, const ZPaths &subject, bool subject_open,
         clipper.AddOpenSubject(to_paths64(subject));
     else
         clipper.AddSubject(to_paths64(subject));
-    clipper.AddClip(to_paths64(clip));
+    if (! clip.empty())
+        clipper.AddClip(to_paths64(clip));
     const C2::ClipType type = clip_type == ctIntersection ? C2::ClipType::Intersection :
                               clip_type == ctUnion        ? C2::ClipType::Union :
                               clip_type == ctDifference   ? C2::ClipType::Difference : C2::ClipType::Xor;
     C2::Paths64 closed, open;
-    clipper.Execute(type, C2::FillRule::NonZero, closed, open);
+    if (subject_open)
+        clipper.Execute(type, C2::FillRule::NonZero, closed, open);
+    else
+        clipper.ExecuteReuse(type, C2::FillRule::NonZero, closed);
     ZPaths out;
     append_zpaths(closed, out);
     append_zpaths(open, out);

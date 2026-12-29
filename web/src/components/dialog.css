@@ -52,6 +52,7 @@
 :where(.orca-parity) .modal-file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :where(.orca-parity) .modal-file-none { flex: 1; color: var(--ink-3); }
 :where(.orca-parity) .modal-check { display: flex; align-items: center; gap: var(--s-3); min-height: var(--h-control); cursor: pointer; }
+:where(.orca-parity) .calib-result { font-variant-numeric: tabular-nums; }
 :where(.orca-parity) .modal-group { margin: var(--s-3) 0 0; font: var(--t-label); color: var(--ink); }
 :where(.orca-parity) .modal-error { margin: 0; color: var(--danger); font: var(--t-small); }
 :where(.orca-parity) .bed-2d { flex: none; width: 260px; aspect-ratio: 1; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--sunken); }

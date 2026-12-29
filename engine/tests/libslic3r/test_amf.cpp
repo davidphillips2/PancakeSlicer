@@ -3,7 +3,7 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Format/AMF.hpp"
 #include "libslic3r/Model.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 #include "test_utils.hpp"
 

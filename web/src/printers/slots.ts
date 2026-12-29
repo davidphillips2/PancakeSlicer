@@ -4,8 +4,8 @@ import { mutation, responseError } from '../api/access';
 import { useStore, type State } from '../state/store';
 import { isExternalTray } from '../multinozzle/ams';
 import { colourName } from '../profiles/filament-colour';
-import { useAskedValues, variantOf } from '../profiles/view';
-import { loadedLine, tuningFor } from '../catalog/read';
+import { useAskedValues } from '../profiles/view';
+import { shownForPrinter } from '../profiles/printer-scope';
 import { valueAt } from '../multinozzle/config';
 import type { Tray } from './connections';
 
@@ -13,7 +13,7 @@ export interface SlotReport {
   slot: string; label: string;
   tray: { type: string; colour: string; name: string; filament_id: string };
   remaining: number | null; spool: string | null;
-  earlier?: string;
+  earlier?: string; match?: string;
 }
 export interface PrinterSlots { online: boolean; updated: string; slots: SlotReport[]; error?: string }
 
@@ -30,11 +30,9 @@ export function reportText(r: Pick<SlotReport, 'tray' | 'remaining'> | undefined
 
 export function trayLibraryFilament(s: State, printer: string, r: SlotReport | undefined): string | undefined {
   if (!r?.tray.type) return undefined;
-  if (r.earlier) return r.earlier;
-  const live = s.records.filaments.filter((f) => !f.archived && f.product), id = r.tray.filament_id, variant = variantOf(s, printer).id;
-  const byId = id ? live.find((f) => { const line = loadedLine('filaments', f.product); return !!line && tuningFor(line, variant)?.source.filament_id === id; }) : undefined;
+  if (r.earlier ?? r.match) return r.earlier ?? r.match;
   const product = reportedProduct(r.tray.name);
-  return (byId ?? (product ? live.find((f) => f.product === product) : undefined))?.id;
+  return product ? s.records.filaments.find((f) => !f.archived && f.product === product && shownForPrinter(s, 'filament', f.id, printer))?.id : undefined;
 }
 
 export const mismatch = (trayType: string, filamentType: string) => {

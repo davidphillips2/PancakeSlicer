@@ -281,7 +281,7 @@ NonplanarSurface::horizontal_projection(std::optional<double> planar_ironing_fro
     ExPolygons projection = union_ex(outlines);
     std::lock_guard<std::mutex> lock(mutex);
     cache.push_front({ hash, std::move(key), projection });
-    if (cache.size() > 64)
+    if (cache.size() > 1024)
         cache.pop_back();
     return projection;
 }
@@ -318,7 +318,7 @@ void throw_nonplanar_internal(const std::string &where, const std::string &detai
 
 bool curved_cone_allowance(NonplanarMode mode)
 {
-    return curved_tops_mode(mode) || mode == NonplanarMode::SmoothMorph || mode == NonplanarMode::ConformalLayers || mode == NonplanarMode::Slant;
+    return curved_tops_mode(mode) || morph_mode(mode) || mode == NonplanarMode::ConformalLayers || mode == NonplanarMode::Slant;
 }
 
 double curved_cone_tolerance(NonplanarMode mode)
@@ -445,7 +445,7 @@ CurvedTopsStats curved_tops_stats(const PrintObject &object)
         if (const auto it = rejections_of.find(&object); it != rejections_of.end()) rejections = it->second;
     }
     if (rejections.head_unknown)
-        out.planar_limit = "head_unknown";
+        out.planar_limit = "head_unknown", out.planar_fallback_reason = "no print head is set for this printer";
     else if (out.kept == 0) {
         if (out.candidates > 0 || rejections.collision > 0)
             out.planar_limit = "access";

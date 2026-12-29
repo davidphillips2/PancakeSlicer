@@ -15,6 +15,7 @@ class FillConcentric : public Fill
 public:
     ~FillConcentric() override = default;
     bool is_self_crossing() override { return false; }
+    bool spread_starts { false };
 
 protected:
     Fill* clone() const override { return new FillConcentric(*this); };

@@ -20,6 +20,7 @@
 #include <string>
 
 #include "../ClipperUtils.hpp"
+#include "libslic3r/format.hpp"
 #include "../ExPolygon.hpp"
 #include "../Geometry.hpp"
 #include "../Surface.hpp"
@@ -34,9 +35,10 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/Utils.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Flow.hpp"
 #include "FillRectilinear.hpp"
+#include "AsmFill.hpp"
 
 #ifdef SLIC3R_DEBUG
     #undef NDEBUG
@@ -237,6 +239,10 @@ struct SegmentIntersection
     {
         assert(pos_q > 0);
         assert(other.pos_q > 0);
+#if (defined(__clang__) || defined(__GNUC__)) && UINTPTR_MAX >= UINT64_MAX
+        return static_cast<__int128>(pos_p) * static_cast<__int128>(other.pos_q) <
+               static_cast<__int128>(other.pos_p) * static_cast<__int128>(pos_q);
+#else
         if (pos_p == 0 || other.pos_p == 0) {
             return pos_p < other.pos_p;
         } else {
@@ -269,12 +275,17 @@ struct SegmentIntersection
                 return (sign1 < 0) ? (l_hi > r_hi) : (l_hi < r_hi);
             }
         }
+#endif
     }
 
     bool operator==(const SegmentIntersection &other) const 
     {
         assert(pos_q > 0);
         assert(other.pos_q > 0);
+#if (defined(__clang__) || defined(__GNUC__)) && UINTPTR_MAX >= UINT64_MAX
+        return static_cast<__int128>(pos_p) * static_cast<__int128>(other.pos_q) ==
+               static_cast<__int128>(other.pos_p) * static_cast<__int128>(pos_q);
+#else
         if (pos_p == 0 || other.pos_p == 0) {
             return pos_p == other.pos_p;
         }
@@ -291,15 +302,16 @@ struct SegmentIntersection
         uint64_t l_hi = (p1 >> 32) * uint64_t(other.pos_q);
         uint64_t r_hi = (p2 >> 32) * uint64_t(pos_q);
         return l_hi + (l_lo >> 32) == r_hi + (r_lo >> 32);
+#endif
     }
 };
 static_assert(sizeof(SegmentIntersection::pos_q) == 4, "SegmentIntersection::pos_q has to be 32bit long!");
 
 struct SegmentedIntersectionLine
 {
-    size_t                              idx;
-    coord_t                             pos;
-    std::vector<SegmentIntersection>    intersections;
+    size_t                                                  idx;
+    coord_t                                                 pos;
+    boost::container::small_vector<SegmentIntersection, 4>  intersections;
 };
 
 static SegmentIntersection phony_outer_intersection(SegmentIntersection::SegmentIntersectionType type, coord_t pos)
@@ -613,7 +625,28 @@ static std::vector<SegmentedIntersectionLine> slice_region_by_vertical_lines(con
                 continue;
             assert(il >= 0 && size_t(il) < segs.size());
             assert(ir >= 0 && size_t(ir) < segs.size());
-            for (int i = il; i <= ir; ++ i) {
+            int i = il;
+#ifdef PANCAKE_X86_ASM
+            if (ir - il >= 7 && segs[il].pos > l && AsmFill::available()) {
+                const Point &left = p1.x() < p2.x() ? p1 : p2;
+                const Point &right = p1.x() < p2.x() ? p2 : p1;
+                const int64_t dy = right.y() - left.y();
+                const int64_t step = line_spacing * dy;
+                SegmentIntersection is;
+                is.iContour = iContour;
+                is.iSegment = iSegment;
+                is.pos_q = r - l;
+                for (; i + 7 <= ir && segs[i + 7].pos < r; i += 8) {
+                    int64_t numerators[8];
+                    AsmFill::asmfill_hatch(left.y() * is.pos_q + (segs[i].pos - l) * dy, step, numerators);
+                    for (int j = 0; j < 8; ++j) {
+                        is.pos_p = numerators[j];
+                        segs[i + j].intersections.push_back(is);
+                    }
+                }
+            }
+#endif
+            for (; i <= ir; ++ i) {
                 coord_t this_x = segs[i].pos;
 				assert(this_x == i * line_spacing + x0);
                 SegmentIntersection is;
@@ -660,7 +693,11 @@ static std::vector<SegmentedIntersectionLine> slice_region_by_vertical_lines(con
 
     for (size_t i_seg = 0; i_seg < segs.size(); ++ i_seg) {
         SegmentedIntersectionLine &sil = segs[i_seg];
-        std::sort(sil.intersections.begin(), sil.intersections.end());
+        if (sil.intersections.size() == 2) {
+            if (sil.intersections[1] < sil.intersections[0])
+                std::swap(sil.intersections[0], sil.intersections[1]);
+        } else if (sil.intersections.size() > 2)
+            std::sort(sil.intersections.begin(), sil.intersections.end());
         size_t j = 0;
         for (size_t i = 0; i < sil.intersections.size(); ++ i) {
             SegmentIntersection       &is       = sil.intersections[i];
@@ -825,9 +862,65 @@ bool validate_segment_intersection_connectivity(const std::vector<SegmentedInter
     return true;
 }
 #endif
+
+static bool retraces_infill(const Point &a, const Point &b, const std::vector<SegmentedIntersectionLine> &segs, coord_t spacing)
+{
+    const coord_t tolerance = spacing / 3;
+    const coord_t low = std::min(a.y(), b.y()), high = std::max(a.y(), b.y());
+    if (high - low < 2 * spacing || std::abs(a.x() - b.x()) > tolerance)
+        return false;
+
+    auto line = std::lower_bound(segs.begin(), segs.end(), std::max(a.x(), b.x()) - tolerance,
+                                 [](const SegmentedIntersectionLine &line, coord_t x) { return line.pos < x; });
+    if (line == segs.end() || line->pos > std::min(a.x(), b.x()) + tolerance)
+        return false;
+
+    const auto &hits = line->intersections;
+    for (size_t first = 0, i = 0; i < hits.size(); ++i) {
+        if (hits[i].type == SegmentIntersection::OUTER_LOW)
+            first = i;
+        else if (hits[i].type == SegmentIntersection::OUTER_HIGH && i > first + 1 &&
+                 std::min(high, hits[i].pos()) - std::max(low, hits[first].pos()) >= 2 * spacing)
+            return true;
+    }
+    return false;
+}
+
+static void skip_retracing_links(const ExPolygonWithOffset &region, std::vector<SegmentedIntersectionLine> &segs, coord_t spacing)
+{
+    using Quality = SegmentIntersection::LinkQuality;
+    for (auto &line : segs)
+        for (auto &from : line.intersections) {
+            if (!from.is_inner())
+                continue;
+            const bool right = from.is_low();
+            auto &quality = right ? from.next_on_contour_quality : from.prev_on_contour_quality;
+            if (quality != Quality::Valid)
+                continue;
+            const bool same = right ? from.has_right_vertical() : from.has_left_vertical();
+            auto &other = same ? line : segs[right ? line.idx + 1 : line.idx - 1];
+            auto &to = other.intersections[right ? from.next_on_contour : from.prev_on_contour];
+            auto &reverse_quality = to.is_low() ? to.prev_on_contour_quality : to.next_on_contour_quality;
+            if (reverse_quality != Quality::Valid || from.iSegment == to.iSegment)
+                continue;
+            const Polygon &poly = region.contour(from.iContour);
+            Point a(line.pos, from.pos());
+            for (size_t i = from.iSegment; ; i = next_idx_modulo(i, poly.points)) {
+                const Point b = i == to.iSegment ? Point(other.pos, to.pos()) : poly.points[i];
+                if (retraces_infill(a, b, segs, spacing)) {
+                    quality = reverse_quality = Quality::TooLong;
+                    break;
+                }
+                if (i == to.iSegment)
+                    break;
+                a = b;
+            }
+        }
+}
+
 static void connect_segment_intersections_by_contours(
 	const ExPolygonWithOffset &poly_with_offset, std::vector<SegmentedIntersectionLine> &segs,
-	const FillParams &params, const coord_t link_max_length)
+	const FillParams &params, const coord_t link_max_length, coord_t spacing)
 {
     for (size_t i_vline = 0; i_vline < segs.size(); ++ i_vline) {
 	    SegmentedIntersectionLine       &il      = segs[i_vline];
@@ -967,14 +1060,16 @@ static void connect_segment_intersections_by_contours(
 		}
     }
 
+    if (!params.dont_connect())
+        skip_retracing_links(poly_with_offset, segs, spacing);
     assert(validate_segment_intersection_connectivity(segs));
 }
 
 static void pinch_contours_insert_phony_outer_intersections(std::vector<SegmentedIntersectionLine> &segs)
 {
-    std::vector<size_t>                 insert_after;
-    std::vector<int32_t>                map;
-    std::vector<SegmentIntersection>    temp_intersections;
+    std::vector<size_t>                                     insert_after;
+    std::vector<int32_t>                                    map;
+    boost::container::small_vector<SegmentIntersection, 4>  temp_intersections;
 
     for (size_t i_vline = 1; i_vline < segs.size(); ++ i_vline) {
         SegmentedIntersectionLine &il = segs[i_vline];
@@ -1981,7 +2076,7 @@ static std::vector<MonotonicRegionLink> chain_monotonic_regions(
     }
 
 	auto path_probability = [](AntPath &path) {
-		return pow(path.pheromone, pheromone_alpha) * pow(path.visibility, pheromone_beta);
+		return path.pheromone * (path.visibility * path.visibility);
 	};
 
 #ifdef SLIC3R_DEBUG_ANTS
@@ -2000,7 +2095,7 @@ static std::vector<MonotonicRegionLink> chain_monotonic_regions(
 			queue = queue_initial;
 			left_neighbors_unprocessed = left_neighbors_unprocessed_initial;
             assert(validate_unprocessed());
-            int first_idx = std::uniform_int_distribution<>(0, int(queue.size()) - 1)(rng);
+            int first_idx = int(rng() % queue.size());
             path.emplace_back(MonotonicRegionLink{ queue[first_idx], rng() > rng.max() / 2 });
             *(queue.begin() + first_idx) = std::move(queue.back());
             queue.pop_back();
@@ -2283,6 +2378,29 @@ static void polylines_from_paths(const std::vector<MonotonicRegionLink> &path, c
     }
 }
 
+static double length_inside(const Polygons &polygons, coord_t x)
+{
+    double length = 0.;
+    for (const Polygon &polygon : polygons)
+        for (size_t i = 0; i < polygon.size(); ++ i) {
+            const Point &a = polygon.points[i];
+            const Point &b = polygon.points[i + 1 == polygon.size() ? 0 : i + 1];
+            if ((a.x() <= x) != (b.x() <= x)) {
+                const double y = a.y() + double(x - a.x()) * double(b.y() - a.y()) / double(b.x() - a.x());
+                length += b.x() > a.x() ? -y : y;
+            }
+        }
+    return length;
+}
+
+static coord_t first_long_line(const Polygons &polygons, coord_t x, coord_t step)
+{
+    constexpr int steps = 8;
+    for (int i = 0; i < steps && length_inside(polygons, x) < 0.5 * length_inside(polygons, x + steps * step); ++ i)
+        x += step;
+    return x;
+}
+
 bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillParams &params, float angleBase, float pattern_shift, Polylines &polylines_out)
 {
     size_t n_polylines_out_initial = polylines_out.size();
@@ -2318,6 +2436,17 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     if (params.full_infill() && !params.dont_adjust) {
         line_spacing = this->_adjust_solid_spacing(bounding_box_src.size().x(), line_spacing);
         this->spacing = unscale<double>(line_spacing);
+    } else if (params.full_infill() && is_bridge(params.extrusion_role) && !this->has_consistent_pattern()) {
+        const BoundingBox inner = poly_with_offset.bounding_box_inner();
+        coord_t           first = first_long_line(poly_with_offset.polygons_inner, inner.min.x() + coord_t(SCALED_EPSILON), line_spacing / 16);
+        coord_t           last  = first_long_line(poly_with_offset.polygons_inner, inner.max.x() - coord_t(SCALED_EPSILON), - line_spacing / 16);
+        const coord_t     gaps  = std::max<coord_t>(0, (last - first + line_spacing / 2) / line_spacing);
+        if (gaps == 0)
+            first = last = (first + last) / 2;
+        else
+            line_spacing = (last - first) / gaps;
+        bounding_box.min.x() = first - (line_spacing + coord_t(SCALED_EPSILON)) / 2;
+        bounding_box.max.x() = bounding_box.min.x() + gaps * line_spacing + 1;
     } else {
         Point refpt = rotate_vector.second.rotated(- rotate_vector.first);
         coord_t pattern_shift_scaled = coord_t(scale_(pattern_shift)) % line_spacing;
@@ -2352,7 +2481,7 @@ bool FillRectilinear::fill_surface_by_lines(const Surface *surface, const FillPa
     iRun ++;
 #endif
     std::vector<SegmentedIntersectionLine> segs = slice_region_by_vertical_lines(poly_with_offset, n_vlines, x0, line_spacing);
-	connect_segment_intersections_by_contours(poly_with_offset, segs, params, link_max_length);
+    connect_segment_intersections_by_contours(poly_with_offset, segs, params, link_max_length, scaled<coord_t>(this->spacing));
 
 #ifdef SLIC3R_DEBUG
     for (size_t i_seg = 0; i_seg < segs.size(); ++ i_seg) {
@@ -2950,6 +3079,16 @@ Polylines FillGrid::fill_surface(const Surface *surface, const FillParams &param
            for (int i = 0; i < polylines_out.size(); i++)
                std::reverse(polylines_out[i].begin(), polylines_out[i].end());
     }
+    return polylines_out;
+}
+
+Polylines FillFastGrid::fill_surface(const Surface *surface, const FillParams &params)
+{
+    Polylines polylines_out = FillRectilinear::fill_surface(surface, params);
+    smooth_polylines_corners(polylines_out, params.smooth_factor, scaled<double>(params.resolution), scale_(4.),
+                             [surface](const Vec2d &from, const Vec2d &to) {
+                                 return surface->expolygon.contains(Line(from.cast<coord_t>(), to.cast<coord_t>()));
+                             });
     return polylines_out;
 }
 

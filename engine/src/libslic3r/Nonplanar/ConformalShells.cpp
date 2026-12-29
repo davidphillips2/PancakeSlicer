@@ -1,4 +1,5 @@
 #include "ConformalShells.hpp"
+#include "libslic3r/Format/NativeStep.hpp"
 #include "libslic3r/Nonplanar/Research.hpp"
 #include "libslic3r/Arachne/utils/ExtrusionJunction.hpp"
 #include "libslic3r/Nonplanar/FlowMod.hpp"
@@ -1716,8 +1717,11 @@ static ConformalResult build_region_shells(PrintObject &object, const std::vecto
     ExPolygons  whole;
     {
         const ObjectMesh &mesh = object_mesh(object, result);
-        S = sample_top_surface(mesh.imesh, mesh.mesh.bounding_box().max.z() + 1., object.slicing_parameters().object_print_z_min, grid, cancel,
-                               material_below(object));
+        if (auto *step = NativeStep::find(&object))
+            S = step->top_surface(grid, object.slicing_parameters().object_print_z_min, cancel);
+        else
+            S = sample_top_surface(mesh.imesh, mesh.mesh.bounding_box().max.z() + 1., object.slicing_parameters().object_print_z_min, grid, cancel,
+                                   material_below(object));
         if (settings.shells > settings.top_shells) {
             const double z_offset = object.slicing_parameters().object_print_z_min;
             U = sample_underside(mesh.imesh, z_offset, S, cancel);

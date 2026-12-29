@@ -1,108 +1,37 @@
-import { documentText } from '../persist/wire';
 import { openingBusy } from '../state/busy';
 import { newKey, type ProjectMeta, type ProjectStore, type ProjectCommandStatus, type StoredDocBase } from '../persist/backend';
 import { changeForSave, savedVersionBase } from '../projects/versions';
-import type { ProjectDraft, ProjectDraftMeta, ProjectDraftStore } from '../persist/drafts';
+import type { ProjectDraft, ProjectDraftStore } from '../persist/drafts';
 import type { StoredDoc } from '../persist/session';
-import { clearPlate } from '../actions';
+import { clearPlate, emptyPlate, newProject } from '../actions';
 import { documentGeneration, leaveDocument, newDocument, snapshot, type Doc } from '../state/history';
 import { clearPlateJobs } from '../plater/plates';
 import { IDLE_JOB, setState } from '../state/store';
-import { project, projectList, flushProject, writeProjectRoute, type ProjectDraftInventory } from './project';
+import { project, projectList, flushProject } from './project';
 import { writeRoute } from './routes';
 import { versionShown, versionView } from './version-view';
-import { checkpointCommitted, conflictFailure, draftConflictFailure, failureError, projectFailure, TRASHED, recoveryDocument, type DraftCheckpoint, type ProjectFailure, type CheckpointDocument, RECOVERED_MESSAGE } from './project-recovery';
+import { conflictFailure, failureError, projectFailure, TRASHED, recoveryDocument, type DraftCheckpoint, type CheckpointDocument } from './project-recovery';
 export interface RecoveryRuntime {
   storage(): ProjectStore | null; removed: Set<string>;
   checkpoint(): { checkpoint: DraftCheckpoint; durable: Promise<ProjectDraft> };
   hasUnsaved(): boolean; waitForWrites(): Promise<void>;
-  beginOpen(): number; invalidateWrites(): void; isCurrent(mine: number): boolean; adopt(action: () => void): void;
-  previous(id: string): void; restored(): ProjectDraftMeta | null; setRestored(draft: ProjectDraftMeta | null): void; resetCaptured(): void;
-  restoreEditedAt(at: number): void;
-  checkpointRecovered(id: string, revision: number, failure: ProjectFailure): unknown;
+  beginOpen(): number; openSignal(): AbortSignal; invalidateWrites(): void; isCurrent(mine: number): boolean; adopt(action: () => void): void;
+  previous(id: string): void; resetCaptured(): void;
   activeWrite(id: string, gen: number, epoch: number): boolean;
-  known: Set<string>; session: { owner: string };
-  publish(type: 'saved' | 'deleted', id: string): void; refreshList(): void;
-  drafts(): Promise<ProjectDraftStore>; refreshDrafts(): Promise<ProjectDraftInventory>;
+  known: Set<string>;
+  refreshList(): void;
+  projectSaved(meta: ProjectMeta | undefined): void;
+  drafts(): Promise<ProjectDraftStore>;
 }
 const codec = () => import('../persist/session');
-const editedOf = (d: ProjectDraftMeta) => d.editedAt ?? d.updatedAt;
-async function documentOffer(document: StoredDoc): Promise<() => void> {
+async function documentOffer(document: StoredDoc, projectId: string | null = null): Promise<() => void> {
   const m = await import('./project-slots');
   const offer = await m.documentOffer(document as Parameters<typeof m.documentOffer>[0]);
-  return () => m.settleOffer(offer);
-}
-export async function adoptProjectDraft(runtime: RecoveryRuntime, draft: ProjectDraft, canonical: ProjectMeta | null, mine: number, { offer = false } = {}) {
-  const document = recoveryDocument(draft.doc) as StoredDoc;
-  if (!runtime.isCurrent(mine)) return;
-  const offered = documentOffer(document);
-  const storage = await runtime.drafts();
-  const fields = await (await codec()).decode(document, async (key) => draft.blobs[key] ?? await storage.asset(key));
-  const settleOffer = await offered;
-  if (!runtime.isCurrent(mine)) return;
-  const meta: ProjectMeta = canonical ?? { id: draft.projectId, name: draft.name, revision: draft.baseRevision,
-    savedAt: 0, objects: draft.objects, thumbnail: null };
-  const failure = runtime.removed.has(draft.projectId) ? projectFailure({ name: 'ProjectDeletedError', message: TRASHED }, draft.projectId, draft.baseRevision)
-    : canonical && (canonical.revision ?? 0) !== draft.baseRevision ? draftConflictFailure(draft.projectId, draft.baseRevision)
-    : draft.failure?.kind === 'conflict' && (canonical || draft.baseRevision > 0) ? draftConflictFailure(draft.projectId, draft.baseRevision)
-    : { kind: 'interrupted', name: 'ProjectInterruptedError', projectId: draft.projectId, expectedRevision: draft.baseRevision,
-      message: RECOVERED_MESSAGE } satisfies ProjectFailure;
-  runtime.previous(project.get().context.id);
-  runtime.adopt(() => {
-    leaveDocument(); clearPlateJobs();
-    setState({ ...fields, projectName: draft.name, tab: 'prepare', gizmo: 'none', dialog: null,
-      job: IDLE_JOB });
-    newDocument(false);
-    settleOffer();
-  });
-  runtime.setRestored(draft); runtime.resetCaptured(); runtime.restoreEditedAt(editedOf(draft));
-  project.send({ type: 'RECOVERED', meta, draft, failure, baseObjects: canonical ? canonical.objects ?? -1 : draft.baseRevision > 0 ? -1 : 0 });
-  if (!offer) runtime.checkpointRecovered(draft.projectId, draft.baseRevision, failure);
-  writeProjectRoute(true);
-}
-export async function resumeUnsavedProject(runtime: RecoveryRuntime, id: string): Promise<boolean> {
-  const mine = runtime.beginOpen();
-  const [rec, drafts] = await Promise.all([runtime.storage()?.load(id) ?? null,
-    runtime.drafts().then((storage) => storage.listMetadata(id)).catch(() => [] as ProjectDraftMeta[])]);
-  if (!runtime.isCurrent(mine)) return true;
-  if (rec) { await openProject(runtime, id, { history: false }); return true; }
-  const newest = drafts.filter((d) => d.kind === 'dirty' && d.baseRevision === 0)
-    .sort((a, b) => editedOf(b) - editedOf(a))[0];
-  const draft = newest && await (await runtime.drafts()).load(newest.id);
-  if (!draft || !runtime.isCurrent(mine)) return !!draft;
-  project.send({ type: 'OPEN' });
-  await adoptProjectDraft(runtime, draft, null, mine);
-  if (runtime.isCurrent(mine) && project.get().context.id === id) project.send({ type: 'RETRY' });
-  return true;
-}
-export async function resumeOrphanedProject(runtime: RecoveryRuntime): Promise<boolean> {
-  const mine = `${runtime.session.owner}.`;
-  const orphans = (await (await runtime.drafts()).listMetadata())
-    .filter((d) => d.kind === 'dirty' && d.baseRevision === 0 && !d.id.startsWith(mine)).sort((a, b) => editedOf(b) - editedOf(a));
-  for (const draft of orphans) {
-    if (await runtime.storage()?.load(draft.projectId)) continue;
-    return resumeUnsavedProject(runtime, draft.projectId);
-  }
-  return false;
-}
-export async function dropDuplicateDrafts(runtime: RecoveryRuntime) {
-  const source = runtime.restored();
-  if (!source || source.kind !== 'dirty') return;
-  const storage = await runtime.drafts(), offered = await storage.load(source.id);
-  if (!offered) return;
-  const body = JSON.stringify(offered.doc);
-  const siblings = (await storage.listMetadata(source.projectId))
-    .filter((d) => d.id !== source.id && d.kind === 'dirty' && d.baseRevision === source.baseRevision && editedOf(d) <= editedOf(source));
-  for (const meta of siblings) {
-    const draft = await storage.load(meta.id);
-    if (draft && JSON.stringify(draft.doc) === body) await storage.remove(draft.id, draft.sequence);
-  }
-  if (siblings.length) void runtime.refreshDrafts();
+  return () => m.settleOffer(offer, projectId);
 }
 export async function keepProjectVersion(runtime: RecoveryRuntime) {
   const id = project.get().context.id, gen = documentGeneration();
   try {
-    await dropDuplicateDrafts(runtime);
     await runtime.checkpoint().durable;
     await runtime.waitForWrites();
     const rec = await runtime.storage()?.load(id);
@@ -117,74 +46,67 @@ export async function keepProjectVersion(runtime: RecoveryRuntime) {
   }
 }
 export async function reloadProject(runtime: RecoveryRuntime) {
-  await dropDuplicateDrafts(runtime);
   const id = project.get().context.id, gen = documentGeneration();
-  const receipt = runtime.hasUnsaved() ? runtime.checkpoint() : null, source = runtime.restored();
+  const receipt = runtime.hasUnsaved() ? runtime.checkpoint() : null;
   await receipt?.durable.catch(() => null);
   if (id !== project.get().context.id || gen !== documentGeneration()) return;
   await openProject(runtime, id, { reload: true });
   const opened = project.get();
   if (opened.context.id === id && (opened.value === 'editing' || opened.value === 'saved') && !opened.context.dirty && receipt) {
     await (await runtime.drafts()).remove(receipt.checkpoint.id, receipt.checkpoint.sequence);
-    if (source?.kind === 'dirty') await (await runtime.drafts()).remove(source.id, source.sequence);
-    void runtime.refreshDrafts();
   }
 }
 export async function openProject(runtime: RecoveryRuntime, id: string, options: { history?: boolean; reload?: boolean } = {}) {
-  if (versionShown()) options = { ...options, reload: true };
-  if (!options.reload && project.get().context.id === id && project.get().value !== 'missing' && project.get().value !== 'opening' && !project.get().context.loadError) {
-    versionView.send({ type: 'LATEST' });
-    setState({ tab: 'prepare' }); if (options.history !== false) writeRoute(`/p/${id}`); return;
+  const cur = project.get();
+  if (!options.reload && !versionShown() && cur.context.id === id && (cur.value === 'saved' || cur.value === 'editing' || cur.value === 'saving')) {
+    runtime.beginOpen();
+    if (options.history !== false) writeRoute(`/p/${encodeURIComponent(id)}`);
+    setState({ tab: 'prepare' });
+    return;
   }
-  const mine = runtime.beginOpen();
+  if (versionShown()) options = { ...options, reload: true };
+  const mine = runtime.beginOpen(), signal = runtime.openSignal();
   if (!options.reload && !project.get().context.loadError) await flushProject();
   else { runtime.invalidateWrites(); await runtime.waitForWrites(); }
   if (!runtime.isCurrent(mine)) return;
   runtime.invalidateWrites();
-  project.send({ type: 'OPEN' });
+  runtime.previous(project.get().context.id);
+  runtime.resetCaptured();
+  project.send({ type: 'OPEN', id });
   versionView.send({ type: 'LATEST' });
   setState({ tab: 'prepare' });
   const busy = openingBusy.begin('Opening');
   if (options.history !== false) writeRoute(`/p/${encodeURIComponent(id)}`);
+  const missing = () => {
+    runtime.adopt(() => { leaveDocument(); clearPlate(); newDocument(true); });
+    project.send({ type: 'MISSING', id });
+  };
   try {
-    let loadError: unknown;
-    let rec: Awaited<ReturnType<ProjectStore['load']>> = null;
-    try { const store = runtime.storage(); if (!store) throw new Error('Oops! Project storage isn\'t available right now.'); rec = await store.load(id); } catch (error) { loadError = error; }
-    const drafts: ProjectDraftMeta[] = await runtime.drafts().then((storage) => storage.listMetadata(rec?.meta.id ?? id)).catch((error: unknown) => {
-      throw new Error(`Couldn't check this project for unsaved changes, so it wasn't opened: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-    });
+    const store = runtime.storage();
+    if (!store) throw new Error('Oops! Project storage isn\'t available right now.');
+    const rec = await store.load(id, signal);
     if (!runtime.isCurrent(mine)) return;
-    const draft = !options.reload ? drafts.filter((d) => d.kind === 'dirty')
-      .sort((a, b) => editedOf(b) - editedOf(a))[0] : undefined;
-    if (draft && (!rec || !checkpointCommitted(draft, rec.doc))) {
-      const restored = await (await runtime.drafts()).load(draft.id);
-      if (!runtime.isCurrent(mine)) return;
-      if (restored && rec && documentText(recoveryDocument(restored.doc)) === documentText(recoveryDocument(rec.doc))) await (await runtime.drafts()).remove(draft.id, draft.sequence).catch(() => {});
-      else if (restored) { await adoptProjectDraft(runtime, restored, rec?.meta ?? null, mine, { offer: true }); return; }
-    }
-    if (loadError) throw loadError;
-    if (!rec || runtime.removed.has(rec.meta.id)) { project.send({ type: 'MISSING', id }); return; }
+    if (!rec || runtime.removed.has(rec.meta.id)) return missing();
+    if (rec.meta.id !== id) writeRoute(`/p/${encodeURIComponent(rec.meta.id)}`, true);
     const document = recoveryDocument(rec.doc) as StoredDoc;
-    if (!runtime.isCurrent(mine)) return;
-    const offered = documentOffer(document);
-    const fields = await (await codec()).decode(document, (k) => runtime.storage()!.getBlob(rec.meta.id, k));
+    const offered = documentOffer(document, rec.meta.id);
+    const fields = await (await codec()).decode(document, (k) => store.getBlob(rec.meta.id, k, signal));
     const settleOffer = await offered;
     if (!runtime.isCurrent(mine)) return;
-    if (runtime.removed.has(rec.meta.id)) { project.send({ type: 'MISSING', id }); return; }
+    if (runtime.removed.has(rec.meta.id)) return missing();
     for (const k of Object.keys(rec.doc.files ?? {})) runtime.known.add(`${rec.meta.id}/${k}`);
-    runtime.previous(project.get().context.id);
-      runtime.adopt(() => {
+    runtime.adopt(() => {
       leaveDocument(); clearPlateJobs();
-      setState({ ...fields, projectName: rec.meta.name, tab: 'prepare', gizmo: 'none', dialog: null,
-        job: IDLE_JOB });
+      setState({ ...emptyPlate(), ...fields, projectName: rec.meta.name, tab: 'prepare', job: IDLE_JOB });
       newDocument(true);
       settleOffer();
     });
-    runtime.setRestored(null); runtime.resetCaptured(); savedVersionBase(rec.meta.id, snapshot());
+    savedVersionBase(rec.meta.id, snapshot());
     project.send({ type: 'OPENED', meta: rec.meta });
-      writeRoute(`/p/${rec.meta.id}`, true);
   } catch (error) {
     if (!runtime.isCurrent(mine)) return;
+    if ((error as { status?: number })?.status === 410) return missing();
+    runtime.adopt(() => { leaveDocument(); clearPlate(); newDocument(true); });
     const failure = projectFailure(error, id, project.get().context.revision, true);
     project.send({ type: 'ERROR', error: failure.message, failure });
   } finally {
@@ -197,7 +119,7 @@ export async function viewProjectVersion(runtime: RecoveryRuntime, id: string, r
   if (!runtime.isCurrent(mine) || project.get().context.id !== id) return false;
   const document = recoveryDocument(record.doc) as StoredDoc;
   if (!runtime.isCurrent(mine)) return false;
-  const offered = documentOffer(document);
+  const offered = documentOffer(document, id);
   const fields = await (await codec()).decode(document, (k) => runtime.storage()!.getBlob(id, k));
   const settleOffer = await offered;
   if (!runtime.isCurrent(mine)) return false;
@@ -209,6 +131,15 @@ export async function viewProjectVersion(runtime: RecoveryRuntime, id: string, r
     newDocument(true);
     settleOffer();
   });
+  return true;
+}
+export async function copyProjectVersion(runtime: RecoveryRuntime, id: string, record: { doc: StoredDocBase }, name: string) {
+  const document = recoveryDocument(record.doc) as StoredDoc, offered = documentOffer(document);
+  const fields = await (await codec()).decode(document, (k) => runtime.storage()!.getBlob(id, k));
+  const settleOffer = await offered;
+  if (!await newProject()) return false;
+  setState({ ...fields, projectName: name, tab: 'prepare', gizmo: 'none', dialog: null, job: IDLE_JOB });
+  settleOffer();
   return true;
 }
 export async function renameProject(runtime: RecoveryRuntime, id: string, name: string) {
@@ -224,9 +155,9 @@ export async function renameProject(runtime: RecoveryRuntime, id: string, name: 
     if (id === project.get().context.id && gen === documentGeneration()) setState({ projectName: name.trim() });
     return;
   }
-  if (resumed) { runtime.publish('saved', id); runtime.refreshList(); return; }
+  if (resumed) { runtime.refreshList(); return; }
   await runtime.waitForWrites();
-  await storage.rename(id, name.trim()); runtime.publish('saved', id); runtime.refreshList();
+  await storage.rename(id, name.trim()); runtime.refreshList();
 }
 interface PendingAction<T> { run(): Promise<T>; matches(command: Readonly<ProjectCommandStatus>): boolean; task: Promise<T> | null }
 const duplicateIntents = new WeakMap<RecoveryRuntime, Map<string, PendingAction<ProjectMeta>>>();
@@ -275,7 +206,7 @@ export async function duplicateProject(runtime: RecoveryRuntime, id: string): Pr
         await runtime.waitForWrites(); prepared = true;
       }
       meta ??= await store.duplicate(id, newId, name);
-      runtime.publish('saved', meta.id); runtime.refreshList(); return meta;
+      runtime.refreshList(); return meta;
     } };
   });
 }
@@ -297,7 +228,7 @@ export async function deleteProject(runtime: RecoveryRuntime, id: string): Promi
           await storage.restore(id, ack!.revision);
           restored = true;
           if (retainedOwners.get(id) === owner) { retainedOwners.delete(id); runtime.removed.delete(id); }
-          runtime.publish('saved', id); runtime.refreshList();
+          runtime.refreshList();
         });
         restoring = task;
         void task.finally(() => { if (restoring === task) restoring = null; }).catch(() => {});
@@ -309,10 +240,10 @@ export async function deleteProject(runtime: RecoveryRuntime, id: string): Promi
       owner.revision = ack.revision; retainedOwners.set(id, owner); runtime.removed.add(id);
       if (current && id === project.get().context.id && gen === documentGeneration()) {
         runtime.invalidateWrites(); runtime.beginOpen(); project.send({ type: 'DELETED' });
-        runtime.adopt(() => { clearPlateJobs(); clearPlate(); newDocument(true); });
+        runtime.adopt(() => { leaveDocument(); clearPlate(); newDocument(true); });
         setState({ tab: 'prepare' }); writeRoute('/');
       }
-      runtime.publish('deleted', id); runtime.refreshList(); return undo;
+      runtime.refreshList(); return undo;
     } };
   });
 }
@@ -323,7 +254,7 @@ export async function restoreArchivedProject(runtime: RecoveryRuntime, id: strin
   const owner = removalOwners.get(runtime)?.get(id), removed = runtime.removed.has(id);
   const ack = await storage.restore(id, expectedRevision);
   if (removed && removalOwners.get(runtime)?.get(id) === owner) { removalOwners.get(runtime)?.delete(id); runtime.removed.delete(id); }
-  runtime.publish('saved', id); runtime.refreshList();
+  runtime.refreshList();
   return ack;
 }
 
@@ -334,12 +265,14 @@ export async function saveProjectSnapshot(runtime: RecoveryRuntime, capture: {
   receipt: { checkpoint: DraftCheckpoint; durable: Promise<ProjectDraft> };
 }) {
   const { id, document, gen, version, revision, storage, receipt } = capture;
-    if (revision > 0) await receipt.durable.catch(() => null);
+    let drafted = false;
+    const draftSettled = receipt.durable.then(() => { drafted = true; }, () => { drafted = true; });
+    if (revision > 0) await draftSettled;
     if (!storage) throw new Error('Oops! Project storage isn\'t available right now.');
     if (runtime.removed.has(id)) { if (runtime.activeWrite(id, gen, version)) throw trashed(id, revision); return; }
     if (runtime.activeWrite(id, gen, version) && project.get().value === 'conflict') throw failureError(project.get().context.failure ?? conflictFailure(id, revision));
     const { encode, nameOf, plateCount, thumbnail } = await codec();
-    const { stored, blobs } = encode(document);
+    const { stored, blobs } = await encode(document);
     for (const [k, b] of blobs) {
       if (runtime.known.has(`${id}/${k}`)) continue;
       await storage.putBlob(id, k, b);
@@ -348,17 +281,15 @@ export async function saveProjectSnapshot(runtime: RecoveryRuntime, capture: {
     if (runtime.removed.has(id)) { if (runtime.activeWrite(id, gen, version)) throw trashed(id, revision); return; }
     const meta = { name: nameOf(document), savedAt: Date.now(), objects: plateCount(document), revision, change: changeForSave(id, document, revision) };
     const committed: CheckpointDocument = { ...stored, recoveryCheckpoint: receipt.checkpoint };
-    const acknowledgement = await storage.save(id, meta, committed, meta.objects === 0 ? null : runtime.activeWrite(id, gen, version) ? thumbnail() ?? undefined : undefined);
+    const retireDraft = drafted ? receipt.checkpoint : undefined;
+    const { project: listedMeta, ...acknowledgement } = await storage.save(id, meta, committed, meta.objects === 0 ? null : runtime.activeWrite(id, gen, version) ? await thumbnail() ?? undefined : undefined, retireDraft);
     savedVersionBase(id, document);
     if (runtime.activeWrite(id, gen, version)) project.send({ type: 'SAVED', id, ...meta, ...acknowledgement, checkpoint: receipt.checkpoint });
     if (!runtime.activeWrite(id, gen, version) || project.get().value !== 'conflict') {
-      await receipt.durable.catch(() => null);
-      const drafts = await runtime.drafts().catch(() => null);
-      await drafts?.remove(receipt.checkpoint.id, receipt.checkpoint.sequence).catch(() => {});
-      if (runtime.activeWrite(id, gen, version) && runtime.restored()?.projectId === id && runtime.restored()?.kind === 'dirty') {
-        await drafts?.remove(runtime.restored()!.id, runtime.restored()!.sequence).catch(() => {}); runtime.setRestored(null);
+      if (!retireDraft || !listedMeta) {
+        await draftSettled;
+        await runtime.drafts().then((drafts) => drafts.remove(receipt.checkpoint.id, receipt.checkpoint.sequence)).catch(() => {});
       }
-      void runtime.refreshDrafts();
     }
-    runtime.publish('saved', id); runtime.refreshList();
+    runtime.projectSaved(listedMeta);
 }

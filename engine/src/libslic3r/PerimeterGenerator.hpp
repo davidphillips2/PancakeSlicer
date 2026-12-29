@@ -94,6 +94,7 @@ public:
     coordf_t                     slice_z;
     Flow                         perimeter_flow;
     Flow                         ext_perimeter_flow;
+    std::optional<Flow>          upper_ext_perimeter_flow;
     Flow                         overhang_flow;
     Flow                         solid_infill_flow;
     const PrintRegionConfig     *config;
@@ -162,6 +163,7 @@ private:
     std::vector<Polygons>     generate_lower_polygons_series(float width);
     void split_top_surfaces(const ExPolygons &orig_polygons, ExPolygons &top_fills, ExPolygons &non_top_polygons, ExPolygons &fill_clip) const;
     void apply_extra_perimeters(ExPolygons& infill_area, const ExPolygon& island_region);
+    ExPolygons open_walls_for_bridges(const ExPolygon &island);
     void process_no_bridge(Surfaces& all_surfaces, coord_t perimeter_spacing, coord_t ext_perimeter_width);
 
 private:
@@ -174,6 +176,7 @@ private:
     double      m_ext_mm3_per_mm_smaller_width;
     Polygons    m_lower_slices_polygons;
     size_t      m_island_loops_begin = 0;
+    Polygons    m_bridged_gaps;
 };
 
 bool brim_puts_outer_walls_first(BrimType brim_type, double brim_width);

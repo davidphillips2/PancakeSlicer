@@ -1,11 +1,14 @@
 import { checkBrowserSupport, showBrowserNotice, unsupportedBrowserMessage } from './browser-support';
 import './theme';
 document.documentElement.classList.add('orca-parity');
+document.documentElement.style.removeProperty('--user-rail-width');
 import './styles/tokens.css';
 import './styles/primitives.css';
 import './app.css';
 import './mobile.css';
 import './components/controls.css';
+import './components/caret.css';
+import './projects/recent.css';
 import { registerServiceWorker } from './sw';
 
 const root = document.getElementById('root')!;

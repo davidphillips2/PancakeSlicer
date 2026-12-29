@@ -1,4 +1,6 @@
 #include "ArcFitter.hpp"
+#include "SVG.hpp"
+#include "BoundingBox.hpp"
 #include "Point.hpp"
 #include "Circle.hpp"
 #include "MultiPoint.hpp"

@@ -35,7 +35,8 @@ using LineWithIDs = std::vector<LineWithID>;
 struct ExtrusionLayer
 {
     ExtrusionPaths paths;
-    const Layer *  layer;
+    std::vector<const ExtrusionEntityCollection *> sources;
+    const Layer *  layer { nullptr };
     float          bottom_z;
     float          height;
 };
@@ -71,7 +72,7 @@ public:
     Point           _offset;
 
 public:
-    LinesBucket(ExtrusionLayers &&paths, const void* id, Point offset) : _piles(paths), _id(id), _offset(offset) {}
+    LinesBucket(ExtrusionLayers &&paths, const void* id, Point offset) : _piles(std::move(paths)), _id(id), _offset(offset) {}
     LinesBucket(LinesBucket &&) = default;
 
     std::pair<int, int> curRange() const
@@ -89,26 +90,43 @@ public:
         _curBottomZ = _curPileIdx == _piles.size() ? _piles.back().bottom_z : _piles[_curPileIdx].bottom_z;
     }
     float curBottomZ() const { return _curBottomZ; }
-    LineWithIDs curLines() const
-    {
-        auto [b, e] = curRange();
-        LineWithIDs lines;
-        for (int i = b; i < e; ++i) {
-            for (const ExtrusionPath &path : _piles[i].paths) {
-                if (path.is_force_no_extrusion() == false) {
-                    Polyline check_polyline = path.polyline.to_polyline();
-                    check_polyline.translate(_offset);
-                    Lines tmpLines = check_polyline.lines();
-                    for (const Line &line : tmpLines) { lines.emplace_back(line, _id, path.role()); }
-                }
-            }
-        }
-        return lines;
-    }
-
     friend bool operator>(const LinesBucket &left, const LinesBucket &right) { return left._curBottomZ > right._curBottomZ; }
     friend bool operator<(const LinesBucket &left, const LinesBucket &right) { return left._curBottomZ < right._curBottomZ; }
     friend bool operator==(const LinesBucket &left, const LinesBucket &right) { return left._curBottomZ == right._curBottomZ; }
+};
+
+template<class Fn> void for_each_extruded_path(const ExtrusionEntityCollection &collection, Fn &fn)
+{
+    const auto visit = [&fn](const ExtrusionPaths &paths) {
+        for (const ExtrusionPath &path : paths)
+            if (!path.is_force_no_extrusion()) fn(path);
+    };
+    for (const ExtrusionEntity *child : collection.entities) {
+        if (const auto *nested = dynamic_cast<const ExtrusionEntityCollection *>(child))
+            for_each_extruded_path(*nested, fn);
+        else if (const auto *path = dynamic_cast<const ExtrusionPath *>(child)) {
+            if (!path->is_force_no_extrusion()) fn(*path);
+        } else if (const auto *multipath = dynamic_cast<const ExtrusionMultiPath *>(child))
+            visit(multipath->paths);
+        else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(child)) {
+            visit(loop->paths);
+            visit(loop->pile);
+        }
+    }
+}
+
+struct LinesBucketSlice
+{
+    const LinesBucket *bucket;
+    int                begin, end;
+
+    template<class Fn> static void for_each_path(const ExtrusionLayer &pile, Fn &&fn)
+    {
+        for (const ExtrusionPath &path : pile.paths)
+            if (!path.is_force_no_extrusion()) fn(path);
+        for (const ExtrusionEntityCollection *source : pile.sources)
+            for_each_extruded_path(*source, fn);
+    }
 };
 
 struct LinesBucketPtrComp
@@ -126,10 +144,8 @@ public:
     void        emplace_back_bucket(ExtrusionLayers &&els, const void *objPtr, Point offset);
     bool        valid() const { return line_bucket_ptr_queue.empty() == false; }
     float       getCurrBottomZ();
-    LineWithIDs getCurLines() const;
+    std::vector<LinesBucketSlice> getCurSlices() const;
 };
-
-void getExtrusionPathsFromEntity(const ExtrusionEntityCollection *entity, ExtrusionPaths &paths);
 
 ExtrusionLayers getExtrusionPathsFromLayer(const LayerRegionPtrs layerRegionPtrs);
 

@@ -41,7 +41,9 @@ import { libraryWrites } from './library-writes';
 import { windowOps, type CopyRequest, type WindowOp } from '../flow/profiles-window-ops';
 import { SettingsDetail } from '../components/VisibilityControl';
 import { AddPrintMenu } from './AddPrintMenu';
-import { confirmDialog, promptDialog } from '../components/Ask';
+import { checksDialog, confirmDialog, promptDialog } from '../components/Ask';
+import { scopeNote, scopePrinters } from './printer-scope';
+import { commitRecords } from './transactions';
 import { diffRows, useTabLoaded } from '../components/PresetDialogs';
 import { display } from './format';
 import { changeCount, takeValue } from './stack';
@@ -80,7 +82,7 @@ function items(s: State, type: PresetType, removed = false): Item[] {
     const note = type === 'machine' ? [model, nozzle && `${nozzle} mm nozzle`].filter(Boolean).join(SEP) : type === 'filament' ? [material, vendor].filter(Boolean).join(SEP) : '';
     return { key: record.id, name: record.name, mine: true, record, base: resolved.base, config: resolved.config, vendor, model, nozzle, nozzleSizes: sizes.length ? sizes : undefined, material,
       cover: type === 'machine' ? coverOf(vendor, model) ?? null : undefined, slot: slots[0], note, changed: slots.reduce((n, i) => n + changeCount(s, type, i), 0),
-      problem: recordProblems(s, type, record.id, record.name).join('; ') || undefined };
+      problem: recordProblems(s, type, record.id, record.name).join('; ') || undefined, meta: scopeNote(s, type, record.id) || undefined };
   };
   const inUse = (i: Item) => (i.slot === undefined ? 1 : 0);
   const order = (a: Item, b: Item) => inUse(a) - inUse(b) || (a.name < b.name ? -1 : 1);
@@ -293,7 +295,7 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
     const sortRows=(list:Item[])=>list.sort((a,b)=>a.name.localeCompare(b.name));
     if(type !== 'process')return [...bucket(rows,i=>type === 'machine' ? vendorLabel(i.config,i.vendor) : i.material || 'Other').sort(([a],[b])=>type === 'filament' ? materialRank(a)-materialRank(b) || byLabel(a,b) : 0)
       .map(([label,list])=>({key:label,label,rows:adding ? sortRows(list) : type === 'machine' ? sortRows(list.map(machineRow)) : type === 'filament' ? (adding ? sortRows(list.map(i=>filamentRow(i,label))) : sortRows(list.map(i=>filamentRow(i,label)))) : sortRows(list)}))];
-    const mine=rows.filter(i=>i.record).map(i=>({...i,fullName:i.name,note:'',meta:undefined,dynamic:isDynamic(i.record)}));
+    const mine=rows.filter(i=>i.record).map(i=>({...i,fullName:i.name,note:'',dynamic:isDynamic(i.record)}));
     return [{key:'mine',label:'My profiles',rows:sortRows(mine)}];
   },[matching,query,type,printer,onPrinter]);
   const visible=useMemo(()=>unique(groups.flatMap(g=>g.rows)),[groups]);
@@ -491,6 +493,22 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
       if(keys.length) await exportProfiles({kind, ids: keys});
     } catch(e) {setBulkError(e instanceof Error ? e.message : String(e));}
   });
+  const scopeSelected = async () => {
+    setBulkError(null);
+    const s = getState(), records = selectedVisible(latestSelection.current).flatMap((key) => findProfile(s, type, key) ?? []);
+    if (type === 'machine' || !records.length) return;
+    const printers = s.records.printers.filter((p) => !p.archived);
+    const shared = scopePrinters(s, type, records[0].id).filter((id) => records.every((r) => scopePrinters(s, type, r.id).includes(id)));
+    const picked = await checksDialog(records.length === 1 ? `Show “${records[0].name}” for` : `Show ${count(records.length, NOUNS[type])} for`,
+      'Leave unchecked for all printers.', printers.map((p) => ({ id: p.id, label: p.name })), shared, ['Save', 'Cancel']);
+    if (picked === null) return;
+    try {
+      await commitRecords(records.map((record) => {
+        const { printers: _, ...rest } = record as ProfileRecord & { printers?: string[] };
+        return { kind: type, record: (picked.length ? { ...rest, printers: picked } : rest) as ProfileRecord, base: record };
+      }), { label: 'Show for printers' });
+    } catch (error) { setBulkError(error instanceof Error ? error.message : String(error)); }
+  };
   const deleteSelected = (keys?:string[]) => run('deleting', async () => {
     setBulkError(null);
     try {await archiveRecords(type,keys ?? selectedVisible(latestSelection.current));}
@@ -618,7 +636,7 @@ export function LibraryPage({ hidden }: { hidden: boolean }) {
         : <p className="opt-note pf-detail-empty">{order.length ? `Pick a ${nouns[0]} to check out its settings.` : type === 'process' ? 'Import a print profile, or save one straight from Print settings in Prepare!' : `Add a ${typeLabel} to see its settings here!`}</p>}
       </div></div>
 
-      {contextMenu && <ActionMenu label="Profile actions" at={contextMenu} returnFocus={contextMenu.anchor} onClose={()=>setContextMenu(null)} items={[...(selected.length === 1 && selectedItems[0]?.record ? [{label:'Rename',action:()=>requestRename(selectedItems[0].key),shortcut:'F2'}] : []),...(canCompare && !comparing ? [{label:'Compare',action:()=>setCompareHidden(null)}] : []),{label:'Export',output:true,action:()=>void exportSelected()},{label:'Delete',action:()=>void deleteSelected(),shortcut:'Delete'}]}/>}
+      {contextMenu && <ActionMenu label="Profile actions" at={contextMenu} returnFocus={contextMenu.anchor} onClose={()=>setContextMenu(null)} items={[...(selected.length === 1 && selectedItems[0]?.record ? [{label:'Rename',action:()=>requestRename(selectedItems[0].key),shortcut:'F2'}] : []),...(canCompare && !comparing ? [{label:'Compare',action:()=>setCompareHidden(null)}] : []),...(type !== 'machine' && getState().records.printers.some((p) => !p.archived) ? [{label:'Show for printers…',action:()=>void scopeSelected()}] : []),{label:'Export',output:true,action:()=>void exportSelected()},{label:'Delete',action:()=>void deleteSelected(),shortcut:'Delete'}]}/>}
       {bulkError && <div className="pf-editor-error" role="alert">{bulkError}</div>}
     </div>
   </section>;

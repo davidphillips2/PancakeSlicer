@@ -5,7 +5,7 @@ import type { PrinterPreset } from '../state/store';
 import { bedAsset } from './bed-assets';
 import { bedBounds, parsePoints } from './geometry';
 import { nozzleAreas, nozzleStrips } from './nozzleReach';
-import { isDark } from '../theme';
+import { isCanvasDark, isDark } from '../theme';
 
 const token = (name: string, fallback: number) => { const v = parseInt(getComputedStyle(document.documentElement).getPropertyValue(name).trim().slice(1), 16); return Number.isNaN(v) ? fallback : v; };
 export const sceneColors = () => {
@@ -20,7 +20,7 @@ function bedAssetUrl(machine: PrinterPreset | undefined, kind: 'model' | 'textur
 }
 
 export const bedKey = (machine: PrinterPreset | undefined) =>
-  JSON.stringify([machine?.name, machine?.config.printable_area, machine?.config.printable_height, machine?.config.extruder_printable_area, bedAssetUrl(machine, 'texture'), bedAssetUrl(machine, 'model'), isDark()]);
+  JSON.stringify([machine?.name, machine?.config.printable_area, machine?.config.printable_height, machine?.config.extruder_printable_area, bedAssetUrl(machine, 'texture'), bedAssetUrl(machine, 'model'), isDark(), isCanvasDark()]);
 
 export function showBedFor(bed: THREE.Object3D | null | undefined, camera: THREE.Camera, gridlines = true) {
   if (!bed) return;

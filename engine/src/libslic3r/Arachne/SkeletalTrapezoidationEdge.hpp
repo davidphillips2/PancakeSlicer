@@ -5,7 +5,9 @@
 #define SKELETAL_TRAPEZOIDATION_EDGE_H
 
 #include <cassert>
-#include <memory>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <list>
 #include <vector>
 
@@ -18,7 +20,7 @@ namespace Slic3r::Arachne
 class SkeletalTrapezoidationEdge
 {
 private:
-    enum class Central { UNKNOWN = -1, NO, YES };
+    enum class Central : int8_t { UNKNOWN = -1, NO, YES };
 
 public:
     struct TransitionMiddle
@@ -42,16 +44,15 @@ public:
         {}
     };
 
-    enum class EdgeType
+    enum class EdgeType : uint8_t
     {
         NORMAL = 0,
         EXTRA_VD = 1,
         TRANSITION_END = 2
     };
-    EdgeType type;
 
     SkeletalTrapezoidationEdge() : SkeletalTrapezoidationEdge(EdgeType::NORMAL) {}
-    SkeletalTrapezoidationEdge(const EdgeType &type) : type(type), is_central(Central::UNKNOWN) {}
+    SkeletalTrapezoidationEdge(const EdgeType &type) : transitions(nullptr), transition_ends(nullptr), type(type) {}
 
     bool isCentral() const
     {
@@ -69,49 +70,69 @@ public:
 
     bool hasTransitions(bool ignore_empty = false) const
     {
-        return transitions.use_count() > 0 && (ignore_empty || ! transitions.lock()->empty());
+        return transitions != nullptr && (ignore_empty || ! transitions->empty());
     }
-    void setTransitions(std::shared_ptr<std::list<TransitionMiddle>> storage)
+    void setTransitions(std::list<TransitionMiddle> &storage)
     {
-        transitions = storage;
+        transitions = &storage;
     }
-    std::shared_ptr<std::list<TransitionMiddle>> getTransitions()
+    std::list<TransitionMiddle> *getTransitions()
     {
-        return transitions.lock();
+        return transitions;
     }
 
     bool hasTransitionEnds(bool ignore_empty = false) const
     {
-        return transition_ends.use_count() > 0 && (ignore_empty || ! transition_ends.lock()->empty());
+        return transition_ends != nullptr && (ignore_empty || ! transition_ends->empty());
     }
-    void setTransitionEnds(std::shared_ptr<std::list<TransitionEnd>> storage)
+    void setTransitionEnds(std::list<TransitionEnd> &storage)
     {
-        transition_ends = storage;
+        transition_ends = &storage;
     }
-    std::shared_ptr<std::list<TransitionEnd>> getTransitionEnds()
+    std::list<TransitionEnd> *getTransitionEnds()
     {
-        return transition_ends.lock();
+        return transition_ends;
     }
 
-    bool hasExtrusionJunctions(bool ignore_empty = false) const
+    void startConnecting()
     {
-        return extrusion_junctions.use_count() > 0 && (ignore_empty || ! extrusion_junctions.lock()->empty());
+        queued_at = NotQueued;
+        extrusion_junctions = nullptr;
+        passed_odd = false;
     }
-    void setExtrusionJunctions(std::shared_ptr<LineJunctions> storage)
+
+    void setExtrusionJunctions(StoredJunctions *storage)
     {
         extrusion_junctions = storage;
     }
-    std::shared_ptr<LineJunctions> getExtrusionJunctions()
+    LineJunctions getExtrusionJunctions() const
     {
-        return extrusion_junctions.lock();
+        return extrusion_junctions != nullptr ? extrusion_junctions->view() : LineJunctions();
     }
 
-private:
-    Central is_central;
+    static constexpr size_t NotQueued = std::numeric_limits<size_t>::max();
 
-    std::weak_ptr<std::list<TransitionMiddle>> transitions;
-    std::weak_ptr<std::list<TransitionEnd>> transition_ends;
-    std::weak_ptr<LineJunctions> extrusion_junctions;
+private:
+    union
+    {
+        std::list<TransitionMiddle> *transitions;
+        size_t queued_at;
+    };
+    union
+    {
+        std::list<TransitionEnd> *transition_ends;
+        StoredJunctions *extrusion_junctions;
+    };
+    Central is_central = Central::UNKNOWN;
+
+public:
+    EdgeType type;
+    bool passed_odd = false;
+    bool collapsed = false;
+    uint32_t rank = 0;
+
+    size_t queuedAt() const { return queued_at; }
+    void setQueuedAt(size_t at) { queued_at = at; }
 };
 
 }

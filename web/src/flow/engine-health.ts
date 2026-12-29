@@ -1,6 +1,6 @@
 import { applyHealth, type SurfaceArtifactManifest } from '../api/client';
 import { readHealth } from '../api/health';
-import { assertNever, createMachine, useMachine } from './fsm';
+import { createMachine, useMachine } from './fsm';
 
 export type EngineState = 'unknown' | 'healthy' | 'degraded' | 'qualified' | 'unqualified';
 export interface EngineHealth {
@@ -48,15 +48,5 @@ export function probeEngine(): Promise<void> {
     if (engineHealth.get().value === 'degraded') retry = setTimeout(() => void probeEngine(), 10000);
   });
   return probe;
-}
-export function enginePermission(): 'unknown' | 'preview' | 'print' | 'unavailable' {
-  const state = engineHealth.get().value;
-  switch (state) {
-    case 'unknown': return 'unknown';
-    case 'healthy': case 'unqualified': return 'preview';
-    case 'qualified': return 'print';
-    case 'degraded': return 'unavailable';
-    default: return assertNever(state);
-  }
 }
 export const useEngineHealth = () => useMachine(engineHealth);

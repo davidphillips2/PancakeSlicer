@@ -1,4 +1,5 @@
 #include "../ClipperUtils.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "../ExPolygon.hpp"
 #include "Arachne/WallToolPaths.hpp"
 #include "libslic3r/Polygon.hpp"
@@ -7,7 +8,7 @@
 #include "libslic3r/Arachne/utils/ExtrusionLine.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Fill/FillBase.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/BoundingBox.hpp"
 
 #include "FillSpiralInset.hpp"
@@ -280,13 +281,6 @@ void FillSpiralInset::_fill_surface_single(const FillParams& params,
 {
     assert(params.use_arachne);
     assert(this->print_config != nullptr && this->print_object_config != nullptr);
-
-    if (params.extrusion_role == erSolidInfill) {
-        Polylines polylines;
-        this->_fill_surface_single(params, thickness_layers, direction, expolygon, polylines);
-        append(thick_polylines_out, to_thick_polylines(std::move(polylines), scaled<coord_t>(this->spacing)));
-        return;
-    }
 
     if (params.density <= 0.9999f || params.dont_adjust) {
         Polylines polylines;

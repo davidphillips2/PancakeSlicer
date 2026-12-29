@@ -85,8 +85,6 @@ static constexpr float g_config_tree_support_collision_resolution = 0.2;
 
 namespace Slic3r {
 
-extern Semver SEMVER;
-
 template<class T, class Allocator = std::allocator<T>>
 using deque =
 #ifdef _WIN32

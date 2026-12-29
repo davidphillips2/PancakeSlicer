@@ -87,4 +87,3 @@ export function initialiseSavedPreferences(retry = false): Promise<void> {
   return loading;
 }
 export async function flushSavedPreferences() { await initialiseSavedPreferences(); await controller!.flushServicePreferences(); }
-export const savedPreferencesMachine = boot;

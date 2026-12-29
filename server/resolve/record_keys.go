@@ -7,8 +7,9 @@ import (
 var HardwareKeys = []string{"nozzle_diameter", "nozzle_volume_type", "extruder_type", "extruder_offset"}
 
 type settingSets struct {
-	filament map[string]bool
-	printer  map[string]map[string]bool
+	filament   map[string]bool
+	printer    map[string]map[string]bool
+	anyPrinter map[string]bool
 }
 
 var settingSetsOf sync.Map
@@ -17,7 +18,7 @@ func (c *Catalog) settingSets() *settingSets {
 	if v, ok := settingSetsOf.Load(c); ok {
 		return v.(*settingSets)
 	}
-	sets := &settingSets{filament: map[string]bool{}, printer: map[string]map[string]bool{}}
+	sets := &settingSets{filament: map[string]bool{}, printer: map[string]map[string]bool{}, anyPrinter: map[string]bool{}}
 	for _, p := range c.Filaments {
 		for key := range p.Base {
 			sets.filament[key] = true
@@ -42,6 +43,9 @@ func (c *Catalog) settingSets() *settingSets {
 			delete(keys, h)
 		}
 		sets.printer[id] = keys
+		for key := range keys {
+			sets.anyPrinter[key] = true
+		}
 	}
 	settingSetsOf.Store(c, sets)
 	return sets
@@ -57,11 +61,8 @@ func (c *Catalog) PrinterSettings(model string) map[string]bool {
 
 func (c *Catalog) RecordKinds(key string) []string {
 	kinds := []string{}
-	for _, m := range c.Printers {
-		if c.PrinterSettings(m.ID)[key] {
-			kinds = append(kinds, "printer")
-			break
-		}
+	if c.settingSets().anyPrinter[key] {
+		kinds = append(kinds, "printer")
 	}
 	if c.FilamentSettings()[key] {
 		kinds = append(kinds, "filament")

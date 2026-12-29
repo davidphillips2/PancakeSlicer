@@ -9,6 +9,7 @@
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/ToolKinematics.hpp"
 #include "libslic3r/I18N.hpp"
+#include "LoopPile.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Layer.hpp"
@@ -359,8 +360,8 @@ Floating floating_road(const PrintObject &object, const ConformalResult *result)
 Floating floating_road(const GCodeProcessorResult &result, const PrintObject &object)
 {
     using Move = GCodeProcessorResult::MoveVertex;
-    const auto bead = [](const Move &m) {
-        return m.type == EMoveType::Extrude && m.delta_extruder > 0.f && m.width > 0.f && m.height > 0.f && !m.internal_only &&
+    const auto bead = [&result](const Move &m) {
+        return m.type == EMoveType::Extrude && result.state(m).native_road_id != LoopPileRoadId && m.delta_extruder > 0.f && m.width > 0.f && m.height > 0.f && !m.internal_only &&
                m.extrusion_role != erSkirt && m.extrusion_role != erBrim && m.extrusion_role != erWipeTower &&
                m.extrusion_role != erCustom && m.extrusion_role != erIroning && m.extrusion_role != erNone;
     };

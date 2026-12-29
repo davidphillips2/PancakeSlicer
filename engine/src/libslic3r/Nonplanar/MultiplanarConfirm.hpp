@@ -1,7 +1,7 @@
 #pragma once
 #include "Rests.hpp"
 #include "libslic3r/PrintBase.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
 #include <chrono>

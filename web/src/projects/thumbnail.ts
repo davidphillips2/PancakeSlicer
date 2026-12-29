@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { instanceBox } from '../plater/geometry';
 import { filamentColor } from '../plater/filamentColor';
-import { getState } from '../state/store';
+import { getState, type State } from '../state/store';
 
 const materials = new Map<string, THREE.MeshStandardMaterial>();
 const plain = (color: string) => {
@@ -13,10 +13,15 @@ const plain = (color: string) => {
 const WIDTH = 320, HEIGHT = 240, SCALE = 2;
 const SRGB = Uint8Array.from({ length: 256 }, (_, i) => { const c = i / 255; return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055)); });
 
-export function projectThumbnail(): string | null {
+let last: { shown: unknown[]; image: string } | null = null;
+const shownParts = (s: State) => s.objects.flatMap((o) => [o.id, o.geometry, o.rotX, o.rotY, ...o.scale, o.instances, o.volumes, !!o.project?.placeholder, filamentColor(s, o.extruder), ...(o.volumes ?? []).map((v) => filamentColor(s, v.extruder || o.extruder))]);
+
+export async function projectThumbnail(): Promise<string | null> {
   const p = (window as unknown as { __plater?: { renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.Camera } }).__plater;
   const c = p?.renderer.domElement, s = getState();
   if (!p || !c?.clientWidth || !c.clientHeight || s.tab !== 'prepare' || !s.objects.length) return null;
+  const shown = shownParts(s);
+  if (last && last.shown.length === shown.length && last.shown.every((v, i) => v === shown[i])) return last.image;
   const box = new THREE.Box3();
   for (const o of s.objects) for (const i of o.instances) box.union(instanceBox(o, i));
   const sphere = box.getBoundingSphere(new THREE.Sphere());
@@ -30,6 +35,7 @@ export function projectThumbnail(): string | null {
   cam.far = dist + 4 * sphere.radius;
   cam.updateProjectionMatrix();
   const byId = new Map(s.objects.map((o) => [o.id, o]));
+  const drawn = s.objects.reduce((n, o) => n + o.instances.length * (1 + (o.volumes?.filter((v) => v.type === 'part').length ?? 0)), 0);
   const hidden: THREE.Object3D[] = [], swapped: [THREE.Mesh, THREE.Material | THREE.Material[]][] = [];
   for (const child of p.scene.children) {
     if ((child as THREE.Light).isLight || !child.visible) continue;
@@ -43,16 +49,17 @@ export function projectThumbnail(): string | null {
   // Render offscreen: drawing into the visible canvas (even for one task) shows up as a flicker in Firefox.
   const w = WIDTH * SCALE, h = HEIGHT * SCALE, target = new THREE.WebGLRenderTarget(w, h, { samples: 4 });
   const pixels = new Uint8Array(w * h * 4), previous = p.renderer.getRenderTarget();
+  let read: Promise<unknown>;
   try {
     p.renderer.setRenderTarget(target);
     p.renderer.render(p.scene, cam);
-    p.renderer.readRenderTargetPixels(target, 0, 0, w, h, pixels);
+    read = p.renderer.readRenderTargetPixelsAsync(target, 0, 0, w, h, pixels);
   } finally {
     p.renderer.setRenderTarget(previous);
-    target.dispose();
     for (const child of hidden) child.visible = true;
     for (const [mesh, material] of swapped) mesh.material = material;
   }
+  try { await read; } catch { return null; } finally { target.dispose(); }
   // Render targets hold linear colour and rows bottom-up; encode sRGB and flip for the 2D canvas.
   const image = new ImageData(w, h), row = w * 4;
   for (let y = 0; y < h; y++)
@@ -64,5 +71,12 @@ export function projectThumbnail(): string | null {
   full.width = w; full.height = h; full.getContext('2d')!.putImageData(image, 0, 0);
   t.width = WIDTH; t.height = HEIGHT;
   t.getContext('2d')!.drawImage(full, 0, 0, WIDTH, HEIGHT);
-  return t.toDataURL('image/jpeg', 0.8);
+  const image64 = await new Promise<string | null>((resolve) => t.toBlob((blob) => {
+    if (!blob) return resolve(null);
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+    reader.readAsDataURL(blob);
+  }, 'image/jpeg', 0.8));
+  last = image64 && swapped.length >= drawn ? { shown, image: image64 } : null;
+  return image64;
 }

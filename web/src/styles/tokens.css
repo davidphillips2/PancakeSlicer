@@ -60,7 +60,7 @@
   --bed-plate: #3A3A3A; --bed-texture: #363636; --bed-grid: #7A7A7A; --bed-outline: #D6D6D6;
   --slant-fill-selected: var(--segment-active); --slant-fill-primary: var(--accent); --slant-fill-primary-hover: var(--accent-strong);
   --slant-fill-tab: var(--sunken);
-  --dur-1: 80ms; --dur-2: 140ms; --dur-3: 180ms; --ease: ease;
+  --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; --ease: ease;
 }
 :root.orca-parity[data-theme='light'] {
   color-scheme: light;
@@ -78,6 +78,6 @@
   --info: #1B65A9; --success: #1E7F4A; --changed: #B36F00; --overlay: #ffffff; --group-fill: #f7f7f7; --slant-fill-tab: var(--sunken);
   --bed-plate: #cfcfcf; --bed-texture: #c8c8c8; --bed-grid: #a6a6a6; --bed-outline: #6f6f6f;
 }
-:root.orca-parity[data-canvas='dark'] { --canvas: #2A2A2A; }
-@media (prefers-reduced-motion: reduce) { :root.orca-parity { --dur-1: 0ms; --dur-2: 0ms; --dur-3: 0ms; } }
+:root.orca-parity[data-canvas='dark'] { --canvas: #2A2A2A; --bed-plate: #3A3A3A; --bed-texture: #363636; --bed-grid: #7A7A7A; --bed-outline: #D6D6D6; }
+:root.orca-parity[data-canvas='light'] { --canvas: #e0e0e0; --bed-plate: #cfcfcf; --bed-texture: #c8c8c8; --bed-grid: #a6a6a6; --bed-outline: #6f6f6f; }
 :root.orca-parity { --bp-medium: 900px; --bp-wide: 1200px; --bp-narrow: 600px; }

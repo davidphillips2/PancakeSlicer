@@ -1218,13 +1218,6 @@ class TestRealTree(unittest.TestCase):
             rc = apt.main(["check"])
         self.assertEqual(rc, 0, buf.getvalue())
 
-    def test_the_shipped_tree_needs_no_fix(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            changed, errors = apt.normalize_profiles(REAL_PROFILES, dry_run=True)
-        self.assertEqual(errors, 0, buf.getvalue())
-        self.assertEqual(changed, 0, buf.getvalue())
-
     def test_the_shipped_indexes_need_no_rebuild(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

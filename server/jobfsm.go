@@ -77,12 +77,6 @@ type JobTransition struct {
 
 const maxTransitions = 256
 
-func (j *Job) Transitions() []JobTransition {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return append([]JobTransition{}, j.transitions...)
-}
-
 func (j *Job) setState(s JobState, reason string) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -134,6 +128,7 @@ func (j *Job) setStateLocked(s JobState, reason string) bool {
 	}
 	if s.Finished() {
 		j.finished = t.At
+		j.frame = nil
 		if !j.stageStarted.IsZero() {
 			j.stageDurations[j.stage] = t.At.Sub(j.stageStarted).Seconds()
 		}
@@ -190,9 +185,12 @@ type jobRecord struct {
 	Progress       *float64           `json:"progress,omitempty"`
 	QueuePosition  int                `json:"queue_position"`
 	StageDurations map[string]float64 `json:"stage_durations,omitempty"`
+	Claimed        bool               `json:"claimed,omitempty"`
 }
 
-func atomicJobFile(name string, data []byte) error {
+func atomicJobFile(name string, data []byte) error { return replaceJobFile(name, data, true) }
+
+func replaceJobFile(name string, data []byte, durable bool) error {
 	f, err := os.CreateTemp(filepath.Dir(name), ".job-*")
 	if err != nil {
 		return err
@@ -203,7 +201,10 @@ func atomicJobFile(name string, data []byte) error {
 		return err
 	}
 	_, writeErr := f.Write(data)
-	syncErr := f.Sync()
+	var syncErr error
+	if durable {
+		syncErr = f.Sync()
+	}
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
@@ -215,10 +216,10 @@ func (j *Job) persistLocked() {
 	r := jobRecord{ID: j.ID, Client: j.Client, Owner: j.Owner, Request: j.Request, Created: j.Created, State: j.state,
 		Started: j.started, Finished: j.finished, Error: j.errMsg, ErrorCode: j.errCode, ExitCode: j.exitCode, Slice: j.slice,
 		IdempotencyKey: j.IdempotencyKey, RetryOf: j.RetryOf, NextEvent: j.nextEvent, TransitionSeq: j.transitionSeq,
-		Stage: j.stage, Progress: j.progress, QueuePosition: j.queuePosition, StageDurations: j.stageDurations}
+		Stage: j.stage, Progress: j.progress, QueuePosition: j.queuePosition, StageDurations: j.stageDurations, Claimed: j.claimed}
 	b, err := json.Marshal(r)
 	if err == nil {
-		err = atomicJobFile(filepath.Join(j.Dir, "job.json"), b)
+		err = replaceJobFile(filepath.Join(j.Dir, "job.json"), b, !j.speculativeLocked())
 	}
 	j.persistenceErr = err
 	if err != nil {
@@ -264,9 +265,22 @@ func (m *JobManager) restoreJobs() error {
 		}
 		dir := filepath.Join(m.cfg.JobRoot, entry.Name())
 		b, err := os.ReadFile(filepath.Join(dir, "job.json"))
+		if info, statErr := entry.Info(); errors.Is(err, os.ErrNotExist) && statErr == nil && time.Since(info.ModTime()) > time.Hour {
+			logWarn("removing job directory %s without job.json", entry.Name())
+			if err := os.RemoveAll(dir); err != nil {
+				logWarn("remove job directory %s: %v", entry.Name(), err)
+			}
+			continue
+		}
 		var r jobRecord
 		if err != nil || json.Unmarshal(b, &r) != nil || r.ID != entry.Name() || jobTransitions[r.State] == nil {
 			logWarn("retaining unreadable job directory %s", entry.Name())
+			continue
+		}
+		if r.Request.Priority == "speculative" && !r.Claimed {
+			if err := os.RemoveAll(dir); err != nil {
+				logWarn("remove speculative job %s: %v", r.ID, err)
+			}
 			continue
 		}
 		for _, journal := range []string{"transitions.jsonl", "events.jsonl"} {
@@ -304,6 +318,7 @@ func (m *JobManager) restoreJobs() error {
 			state: r.State, started: r.Started, finished: r.Finished, errMsg: r.Error, errCode: r.ErrorCode, exitCode: r.ExitCode, slice: r.Slice,
 			IdempotencyKey: r.IdempotencyKey, RetryOf: r.RetryOf, nextEvent: r.NextEvent, transitionSeq: r.TransitionSeq,
 			stage: r.Stage, progress: r.Progress, queuePosition: 0, stageHistory: m.stages,
+			background: r.Request.Priority == "speculative", claimed: r.Claimed,
 			stageDurations: r.StageDurations, changed: make(chan struct{}), transitions: transitions}
 		if j.stageDurations == nil {
 			j.stageDurations = map[string]float64{}
@@ -348,7 +363,7 @@ func (m *JobManager) restoreJobs() error {
 			} else if j.Request.Arrange || j.Request.WipeTower || overlayOutput(j.Request.Output) {
 				path = j.OutputPath("json")
 			}
-			if _, err := os.Stat(path); err != nil {
+			if _, err := storedSize(path); err != nil {
 				j.setState(StateStale, "persisted output is unavailable")
 			}
 		}

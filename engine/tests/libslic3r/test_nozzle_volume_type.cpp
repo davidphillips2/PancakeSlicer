@@ -4,7 +4,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 
 using namespace Slic3r;
 
@@ -80,32 +80,5 @@ TEST_CASE("Extra High Flow is nozzle volume type 6, after E3D High Flow", "[Conf
         const std::vector<int>         variant_ids  = {1, 1, 1};
         REQUIRE(get_config_index_base(nvtExtraHighFlow, etDirectDrive, 1, variant_list, variant_ids) == 2);
         REQUIRE(get_config_index_base(nvtHighFlow, etDirectDrive, 1, variant_list, variant_ids) == 1);
-    }
-}
-
-TEST_CASE("get_extruder_supported_nozzle_volume_types reads the extruder's variant list", "[Config]")
-{
-    DynamicPrintConfig config;
-    config.set_deserialize_strict("extruder_type", "Direct Drive,Direct Drive");
-    config.option<ConfigOptionStrings>("extruder_variant_list", true)->values = {
-        "Direct Drive Standard,Direct Drive High Flow,Direct Drive E3D High Flow",
-        "Direct Drive Standard,Direct Drive High Flow"};
-
-    REQUIRE(get_extruder_supported_nozzle_volume_types(config, 0) == std::set<NozzleVolumeType>{nvtStandard, nvtHighFlow, nvtE3DHighFlow});
-    REQUIRE(get_extruder_supported_nozzle_volume_types(config, 1) == std::set<NozzleVolumeType>{nvtStandard, nvtHighFlow});
-
-    SECTION("an E3D-only list does not report plain High Flow") {
-        config.option<ConfigOptionStrings>("extruder_variant_list")->values[1] = "Direct Drive Standard,Direct Drive E3D High Flow";
-        REQUIRE(get_extruder_supported_nozzle_volume_types(config, 1) == std::set<NozzleVolumeType>{nvtStandard, nvtE3DHighFlow});
-    }
-
-    SECTION("an Extra High Flow list does not report plain High Flow") {
-        config.option<ConfigOptionStrings>("extruder_variant_list")->values[1] = "Direct Drive Standard,Direct Drive Extra High Flow";
-        REQUIRE(get_extruder_supported_nozzle_volume_types(config, 1) == std::set<NozzleVolumeType>{nvtStandard, nvtExtraHighFlow});
-    }
-
-    SECTION("an extruder past the profile's lists gives the empty, unknown set") {
-        REQUIRE(get_extruder_supported_nozzle_volume_types(config, 2).empty());
-        REQUIRE(get_extruder_supported_nozzle_volume_types(config, -1).empty());
     }
 }

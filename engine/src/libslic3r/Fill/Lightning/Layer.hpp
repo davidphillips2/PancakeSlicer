@@ -22,6 +22,7 @@ namespace Slic3r::FillLightning
 {
 
 class Node;
+class OutlineBlocks;
 using NodeSPtr = std::shared_ptr<Node>;
 using SparseNodeGrid = std::unordered_multimap<Point, std::weak_ptr<Node>, PointHash>;
 
@@ -51,7 +52,7 @@ public:
     GroundingLocation getBestGroundingLocation
     (
         const Point& unsupported_location,
-        const Polygons& current_outlines,
+        const OutlineBlocks& current_outlines,
         const BoundingBox& current_outlines_bbox,
         const EdgeGrid::Grid& outline_locator,
         coord_t supporting_radius,

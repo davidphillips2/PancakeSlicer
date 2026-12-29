@@ -98,6 +98,7 @@ struct ConformalPatch
     size_t     host_layer = 0;
     int        region_id = -1;
     int        band = -1;
+    bool       host_level = false;
     bool       from_support = false;
     bool       free_travel = false;
     Vec3d      layer_normal { Vec3d::Zero() };
@@ -127,6 +128,7 @@ struct PatchDiagnostics
 };
 
 struct ObjectMesh;
+class StressLayerField;
 
 struct ConformalResult
 {
@@ -148,6 +150,7 @@ struct ConformalResult
     bool                          ordered_plan = false;
     std::string                   layer_source, layer_source_refused;
     bool                          morph_strips = false;
+    std::shared_ptr<const StressLayerField> stress;
     std::shared_ptr<ObjectMesh>   mesh;
 };
 

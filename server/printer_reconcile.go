@@ -39,7 +39,7 @@ func (s *Server) storedLibrary() (map[string]json.RawMessage, error) {
 }
 
 func (s *Server) reconcileStoredConnections(reason string) {
-	if s.sends.store == nil {
+	if !s.sends.enabled() {
 		return
 	}
 	doc, err := s.storedLibrary()
@@ -55,7 +55,7 @@ func (s *Server) reconcileStoredConnections(reason string) {
 
 func (s *Server) reconcileConnections(doc map[string]json.RawMessage, reason string) {
 	m := s.sends
-	if m.store == nil {
+	if !m.enabled() {
 		return
 	}
 	live, err := livePrinterProfiles(s.catalog, doc)

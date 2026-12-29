@@ -26,7 +26,7 @@ public:
     coord_t getOptimalBeadCount(coord_t thickness) const override;
     coord_t getTransitioningLength(coord_t lower_bead_count) const override;
     float getTransitionAnchorPos(coord_t lower_bead_count) const override;
-    std::vector<coord_t> getNonlinearThicknesses(coord_t lower_bead_count) const override;
+    std::vector<coord_t> getNonlinearThicknesses() const override;
     std::string toString() const override;
 
 protected:

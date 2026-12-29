@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { getState, markStale, newId, setState, type PlateObject, type Volume } from '../state/store';
+import { getState, newId, setState, type PlateObject, type Volume } from '../state/store';
 import { undoable } from '../state/history';
 import { bakeStl, instanceMatrix, volumeGeometry } from './geometry';
 
@@ -32,19 +32,19 @@ export async function assemble(ids: number[]) {
         const d = g.boundingBox!.getCenter(new THREE.Vector3());
         const centred = volumeGeometry(g.attributes.position.array as Float32Array, (g.index?.array as Uint32Array | undefined) ?? null);
         volumes.push({ id: newId(), name: o.name, type: 'part', geometry: centred, matrix: placed.clone().multiply(new THREE.Matrix4().makeTranslation(d.x, d.y, d.z)).elements,
-          extruder: o.extruder, settings: { ...o.settings } });
+          extruder: o.extruder, settings: { ...o.settings }, paint: o.paint });
       }
       for (const v of o.volumes ?? [])
-        volumes.push({ ...v, id: newId(), paint: undefined, matrix: placed.clone().multiply(new THREE.Matrix4().fromArray(v.matrix)).elements,
+        volumes.push({ ...v, id: newId(), matrix: placed.clone().multiply(new THREE.Matrix4().fromArray(v.matrix)).elements,
           extruder: v.extruder || o.extruder, settings: v.type === 'part' ? { ...o.settings, ...v.settings } : v.settings });
     }
   const base = { geometry, rotX: 0, rotY: 0, scale: [1, 1, 1] as [number, number, number] };
   const source = new File([await bakeStl(base as never, new THREE.Matrix4())], 'Assembly.stl', { type: 'model/stl' });
-  const merged: PlateObject = { id: newId(), name: 'Assembly', ...base, extruder: o0.extruder, settings: { ...o0.settings }, source, volumes,
+  const merged: PlateObject = { id: newId(), name: 'Assembly', ...base, extruder: o0.extruder, settings: { ...o0.settings }, source, volumes, paint: o0.paint,
     instances: [{ id: newId(), x: c.x, y: c.y, z: c.z, rotZ: 0 }] };
   undoable('Assemble', () => setState((s) => {
     const at = s.objects.findIndex((o) => o.id === o0.id);
     const rest = s.objects.filter((o) => !ids.includes(o.id));
-    return { objects: [...rest.slice(0, at), merged, ...rest.slice(at)], selected: { object: merged.id, instance: merged.instances[0].id }, job: markStale(s.job) };
+    return { objects: [...rest.slice(0, at), merged, ...rest.slice(at)], selected: { object: merged.id, instance: merged.instances[0].id } };
   }));
 }

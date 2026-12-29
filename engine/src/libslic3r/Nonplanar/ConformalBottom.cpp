@@ -20,6 +20,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Geometry.hpp"
+#include "libslic3r/InterfaceSwaps.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
@@ -747,7 +748,7 @@ int patch_filament_id(const PrintObject &object, const ConformalPatch &patch)
     case PatchKind::Bridge: break;
     case PatchKind::SupportInterface: {
         const PrintObjectConfig &ocfg = object.config();
-        if (ocfg.support_interface_filament.value > 0)
+        if (ocfg.support_interface_filament.value > 0 && flat_interface(object) == FlatInterface::Off)
             return ocfg.support_interface_filament.value;
         if (ocfg.support_filament.value > 0)
             return ocfg.support_filament.value;

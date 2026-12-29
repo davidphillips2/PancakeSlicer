@@ -283,6 +283,7 @@ namespace AABBTreeLines {
     template <typename LineType>
     class LinesDistancer {
     public:
+        using Line = LineType;
         using Scalar = typename LineType::Scalar;
         using Floating = typename std::conditional<std::is_floating_point<Scalar>::value, Scalar, double>::type;
 
@@ -298,7 +299,7 @@ namespace AABBTreeLines {
         }
 
         explicit LinesDistancer(std::vector<LineType>&& lines)
-            : lines(lines)
+            : lines(std::move(lines))
         {
             tree = AABBTreeLines::build_aabb_tree_over_indexed_lines(this->lines);
         }
@@ -346,6 +347,8 @@ namespace AABBTreeLines {
         const LineType& get_line(size_t line_idx) const { return lines[line_idx]; }
 
         const std::vector<LineType>& get_lines() const { return lines; }
+
+        const AABBTreeIndirect::Tree<LineType::Dim, Scalar>& get_tree() const { return tree; }
     };
 
 }

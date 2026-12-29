@@ -70,9 +70,9 @@ export function gcodeToStream(text: string): ArrayBuffer {
   const labels = new Map<string, number>();
   let x = 0, y = 0, z = 0, e = 0, f = 0, relXYZ = false, relE = false, inverse = false;
   let role = 0, width = 0, height = 0, layer = 0, extruder = 0, cp = 0, wipe = false;
-  let fan = 0, temp = 0, printZ = 0, label = -1, shell = 255, band = -1, patch = -1;
+  let fan = 0, temp = 0, accel = 0, printZ = 0, label = -1, shell = 255, band = -1, patch = -1;
   const stateOf = () => {
-    const s = [fan, temp, 0, 0, 0, printZ, label, shell, band, patch];
+    const s = [fan, temp, 0, accel, 0, printZ, label, shell, band, patch];
     const k = s.join(',');
     let i = stateKey.get(k);
     if (i === undefined) { i = states.length; states.push(s); stateKey.set(k, i); }
@@ -151,6 +151,8 @@ export function gcodeToStream(text: string): ArrayBuffer {
     if (word === 'M82') { relE = false; continue; }
     if (word === 'M83') { relE = true; continue; }
     if (word === 'G92') { const v = arg('E'); if (v !== undefined) e = v; continue; }
+    if (word === 'M204') { const a = arg('S') ?? arg('P'); if (a !== undefined) accel = a; continue; }
+    if (word === 'SET_VELOCITY_LIMIT') { const m = /ACCEL=([\d.]+)/i.exec(code); if (m) accel = Number(m[1]); continue; }
     if (word === 'M106') { fan = Math.min(100, ((arg('S') ?? 255) / 255) * 100); continue; }
     if (word === 'M107') { fan = 0; continue; }
     if (word === 'M104' || word === 'M109') { const s = arg('S'); if (s !== undefined) temp = s; continue; }
@@ -186,7 +188,7 @@ export function gcodeToStream(text: string): ArrayBuffer {
     const arc = word === 'G2' || word === 'G3';
     const moved = nx !== x || ny !== y || nz !== z || rotated || arc && ((arg('I') ?? 0) !== 0 || (arg('J') ?? 0) !== 0);
     const seconds = inverse && word !== 'G0' && f > 0 ? 60 / f : undefined;
-    const type = !moved ? (de < 0 ? T.Retract : de > 0 ? T.Unretract : -1) : wipe ? T.Wipe : de > 0 ? T.Extrude : T.Travel;
+    const type = !moved ? (de < 0 ? T.Retract : de > 0 ? T.Unretract : -1) : wipe ? T.Wipe : de > 0 && (nx !== x || ny !== y || arc || rotated) ? T.Extrude : T.Travel;
     if (type < 0) continue;
     if ((word === 'G2' || word === 'G3') && moved) {
       const cx = x + (arg('I') ?? 0), cy = y + (arg('J') ?? 0), r = Math.hypot(x - cx, y - cy);
@@ -215,6 +217,9 @@ export function gcodeToStream(text: string): ArrayBuffer {
     filament_names: (config.get('filament_settings_id') ?? '').split(';').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean),
     estimated_times: total === null ? [] : [{ time: total, prepare_time: 0 }],
     belt_tilt_angle: 0, belt_z_origin: 0, machine_frame_transform_active: false,
+    config: Object.fromEntries(['filament_type', 'curr_bed_type', 'hot_plate_temp', 'cool_plate_temp', 'eng_plate_temp', 'textured_plate_temp', 'supertack_plate_temp',
+      'textured_cool_plate_temp', 'chamber_temperature', 'chamber_temperatures', 'filament_max_volumetric_speed', 'retraction_length', 'filament_retraction_length']
+      .flatMap((k) => config.has(k) ? [[k === 'chamber_temperatures' ? 'chamber_temperature' : k, config.get(k)!]] : [])),
   }));
 
   const size = 64 + states.length * STATE + moveCount * MOVE + layers.length * LAYER + meta.length;

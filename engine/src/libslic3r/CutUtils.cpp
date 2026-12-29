@@ -60,7 +60,7 @@ static void add_cut_volume(TriangleMesh& mesh, ModelObject* object, const ModelV
         return;
 
     mesh.transform(cut_matrix);
-    ModelVolume* vol = object->add_volume(mesh);
+    ModelVolume* vol = object->add_volume(std::move(mesh));
     vol->set_type(type);
 
     vol->name = src_volume->name + suffix;
@@ -79,15 +79,17 @@ static void process_volume_cut( const ModelVolume* volume, const Transform3d& in
     const Transformation cut_transformation = Transformation(cut_matrix);
     const Transform3d invert_cut_matrix = cut_transformation.get_rotation_matrix().inverse() * translation_transform(-1 * cut_transformation.get_offset());
 
-    TriangleMesh mesh(volume->mesh());
-    mesh.transform(invert_cut_matrix * instance_matrix * volume_matrix, true);
+    indexed_triangle_set its = volume->mesh().its;
+    its_transform(its, invert_cut_matrix * instance_matrix * volume_matrix, true);
 
+    const bool keep_upper = attributes.has(ModelObjectCutAttribute::KeepUpper);
+    const bool keep_lower = attributes.has(ModelObjectCutAttribute::KeepLower);
     indexed_triangle_set upper_its, lower_its;
-    cut_mesh(mesh.its, 0.0f, &upper_its, &lower_its);
-    if (attributes.has(ModelObjectCutAttribute::KeepUpper))
-        upper_mesh = TriangleMesh(upper_its);
-    if (attributes.has(ModelObjectCutAttribute::KeepLower))
-        lower_mesh = TriangleMesh(lower_its);
+    cut_mesh(its, 0.0f, keep_upper ? &upper_its : nullptr, keep_lower ? &lower_its : nullptr);
+    if (keep_upper)
+        upper_mesh = TriangleMesh(std::move(upper_its));
+    if (keep_lower)
+        lower_mesh = TriangleMesh(std::move(lower_its));
 }
 
 static void process_connector_cut(  ModelVolume* volume, const Transform3d& instance_matrix, const Transform3d& cut_matrix,

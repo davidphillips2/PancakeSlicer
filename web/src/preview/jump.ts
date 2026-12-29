@@ -14,9 +14,6 @@ export function layerOfMove(data: StreamLayers, move: number): number | null {
   return k >= 0 && move < data.layerEnd[k] ? k : null;
 }
 
-export const streamLayerOf = (jobId: string | undefined, move: number) =>
-  stream?.key === `job:${jobId}` && stream.data.layers.length ? layerOfMove(stream.data, move) : null;
-
 let pending: number | null = null;
 let onJump: (() => void) | null = null;
 export function jumpToMove(move: number) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -11,17 +12,21 @@ import (
 )
 
 type bootShape struct {
-	Network   bool        `json:"network"`
-	Project   string      `json:"project,omitempty"`
-	Recovered string      `json:"recovered,omitempty"`
-	Printer   string      `json:"printer"`
-	Connected bool        `json:"connected"`
-	Slots     []bootSlot  `json:"slots"`
-	RailWidth json.Number `json:"railWidth,omitempty"`
-	Notice    *bootNotice `json:"notice,omitempty"`
-	Picker    *bootPicker `json:"picker,omitempty"`
-	Projects  int         `json:"projects"`
-	Folders   []string    `json:"folders,omitempty"`
+	Network        bool            `json:"network"`
+	Project        string          `json:"project,omitempty"`
+	Printer        string          `json:"printer"`
+	Connected      bool            `json:"connected"`
+	Slots          []bootSlot      `json:"slots"`
+	RailWidth      json.Number     `json:"railWidth,omitempty"`
+	Notice         *bootNotice     `json:"notice,omitempty"`
+	Picker         *bootPicker     `json:"picker,omitempty"`
+	Projects       int             `json:"projects"`
+	Folders        []string        `json:"folders,omitempty"`
+	Theme          string          `json:"theme,omitempty"`
+	Canvas         string          `json:"canvas,omitempty"`
+	Sidebar        string          `json:"sidebar,omitempty"`
+	PreviewSidebar string          `json:"previewSidebar,omitempty"`
+	Connections    *statusSnapshot `json:"connections,omitempty"`
 }
 
 type bootPicker struct {
@@ -91,10 +96,18 @@ func (s *Server) bootShape(project string) *bootShape {
 		return nil
 	}
 	var prefs struct {
-		Printer   string      `json:"orca.printer"`
-		RailWidth json.Number `json:"orca.web.railWidth"`
+		Printer        string      `json:"orca.printer"`
+		RailWidth      json.Number `json:"orca.web.railWidth"`
+		Theme          string      `json:"orca.web.theme"`
+		Canvas         string      `json:"orca.web.canvas"`
+		Sidebar        string      `json:"orca.web.sidebar"`
+		PreviewSidebar string      `json:"orca.web.sidebar.preview"`
 	}
-	out := &bootShape{Network: s.sends.store != nil, Slots: []bootSlot{}}
+	out := &bootShape{Network: s.sends.enabled(), Slots: []bootSlot{}}
+	if out.Network {
+		snap := s.snapshot()
+		out.Connections = &snap
+	}
 	for _, p := range d.Projects {
 		if !p.Archived && p.Record != nil {
 			out.Projects++
@@ -109,14 +122,16 @@ func (s *Server) bootShape(project string) *bootShape {
 		if _, err := prefs.RailWidth.Float64(); err == nil {
 			out.RailWidth = prefs.RailWidth
 		}
+		out.Theme, out.Canvas = bootText(prefs.Theme), bootText(prefs.Canvas)
+		out.Sidebar, out.PreviewSidebar = bootText(prefs.Sidebar), bootText(prefs.PreviewSidebar)
 	}
 	lib, err := s.libraryDocument()
 	if err != nil {
 		return out
 	}
 	printer := prefs.Printer
-	if doc, recovered := openedDocument(d, project); doc != nil {
-		printer, out.Project, out.Recovered = documentPrinter(doc, prefs.Printer), project, recovered
+	if doc := projectDocument(d, project); doc != nil {
+		printer, out.Project = documentPrinter(doc, prefs.Printer), project
 		if !slotChoiceMade(d, project) {
 			if o := s.projectOffer(lib, doc, printer); o != nil {
 				out.Notice = &bootNotice{Project: project, Offer: *o}
@@ -144,7 +159,7 @@ func (s *Server) bootShape(project string) *bootShape {
 			}
 		}
 	}
-	if c := s.sends.printer(p.ID); c != nil && c.Kind == "bambu-lan" {
+	if c := s.sends.printer(p.ID); c != nil && c.capabilities().ams {
 		out.Connected = true
 		reports, err := s.printerSlotsFor(p.ID, lib)
 		if err != nil {
@@ -193,26 +208,39 @@ func materialDiffers(tray, filament string) bool {
 	return filament == "" || head(tray) != head(filament)
 }
 
-func (s *Server) bootScript(r *http.Request) []byte {
+func (s *Server) pageShape(r *http.Request) *bootShape {
 	if s.tokens.required() {
 		token := s.tokens.identify(r)
 		if token == nil || !token.allows("read") {
 			return nil
 		}
 	}
-	shape := s.bootShape(pageProject(r.URL.Path))
-	if shape == nil {
-		return nil
-	}
-	b, err := json.Marshal(shape)
-	if err != nil {
-		return nil
-	}
-	return append(append([]byte(`<script id="pancake-boot" type="application/json">`), b...), "</script>"...)
+	return s.bootShape(pageProject(r.URL.EscapedPath()))
 }
 
-func withBoot(page, script []byte) []byte {
-	return bytes.Replace(page, []byte("</head>"), append(script, "</head>"...), 1)
+func withBoot(page []byte, shape *bootShape) []byte {
+	b, err := json.Marshal(shape)
+	if err != nil {
+		return page
+	}
+	page = bytes.Replace(page, []byte("</head>"), []byte(`<script id="pancake-boot" type="application/json">`+string(b)+`</script></head>`), 1)
+	root := ""
+	if shape.Theme == "light" || shape.Theme == "system" {
+		page = bytes.Replace(page, []byte(` data-theme="dark"`), []byte(` data-theme="`+shape.Theme+`"`), 1)
+	}
+	if width, err := shape.RailWidth.Float64(); err == nil && width > 0 {
+		root += fmt.Sprintf(` style="--user-rail-width:clamp(320px,%gpx,45vw)"`, width)
+	}
+	if shape.Canvas == "light" || shape.Canvas == "dark" {
+		root += ` data-canvas="` + shape.Canvas + `"`
+	}
+	if shape.Sidebar == "hidden" {
+		root += ` data-rail="hidden"`
+	}
+	if root != "" {
+		page = bytes.Replace(page, []byte("<html "), []byte("<html"+root+" "), 1)
+	}
+	return page
 }
 
 func (s *Server) getBoot(w http.ResponseWriter, r *http.Request) {

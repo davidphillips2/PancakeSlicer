@@ -3,7 +3,7 @@
 #include "Config.hpp"
 #include "PresetBundle.hpp"
 #include "Preset.hpp"
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 #include "MaterialType.hpp"
 
 #include <boost/log/trivial.hpp>

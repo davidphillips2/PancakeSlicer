@@ -20,7 +20,6 @@ onShellsChecked(refresh);
 subscribeStore(refresh);
 
 let explain: typeof import('./preview/explain-record') | null = null;
-export const explainRecord = () => explain;
 subscribeStore(() => {
   if (explain || getState().job.state !== 'done') return;
   void import('./preview/explain-record').then((m) => { if (!explain) { explain = m; kept = null; setState({}); } });
@@ -56,6 +55,7 @@ function flatReason(r: ObjectResult, o: PlateObject | undefined, process: Config
     return { why: reachableDeg != null ? `${slope} is steeper than the ${r.limit.accessBy === 'nozzle' ? 'nozzle can follow' : 'print head reaches'} (${whole(reachableDeg)}°)`
       : moves ? `The print head would bump into the part in ${Number(moves).toLocaleString('en-US')} places` : 'The print head doesn\'t have enough clearance to reach this top' };
   }
+  if (kind === 'head_unknown') return { why: 'No print head is set for this printer' };
   if (kind === 'angle') return { why: `${slope} is above your ${capDeg != null ? `${whole(capDeg)}° ` : ''}curved-top limit`, hint: 'try increasing Max curved top angle' };
   if (kind === 'area') {
     const area = Number({ ...process, ...o?.settings }.nonplanar_curved_min_area);
@@ -122,7 +122,6 @@ export function curveFailures(s: State): CurveFailure[] {
   keptFailures = { results, record, out };
   return out;
 }
-export const hasCurveFailure = (s: State) => curveFailures(s).length > 0;
 
 export function slicedFlatReason(s: State, objectId: number): { why: string; head: boolean; tryDuct: boolean; limit?: ObjectResult['limit'] } | null {
   const failure = curveFailures(s).find((f) => f.objectId === objectId);
@@ -163,7 +162,7 @@ export function plateResults(s: State): PlateResult[] {
   if (kept && kept.record === record && kept.objects === s.objects && kept.rec === s.recommendedStyle) return kept.out;
   if (record && !explain) return NONE;
   const results = explain?.objectResults(record) ?? [];
-  const bare = (n: string) => n.replace(/\.(stl|obj|3mf|step|stp)$/i, '');
+  const bare = (n: string) => n.replace(/\.(stl|obj|3mf|step|stp|drc)$/i, '');
   const process = effectiveConfig(s, 'process');
   const out = results.flatMap((r) => {
     const o = s.objects.length === 1 && results.length === 1 ? s.objects[0] : s.objects.find((p) => bare(p.name) === bare(r.name));

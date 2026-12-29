@@ -3,7 +3,7 @@
 
 #include "../Polygon.hpp"
 #include "../Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "SupportLayer.hpp"
 #include "SupportParameters.hpp"
@@ -11,6 +11,10 @@
 #include "../libslic3r.h"
 #include <utility>
 #include <algorithm>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <tuple>
 #include <vector>
 
 namespace Slic3r { class Fill; }
@@ -42,7 +46,13 @@ private:
         Points shifts;
         std::vector<LayerFootprint> layers;
     };
+    struct Outline {
+        std::once_flag once;
+        Polygons polygons;
+    };
     std::vector<ObjectFootprint> m_objects;
+    mutable std::mutex m_outlines_mutex;
+    mutable std::map<std::tuple<size_t, size_t, size_t, coord_t>, std::shared_ptr<Outline>> m_outlines;
 };
 
 std::pair<SupportGeneratorLayersPtr, SupportGeneratorLayersPtr> generate_interface_layers(
@@ -65,10 +75,14 @@ SupportGeneratorLayersPtr generate_raft_base(
 	const SupportGeneratorLayersPtr &base_layers,
 	SupportGeneratorLayerStorage    &layer_storage);
 
+float angle_across_part_lines(const PrintObject &object, coordf_t print_z, const ExPolygon &island, float angle);
+
+std::vector<Polygons> self_supporting_hole_roofs(const PrintObject &object);
+
 void tree_supports_generate_paths(ExtrusionEntitiesPtr &dst, const Polygons &polygons, const Flow &flow, const SupportParameters &support_params);
 
 void fill_expolygons_with_sheath_generate_paths(
-    ExtrusionEntitiesPtr &dst, const Polygons &polygons, Fill *filler, float density, ExtrusionRole role, const Flow &flow, const SupportParameters& support_params, bool with_sheath, bool no_sort);
+    ExtrusionEntitiesPtr &dst, const Polygons &polygons, Fill *filler, float density, ExtrusionRole role, const Flow &flow, const SupportParameters& support_params, bool with_sheath, bool no_sort, bool hollow_strips = false);
 
 SupportGeneratorLayersPtr generate_support_layers(
 	PrintObject							&object,

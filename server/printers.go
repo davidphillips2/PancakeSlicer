@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -54,12 +56,6 @@ type PrinterConfig struct {
 	trusted     func(mode string, fp []byte) error
 }
 
-var connectionKinds = map[string]string{
-	"bambu-lan": "Bambu Lab (LAN)", "bambu-connect": "Bambu Connect", "moonraker": "Klipper (Moonraker)",
-	"octoprint": "OctoPrint", "prusalink": "PrusaLink", "duet": "Duet (RepRapFirmware)", "flashforge": "Flashforge (LAN)",
-	"creality": "Creality (LAN)", "elegoolink": "Elegoo Link", "repetier": "Repetier Server",
-}
-
 type ConnectionView struct {
 	Printer     string `json:"printer"`
 	ID          string `json:"id"`
@@ -77,13 +73,16 @@ type ConnectionView struct {
 	Limited     bool   `json:"limited_controls,omitempty"`
 	NoTelemetry bool   `json:"no_telemetry,omitempty"`
 	WebUI       string `json:"web_ui,omitempty"`
+
+	Cameras cameraList `json:"cameras,omitzero"`
 }
 
 func (p *PrinterConfig) view() ConnectionView {
 	_, err := os.Stat(p.CredentialFile)
+	caps := p.capabilities()
 	return ConnectionView{Printer: p.Printer, ID: p.id, Name: p.Name, Kind: p.Kind, Host: p.Host, Serial: p.Serial, Model: p.model,
 		URL: p.URL, Auth: p.Auth, Username: p.Username, Slug: p.Slug, HasSecret: p.CredentialFile != "" && err == nil, Trust: p.TLS,
-		Limited: p.limitedControls(), NoTelemetry: p.Kind == "repetier", WebUI: p.WebUI}
+		Limited: caps.limited != nil && caps.limited(p), NoTelemetry: caps.noTelemetry, WebUI: p.WebUI}
 }
 
 var bambuSerial = regexp.MustCompile(`^[A-Za-z0-9]{6,32}$`)
@@ -106,8 +105,13 @@ func (p *PrinterConfig) validate(resources, dataDir string) error {
 	if utf8.RuneCountInString(p.Name) > 200 || strings.IndexFunc(p.Name, unicode.IsControl) >= 0 {
 		return errors.New("Printer name must be 200 characters or fewer (with no control characters).")
 	}
+	driver := p.driver()
+	if driver == nil {
+		return fmt.Errorf("unknown printer connection kind %q", p.Kind)
+	}
+	caps := driver.capabilities()
 	if p.WebUI != "" {
-		if p.Kind == "bambu-lan" || p.Kind == "bambu-connect" {
+		if caps.noWebUI {
 			return errors.New("Bambu Lab printers don't have a device web interface.")
 		}
 		u, err := webUIURL(p.WebUI)
@@ -116,84 +120,8 @@ func (p *PrinterConfig) validate(resources, dataDir string) error {
 		}
 		p.WebUI = u.String()
 	}
-	switch p.Kind {
-	case "prusalink", "octoprint", "moonraker", "duet", "elegoolink", "repetier":
-		u, err := url.Parse(p.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return errors.New("Please enter a base http:// or https:// URL without login credentials, query parameters, or #fragments.")
-		}
-		if p.TLS == "" && u.Scheme == "https" {
-			p.TLS = "system"
-		}
-		if u.Scheme == "http" && p.TLS != "" {
-			return errors.New("TLS security settings only apply to HTTPS URLs.")
-		}
-		if p.TLS == "bambu-ca" || p.TLS == "tofu" {
-			return errors.New("TLS mode " + p.TLS + " only applies to Bambu Lab printers.")
-		}
-		if p.Host != "" || p.Serial != "" {
-			return errors.New("Host IP and serial number fields only apply to Bambu Lab printers.")
-		}
-		if p.Kind == "elegoolink" && !strings.HasPrefix(p.model, "Elegoo Centauri") {
-			return errors.New("Elegoo Link works with Elegoo Centauri printers—connect other Elegoo printers with OctoPrint or Klipper (Moonraker).")
-		}
-		if p.Kind == "repetier" {
-			if err := validateRepetierSlug(p.Slug); err != nil {
-				return err
-			}
-		} else if p.Slug != "" {
-			return errors.New("Printer slug settings only apply to Repetier Server printers.")
-		}
-	case "bambu-lan":
-		if p.Host == "" || strings.ContainsAny(p.Host, "/:@ ") && net.ParseIP(p.Host) == nil {
-			return errors.New("Host must be your printer's IP address or hostname.")
-		}
-		if !bambuSerial.MatchString(p.Serial) {
-			return errors.New("Serial must be your printer's serial number.")
-		}
-		if p.URL != "" {
-			return errors.New("Bambu Lab printers use the Host IP field rather than a URL.")
-		}
-		if p.TLS == "" {
-			p.TLS = "bambu-ca"
-		}
-		if p.TLS == "system" {
-			return errors.New("Bambu Lab printers use Bambu-signed certificates—set TLS mode to bambu-ca or pin.")
-		}
-		if p.TLS == "bambu-ca" || p.TLS == "tofu" {
-			path, pem, err := bambuCert(resources, dataDir)
-			if err != nil {
-				return fmt.Errorf("tls bambu-ca needs cert/printer.cer in the data dir or engine resources: %w", err)
-			}
-			p.bambuRoots = x509.NewCertPool()
-			if !p.bambuRoots.AppendCertsFromPEM(pem) {
-				return errors.New(path + " holds no certificates")
-			}
-		}
-	case "flashforge":
-		if p.Host == "" || strings.ContainsAny(p.Host, "/:@ ") && net.ParseIP(p.Host) == nil {
-			return errors.New("Host must be your printer's IP address or hostname.")
-		}
-		if p.Serial != "" && !bambuSerial.MatchString(p.Serial) {
-			return errors.New("Serial must be your printer's serial number.")
-		}
-		if p.URL != "" || p.TLS != "" {
-			return errors.New("Flashforge printers use the Host IP field instead of a URL.")
-		}
-	case "creality":
-		if p.Host == "" || strings.ContainsAny(p.Host, "/:@ ") && net.ParseIP(p.Host) == nil {
-			return errors.New("Host must be your printer's IP address or hostname.")
-		}
-		if p.URL != "" || p.TLS != "" || p.Serial != "" {
-			return errors.New("Creality LAN printers use the Host IP field instead of a URL.")
-		}
-	case "bambu-connect":
-		if p.URL != "" || p.Host != "" || p.TLS != "" {
-			return errors.New("Bambu Connect doesn't need an IP address or URL.")
-		}
-		return nil
-	default:
-		return errors.New("kind must be bambu-lan, bambu-connect, moonraker, octoprint, prusalink, duet, flashforge, creality, elegoolink or repetier")
+	if err := driver.validate(p, resources, dataDir); err != nil || caps.external {
+		return err
 	}
 	switch p.TLS {
 	case "", "system", "bambu-ca", "tofu":
@@ -209,20 +137,7 @@ func (p *PrinterConfig) validate(resources, dataDir string) error {
 	default:
 		return errors.New("tls must be system, pin or bambu-ca")
 	}
-	if p.Kind == "prusalink" {
-		if p.Auth == "" {
-			p.Auth = "apikey"
-		}
-		if p.Auth != "apikey" && p.Auth != "digest" {
-			return errors.New("auth must be apikey or digest")
-		}
-		if p.Auth == "digest" && p.Username == "" {
-			return errors.New("HTTP Digest login requires a username.")
-		}
-		if p.Storage == "" {
-			p.Storage = "usb"
-		}
-	} else if p.Auth != "" || p.Username != "" || p.Storage != "" {
+	if !caps.login && (p.Auth != "" || p.Username != "" || p.Storage != "") {
 		return errors.New("Auth mode, username, and storage settings only apply to PrusaLink printers.")
 	}
 	return nil
@@ -254,10 +169,6 @@ func webUIURL(typed string) (*url.URL, error) {
 	return u, nil
 }
 
-func secretRequired(kind string) bool {
-	return kind == "bambu-lan" || kind == "octoprint" || kind == "prusalink" || kind == "repetier"
-}
-
 func readCredential(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -271,7 +182,7 @@ func readCredential(path string) (string, error) {
 }
 
 func (p *PrinterConfig) secret() (string, error) {
-	if _, err := os.Stat(p.CredentialFile); errors.Is(err, os.ErrNotExist) && !secretRequired(p.Kind) {
+	if _, err := os.Stat(p.CredentialFile); errors.Is(err, os.ErrNotExist) && !p.capabilities().needsSecret {
 		return "", nil
 	}
 	value, err := readCredential(p.CredentialFile)
@@ -393,6 +304,8 @@ type Transfer struct {
 	JobEndAt  *time.Time       `json:"job_end_at,omitempty"`
 	Running   bool             `json:"running,omitempty"`
 	JobErrors []PrinterMessage `json:"job_errors,omitempty"`
+	Print     string           `json:"print,omitempty"`
+	Layer     int              `json:"layer,omitempty" doc:"Last layer the printer reported for this print"`
 	Project   string           `json:"project,omitempty"`
 	Version   uint64           `json:"version,omitempty"`
 	Started   time.Time        `json:"started"`
@@ -400,6 +313,7 @@ type Transfer struct {
 
 	sent   *atomic.Int64
 	cancel context.CancelCauseFunc
+	queued string
 }
 
 type TransferState string
@@ -432,6 +346,7 @@ func (t *Transfer) to(next TransferState) bool {
 func (t *Transfer) active() bool { return t.State == TransferUploading || t.State == TransferStarting }
 
 type SendManager struct {
+	cfg     *Config
 	store   *printerStore
 	mu      sync.Mutex
 	conns   []*PrinterConfig
@@ -442,6 +357,9 @@ type SendManager struct {
 	cameras *cameraHub
 	hub     *statusHub
 	history *sendHistory
+	queue   *printQueue
+	archive *printArchive
+	feeds   sync.Map
 }
 
 const sendBurst = 3
@@ -452,16 +370,70 @@ const deviceBurst, deviceRate = 20, 2
 func NewSendManager(store *printerStore) *SendManager {
 	m := &SendManager{store: store, busy: map[string]bool{}, live: map[string]*Job{}, cards: map[string]string{}, buckets: map[string]tokenBucket{}}
 	m.hub = newStatusHub(m)
-	m.cameras = &cameraHub{feeds: map[string]*cameraFeed{}}
+	m.cameras = newCameraHub(m.hub)
+	m.queue, m.archive = &printQueue{}, &printArchive{}
 	if store != nil {
-		m.conns = store.printers
-		for _, p := range m.conns {
+		if store.hosts != nil {
+			m.conns = store.printers
+		}
+		for _, p := range store.printers {
 			m.watchTrust(p)
 		}
 		m.history = loadSendHistory(store.dir)
 		m.cards = m.history.cards()
+		m.archive = newPrintArchive(store.dir, store.archiveQuota)
+		m.queue = loadPrintQueue(store.dir, m.history)
 	}
 	return m
+}
+
+func (m *SendManager) hosts() *hostPolicy {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.store == nil {
+		return nil
+	}
+	return m.store.hosts
+}
+
+func (m *SendManager) enabled() bool { return m.hosts() != nil }
+
+func (m *SendManager) keeps(option func(*Config) bool) bool {
+	return m.cfg != nil && option(m.cfg.live())
+}
+
+func (m *SendManager) retune(before, after *Config) {
+	if before.PrinterNetwork != after.PrinterNetwork {
+		if err := m.moveNetwork(after.PrinterNetwork, m.cfg.Listen); err != nil {
+			log.Printf("printer connections: %v", err)
+		}
+	}
+	m.hub.changed()
+}
+
+func (m *SendManager) moveNetwork(network, listen string) error {
+	hosts, err := parseHostPolicy(network, listen)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.store == nil {
+		return errors.New("the saved connections couldn't be read, so restart to try again")
+	}
+	moved := make([]*PrinterConfig, len(m.store.printers))
+	for i, p := range m.store.printers {
+		next := *p
+		next.hosts = hosts
+		m.watchTrust(&next)
+		moved[i] = &next
+		m.cameras.disconnect(p.Printer)
+	}
+	m.store.hosts, m.store.printers, m.conns = hosts, moved, nil
+	if hosts != nil {
+		m.conns = moved
+	}
+	return nil
 }
 
 func (m *SendManager) printer(key string) *PrinterConfig {
@@ -533,11 +505,15 @@ func (s *Server) getSend(w http.ResponseWriter, r *http.Request) {
 	if j == nil {
 		return
 	}
-	if t := j.transferView(); t != nil {
-		writeJSON(w, 200, t)
+	t := s.latestTransfer(j)
+	if t == nil {
+		fail(w, 404, "job_hasnt_been_sent")
 		return
 	}
-	fail(w, 404, "job_hasnt_been_sent")
+	if wait := waitPreference(r); wait > 0 && t.active() {
+		t, _ = s.awaitTransfer(r.Context(), j, wait, func(t *Transfer) bool { return !t.active() })
+	}
+	writeJSON(w, 200, t)
 }
 
 func (s *Server) cancelSend(w http.ResponseWriter, r *http.Request) {
@@ -578,12 +554,19 @@ func (s *Server) getSendPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := s.sends.printer(r.URL.Query().Get("printer"))
-	if p == nil || p.Kind != "bambu-lan" {
-		fail(w, 404, "printer_isnt_connected_over")
+	if p == nil {
+		s.noPrinter(w, r.URL.Query().Get("printer"), "printer_isnt_connected_add")
+		return
+	}
+	if !p.capabilities().ams {
+		writeJSON(w, 200, sendPlan{Slots: []sendSlot{}})
 		return
 	}
 	if j.AwaitFinished(r.Context()) != StateDone || j.Request.Output != "gcode.3mf" {
 		fail(w, 409, "wait_slicing_finish_before")
+		return
+	}
+	if s.refuseOtherModel(w, j, p) {
 		return
 	}
 	sliced, err := readBambuJobMapping(j.OutputPath("gcode.3mf"))
@@ -600,12 +583,22 @@ func (s *Server) getSendPlan(w http.ResponseWriter, r *http.Request) {
 	if status, ok := s.sends.hub.current(p.Printer); ok && status.Online {
 		trays = status.Trays
 	}
-	plan, err := sendPlanOf(lib, j.Request.Library, sliced, trays)
-	if err != nil {
-		fail(w, 409, "slot_identity", err.Error())
-		return
-	}
-	writeJSON(w, 200, plan)
+	writeJSON(w, 200, sendPlanOf(lib, j.Request.Library, sliced, p.Printer, trays, nil))
+}
+
+type sendBody struct {
+	Printer       string         `json:"printer"`
+	Start         *bool          `json:"start,omitempty"`
+	Filename      string         `json:"filename,omitempty"`
+	BedLeveling   *bool          `json:"bed_leveling,omitempty"`
+	FlowCali      bool           `json:"flow_cali,omitempty"`
+	Timelapse     bool           `json:"timelapse,omitempty"`
+	VibrationCali *bool          `json:"vibration_cali,omitempty"`
+	Override      []string       `json:"override,omitempty"`
+	FlashforgeIFS *bool          `json:"flashforge_ifs,omitempty"`
+	IFSSlots      map[int]int    `json:"ifs_slots,omitempty"`
+	Trays         map[int]string `json:"trays,omitempty" doc:"Filament number to tray, such as {\"1\": \"ams0.2\"}"`
+	DryRun        bool           `json:"dry_run,omitempty" doc:"Check everything and return a preflight report without touching the printer"`
 }
 
 func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
@@ -613,20 +606,11 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 	if j == nil {
 		return
 	}
-	if s.sends.store == nil {
+	if !s.sends.enabled() {
 		fail(w, 403, "printer_network_connections_disabled")
 		return
 	}
-	var body struct {
-		Printer       string   `json:"printer"`
-		Start         *bool    `json:"start"`
-		Filename      string   `json:"filename"`
-		BedLeveling   *bool    `json:"bed_leveling"`
-		FlowCali      bool     `json:"flow_cali"`
-		Timelapse     bool     `json:"timelapse"`
-		VibrationCali *bool    `json:"vibration_cali"`
-		Override      []string `json:"override"`
-	}
+	var body sendBody
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
 	if err != nil {
 		fail(w, 413, "send_request_exceeds_kib")
@@ -636,66 +620,96 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "expected_printer_printer_setup")
 		return
 	}
+	if body.DryRun {
+		s.writePreflight(w, r, j, body)
+		return
+	}
+	s.startSend(w, r, j, body, "")
+}
+
+type readySend struct {
+	printer     *PrinterConfig
+	filename    string
+	start       bool
+	amsMapping  []int
+	amsMapping2 []bambuTrayAddress
+	plan        *sendPlan
+}
+
+func (s *Server) prepareSend(w http.ResponseWriter, r *http.Request, j *Job, body sendBody) *readySend {
 	p := s.sends.printer(body.Printer)
 	if p == nil {
-		fail(w, 404, "printer_isnt_connected_add")
-		return
+		s.noPrinter(w, body.Printer, "printer_isnt_connected_add")
+		return nil
 	}
-	if p.Kind == "bambu-connect" {
+	caps := p.capabilities()
+	if caps.external {
 		fail(w, 409, "bambu_connect_opens_files")
-		return
+		return nil
 	}
 	start := body.Start == nil || *body.Start
+	maps.DeleteFunc(body.IFSSlots, func(_, slot int) bool { return slot == 0 })
+	if body.FlashforgeIFS != nil && *body.FlashforgeIFS || len(body.IFSSlots) > 0 || caps.ifs && body.BedLeveling != nil && *body.BedLeveling {
+		secret, err := p.secret()
+		if !caps.ifs || err != nil || !flashforgeAPI(p, secret) {
+			fail(w, 400, "flashforge_lan_credentials")
+			return nil
+		}
+		for tool, slot := range body.IFSSlots {
+			if tool < 0 || slot < 0 || slot > 4 {
+				fail(w, 400, "flashforge_ifs_slot")
+				return nil
+			}
+		}
+	}
 	filename := j.DownloadName()
 	if body.Filename != "" {
 		if strings.ContainsAny(body.Filename, "/\\") || len(body.Filename) > 240 || strings.IndexFunc(body.Filename, unicode.IsControl) >= 0 || !strings.HasSuffix(strings.ToLower(body.Filename), "."+j.Request.Output) || strings.HasPrefix(body.Filename, ".") {
 			fail(w, 400, "filename_must_basename_ending", j.Request.Output)
-			return
+			return nil
 		}
 		filename = body.Filename
 	}
 	if j.AwaitFinished(r.Context()) != StateDone || j.Request.Orient || j.Request.Output == "3mf" {
 		fail(w, 409, "wait_slicing_finish_before")
-		return
+		return nil
 	}
 	if refusal := j.curveRefusal(); refusal != "" {
 		writeJSON(w, 409, map[string]string{"error": refusal, "code": "could_not_curve"})
-		return
+		return nil
 	}
-	if want := map[bool]string{true: "gcode.3mf", false: "gcode"}[p.Kind == "bambu-lan"]; j.Request.Output != want && !(p.Kind == "bambu-lan" && j.Request.Output == "gcode" && !start) {
-		fail(w, 400, "needs_export_job_produced", connectionKinds[p.Kind], want, j.Request.Output)
-		return
+	if s.refuseOtherModel(w, j, p) {
+		return nil
 	}
-	var amsMapping []int
-	var amsMapping2 []bambuTrayAddress
-	if p.Kind == "bambu-lan" && start {
+	if j.Request.Output != caps.output && !(j.Request.Output == "gcode" && !start) {
+		fail(w, 400, "needs_export_job_produced", caps.label, caps.output, j.Request.Output)
+		return nil
+	}
+	ready := &readySend{printer: p, filename: filename, start: start}
+	if caps.ams && start {
 		sliced, err := readBambuJobMapping(j.OutputPath("gcode.3mf"))
 		if err != nil {
 			fail(w, 422, "couldnt_read_nozzle_assignment", err.Error())
-			return
+			return nil
 		}
 		status, ok := s.sends.hub.watched(r.Context(), p.Printer, 15*time.Second, func(st PrinterStatus) bool {
 			return st.Online && st.Trays != nil || !st.Online && st.State != "connecting"
 		})
 		if !ok || !status.Online || status.Trays == nil {
 			fail(w, 409, "topology_unknown", p.Name)
-			return
+			return nil
 		}
 		lib, err := s.libraryDocument()
 		if err != nil {
 			libraryFailure(w, 503, "library_unavailable", "Profiles could not be read.", "retry_storage", 0)
-			return
+			return nil
 		}
-		plan, err := sendPlanOf(lib, j.Request.Library, sliced, status.Trays)
-		if err != nil {
-			fail(w, 409, "slot_identity", err.Error())
-			return
-		}
+		plan := sendPlanOf(lib, j.Request.Library, sliced, p.Printer, status.Trays, body.Trays)
 		v0, v1, refused := plan.mapping(body.Override)
 		if refused != nil {
 			refusal := sendRefusal(*refused, p.Name)
 			writeJSON(w, 409, map[string]any{"error": refusal.Error, "code": refusal.Code, "step": refusal.Step, "plan": plan})
-			return
+			return nil
 		}
 		ids := make([]int, len(plan.Slots))
 		for i, row := range plan.Slots {
@@ -705,41 +719,60 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := checkSendTopology(sliced, j.submittedFilamentMap(), status, ids, p.Name); err != nil {
 			fail(w, 409, "topology_mismatch", err.Error())
-			return
+			return nil
 		}
-		amsMapping, amsMapping2 = v0, v1
+		ready.amsMapping, ready.amsMapping2, ready.plan = v0, v1, &plan
 	}
+	return ready
+}
+
+func (s *Server) startSend(w http.ResponseWriter, r *http.Request, j *Job, body sendBody, queued string) bool {
+	ready := s.prepareSend(w, r, j, body)
+	if ready == nil {
+		return false
+	}
+	p, filename, start, caps := ready.printer, ready.filename, ready.start, ready.printer.capabilities()
+	amsMapping, amsMapping2 := ready.amsMapping, ready.amsMapping2
 	client := s.clientIP(r)
 	if ok, retry := s.sends.allow(client); !ok {
 		w.Header().Set("Retry-After", fmt.Sprint(min(retry, 86400)))
 		fail(w, 429, "too_many_print_uploads")
-		return
+		return false
 	}
-	f, err := os.Open(j.OutputPath(j.Request.Output))
+	f, err := openStored(j.OutputPath(j.Request.Output))
+	if errors.Is(err, errPacked) {
+		fail(w, 500, "couldnt_read_exported_print")
+		return false
+	}
 	if err != nil {
 		fail(w, 404, "download_link_has_expired")
-		return
+		return false
 	}
-	st, err := f.Stat()
+	record, err := s.archivePrint(j, filename)
 	if err != nil {
-		f.Close()
-		fail(w, 500, "couldnt_read_exported_print")
-		return
+		log.Printf("print archive: job %s was sent without a copy: %v", j.ID, err)
 	}
 	project, version := s.workspace.versionOfJob(j.ID)
+	source := j.ID
+	if record != nil {
+		source = record.ID
+		if project == "" {
+			project, version = record.Project, record.Version
+		}
+	}
 	m := s.sends
 	m.mu.Lock()
 	if !m.holds(p) {
 		m.mu.Unlock()
 		f.Close()
 		fail(w, 409, "printers_connection_settings_were")
-		return
+		return false
 	}
 	if m.busy[p.Printer] {
 		m.mu.Unlock()
 		f.Close()
 		fail(w, 409, "busy_receiving_another_file", p.Name)
-		return
+		return false
 	}
 	j.mu.Lock()
 	if j.send != nil && j.send.active() {
@@ -747,16 +780,19 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		f.Close()
 		fail(w, 409, "print_job_already_being")
-		return
+		return false
 	}
 	card := p.Printer + "\x00" + filename
-	resend := m.cards[card] == j.ID
+	resend := m.cards[card] == source
 	delete(m.cards, card)
 	base, stopTimeout := context.WithTimeoutCause(context.Background(), sendTimeout, errors.New("Oops! That upload ran past 30 minutes and gave up."))
 	ctx, cancel := context.WithCancelCause(base)
 	t := &Transfer{ID: newSendID(), Job: j.ID, Printer: p.Printer, Name: p.Name, Kind: p.Kind, Start: start, Filename: filename, State: TransferUploading,
-		Total: st.Size(), Started: time.Now().UTC(), sent: &atomic.Int64{}, cancel: cancel}
-	t.Project, t.Version = project, version
+		Total: f.Size(), Started: time.Now().UTC(), sent: &atomic.Int64{}, cancel: cancel}
+	t.Project, t.Version, t.queued = project, version, queued
+	if record != nil {
+		t.Print = record.ID
+	}
 	j.send = t
 	view := *t
 	j.mu.Unlock()
@@ -764,15 +800,26 @@ func (s *Server) sendJob(w http.ResponseWriter, r *http.Request) {
 	m.live[p.Printer] = j
 	m.mu.Unlock()
 	m.history.record(view)
+	m.queue.sending(queued, view.ID)
 	m.hub.changed()
-	audit(map[string]any{"event": "send_accepted", "job_id": j.ID, "printer": p.Printer, "kind": p.Kind, "client": client, "start_print": start, "bytes": st.Size()})
-	options := bambuOptions{bedLeveling: body.BedLeveling == nil && p.Kind != "elegoolink" || body.BedLeveling != nil && *body.BedLeveling, flowCali: body.FlowCali, timelapse: body.Timelapse, vibrationCali: body.VibrationCali == nil || *body.VibrationCali, amsMapping: amsMapping, amsMapping2: amsMapping2}
+	audit(map[string]any{"event": "send_accepted", "job_id": j.ID, "printer": p.Printer, "kind": p.Kind, "client": client, "start_print": start, "bytes": f.Size()})
+	options := bambuOptions{bedLeveling: body.BedLeveling == nil && caps.bedLeveling || body.BedLeveling != nil && *body.BedLeveling, flowCali: body.FlowCali, timelapse: body.Timelapse, vibrationCali: body.VibrationCali == nil || *body.VibrationCali, amsMapping: amsMapping, amsMapping2: amsMapping2}
+	options.flashforgeIFS = body.FlashforgeIFS
+	options.ifsSlots = body.IFSSlots
 	for _, t := range amsMapping {
 		options.useAMS = options.useAMS || t >= 0
 	}
 	go s.runSend(ctx, stopTimeout, j, t, p, f, client, options, resend)
-	w.Header().Set("Location", "/api/jobs/"+j.ID+"/send")
+	w.Header().Set("Location", apiLink(w, r, "jobs", j.ID, "send"))
+	if wait := waitPreference(r); wait > 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		if done, _ := s.awaitTransfer(r.Context(), j, wait, func(t *Transfer) bool { return !t.active() }); done != nil && !done.active() {
+			writeJSON(w, 200, done)
+			return true
+		}
+	}
 	writeJSON(w, 202, &view)
+	return true
 }
 
 func audit(fields map[string]any) {
@@ -785,10 +832,13 @@ const sendTimeout = 30 * time.Minute
 const sendStall = 30 * time.Second
 
 type upload struct {
-	printer        *PrinterConfig
-	secret         string
-	filename       string
-	file           *os.File
+	printer  *PrinterConfig
+	secret   string
+	filename string
+	file     interface {
+		io.ReadSeeker
+		io.ReaderAt
+	}
 	size           int64
 	start          bool
 	progress       *atomic.Int64
@@ -806,13 +856,30 @@ func (u *upload) placed() string {
 	return "Uploaded " + u.filename + " to " + u.printer.Name
 }
 
+var errUnanswered = errors.New("the printer didn't answer after the upload")
+
+func (u *upload) unconfirmed() string {
+	u.outcome = "unconfirmed"
+	return u.placed() + ", though " + u.printer.Name + " hasn't said it started printing yet—check its screen before sending again."
+}
+
+func (u *upload) done() string {
+	text := "Uploaded " + u.filename + " to " + u.printer.Name
+	if u.start {
+		text += " and started printing"
+	}
+	return text + "."
+}
+
 type bambuOptions struct {
+	flashforgeIFS                                           *bool
+	ifsSlots                                                map[int]int
 	bedLeveling, flowCali, timelapse, vibrationCali, useAMS bool
 	amsMapping                                              []int
 	amsMapping2                                             []bambuTrayAddress
 }
 
-func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j *Job, t *Transfer, p *PrinterConfig, f *os.File, client string, options bambuOptions, resend bool) {
+func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j *Job, t *Transfer, p *PrinterConfig, f storedFile, client string, options bambuOptions, resend bool) {
 	defer f.Close()
 	m := s.sends
 	began := time.Now()
@@ -823,7 +890,7 @@ func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j 
 		starting: func() { j.mu.Lock(); t.to(TransferStarting); j.mu.Unlock(); m.hub.changed() },
 		stored: func() {
 			m.mu.Lock()
-			m.cards[p.Printer+"\x00"+t.Filename] = j.ID
+			m.cards[p.Printer+"\x00"+t.Filename] = cmp.Or(t.Print, j.ID)
 			m.mu.Unlock()
 		}, options: options, resend: resend}
 	var message string
@@ -835,19 +902,9 @@ func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j 
 		}
 	}
 	if err == nil {
-		switch p.Kind {
-		case "bambu-lan":
-			message, err = sendBambu(ctx, u)
-		case "duet":
-			message, err = sendDuet(ctx, u)
-		case "flashforge":
-			message, err = sendFlashforge(ctx, u)
-		case "creality":
-			message, err = sendCreality(ctx, u)
-		case "elegoolink":
-			message, err = sendElegoo(ctx, u)
-		default:
-			message, err = sendHTTP(ctx, u)
+		message, err = p.driver().send(ctx, u)
+		if errors.Is(err, errUnanswered) {
+			message, err = u.unconfirmed(), nil
 		}
 	}
 	cancelled := false
@@ -866,7 +923,7 @@ func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j 
 	switch {
 	case cancelled:
 		t.Outcome = "failed"
-		t.Error = map[bool]string{true: "Canceled after the file reached the printer—check the printer before starting it.", false: "Canceled before the file reached the printer."}[t.State == TransferStarting]
+		t.Error = map[bool]string{true: "Canceled after the file reached the printer—check the printer before starting it.", false: "Canceled before the file reached the printer."}[t.State == TransferStarting || t.sent.Load() >= t.Total]
 		t.to(TransferCancelled)
 	case err != nil:
 		t.Error = redact(err.Error(), u.secret)
@@ -891,8 +948,10 @@ func (s *Server) runSend(ctx context.Context, stopTimeout context.CancelFunc, j 
 	delete(m.live, p.Printer)
 	m.mu.Unlock()
 	m.history.record(view)
+	m.queue.settle(view.queued, view)
 	if current, ok := m.hub.current(p.Printer); ok {
 		m.history.confirmStarted(current)
+		m.history.recordEnd(current)
 	}
 	m.hub.changed()
 	audit(map[string]any{"event": "send_" + string(view.State), "job_id": j.ID, "printer": p.Printer, "kind": p.Kind, "client": client, "start_print": t.Start, "bytes": view.Sent, "on_card": u.onCard, "duration_ms": time.Since(began).Milliseconds(), "error": view.Error})

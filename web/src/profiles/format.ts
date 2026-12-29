@@ -1,10 +1,12 @@
 import type { ConfigValue } from '../api/types';
 import { normalizeConfigValue } from '../config-values';
 import { OPTIONS } from '../options';
+import { LOADS, loadsText } from '../plater/stressLoads';
 import { PRESET_META } from './model';
 
 export function display(key: string, value: ConfigValue | undefined): string {
   if (value === undefined) return '—';
+  if (key === LOADS) return loadsText(value);
   const def = OPTIONS[key];
   const v = normalizeConfigValue(key, value);
   const one = (x: unknown) => {

@@ -15,7 +15,7 @@
 #include "libslic3r/Point.hpp"
 #include "utils/ExtrusionLine.hpp"
 #include "../Polygon.hpp"
-#include "../PrintConfig.hpp"
+#include "../DynamicPrintConfig.hpp"
 
 namespace Slic3r::Arachne
 {
@@ -39,7 +39,18 @@ public:
 
     coord_t wall_maximum_resolution = meshfix_maximum_resolution();
     coord_t wall_maximum_deviation  = meshfix_maximum_deviation();
+
+    bool operator==(const WallToolPathsParams &other) const
+    {
+        return min_bead_width == other.min_bead_width && min_feature_size == other.min_feature_size && min_length_factor == other.min_length_factor &&
+               wall_transition_length == other.wall_transition_length && wall_transition_angle == other.wall_transition_angle &&
+               wall_transition_filter_deviation == other.wall_transition_filter_deviation && wall_distribution_count == other.wall_distribution_count &&
+               is_top_or_bottom_layer == other.is_top_or_bottom_layer && wall_maximum_resolution == other.wall_maximum_resolution &&
+               wall_maximum_deviation == other.wall_maximum_deviation;
+    }
 };
+
+struct OutlineDiagram;
 
 WallToolPathsParams make_paths_params(const int layer_id, const PrintObjectConfig &print_object_config, const PrintConfig &print_config);
 
@@ -47,8 +58,13 @@ class WallToolPaths
 {
 public:
     WallToolPaths(const Polygons& outline, coord_t bead_width_0, coord_t bead_width_x, size_t inset_count, coord_t wall_0_inset, coordf_t layer_height, const WallToolPathsParams &params);
+    WallToolPaths(WallToolPaths &same_outline, size_t inset_count);
 
     const std::vector<VariableWidthLines> &generate();
+
+    void share_diagram() { m_shares_diagram = true; }
+
+    static void forget_repeated();
 
     const std::vector<VariableWidthLines> &getToolPaths();
 
@@ -70,6 +86,11 @@ protected:
     static void simplifyToolPaths(std::vector<VariableWidthLines>& toolpaths, const WallToolPathsParams& params);
 
 private:
+    struct Repeated;
+
+    std::shared_ptr<const OutlineDiagram> make_diagram() const;
+    void trace_walls();
+
     const Polygons& outline;
     coord_t bead_width_0;
     coord_t bead_width_x;
@@ -85,6 +106,8 @@ private:
     std::vector<VariableWidthLines> toolpaths;
     Polygons inner_contour;
     const WallToolPathsParams m_params;
+    bool m_shares_diagram{ false };
+    std::shared_ptr<const OutlineDiagram> m_diagram;
 };
 
 }

@@ -256,14 +256,6 @@ func slotLayout(feed resolve.Feed, want []int) ([]resolve.Unit, []string, bool) 
 	return units, trays, len(units) <= feed.MaxUnits
 }
 
-func slotTrays(slots []map[string]json.RawMessage) []string {
-	out := make([]string, len(slots))
-	for i, s := range slots {
-		out[i] = stringValue(s["tray"])
-	}
-	return out
-}
-
 func oneBased(want []int) []int {
 	out := make([]int, len(want))
 	for i, e := range want {
@@ -272,14 +264,7 @@ func oneBased(want []int) []int {
 	return out
 }
 
-func projectNozzleVotes(raw []byte) (map[string][]map[int]int, error) {
-	if raw == nil {
-		return nil, nil
-	}
-	w, err := decodeWorkspace(raw)
-	if err != nil {
-		return nil, fmt.Errorf("workspace.json: %w", err)
-	}
+func projectNozzleVotes(w *workspaceData) map[string][]map[int]int {
 	type projectDoc struct {
 		Printer        string `json:"printer"`
 		ProjectPresets struct {
@@ -326,5 +311,5 @@ func projectNozzleVotes(raw []byte) (map[string][]map[int]int, error) {
 		}
 		out[doc.Printer] = append(out[doc.Printer], vote)
 	}
-	return out, nil
+	return out
 }

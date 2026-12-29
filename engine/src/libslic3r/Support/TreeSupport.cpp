@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <list>
 #include <cstdlib>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <math.h>
 
 #include "libslic3r/WaveOverhangs/WaveOverhangs.hpp"
+#include "libslic3r/SVG.hpp"
 #include "libslic3r/Nonplanar/Multiplanar.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
@@ -33,10 +35,12 @@
 #include "Fill/FillBase.hpp"
 #include "I18N.hpp"
 #include "Layer.hpp"
+#include "LayerGaps.hpp"
 #include "MinimumSpanningTree.hpp"
 #include "Print.hpp"
 #include "ShortestPath.hpp"
 #include "SupportCommon.hpp"
+#include "SupportStrips.hpp"
 #include "TreeSupportCommon.hpp"
 #include "TreeSupport.hpp"
 #include "TreeSupport3D.hpp"
@@ -671,6 +675,83 @@ bool TreeSupport::belt_polygon_landed(const ExPolygon &poly, double print_z) con
     return print_z <= min_floor;
 }
 
+static bool has_floating_region(const PrintObject &object, coord_t line_width)
+{
+    std::vector<std::vector<int>> rested_on(object.layer_count());
+    tbb::parallel_for(tbb::blocked_range<size_t>(1, std::max<size_t>(1, rested_on.size()), 1), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t layer_nr = range.begin(); layer_nr < range.end(); ++layer_nr) {
+            const Layer *layer = object.get_layer(int(layer_nr)), *lower = layer_rested_on(*layer);
+            const auto   first_below = [lower](const ExPolygons &pieces) {
+                const BoundingBox box = get_extents(pieces);
+                for (size_t j = 0; j < lower->lslices.size(); ++j)
+                    if (box.overlap(lower->lslices_bboxes[j]) && overlaps(pieces, lower->lslices[j]))
+                        return int(j);
+                return -1;
+            };
+            for (const ExPolygon &island : layer->lslices) {
+                const int found = first_below({ island });
+                rested_on[layer_nr].emplace_back(found >= 0 ? found : first_below(offset_ex(island, 0.1 * line_width)));
+            }
+        }
+    });
+    std::vector<double> below, below_gap;
+    for (size_t layer_nr = 0; layer_nr < object.layer_count(); ++layer_nr) {
+        const Layer *layer = object.get_layer(int(layer_nr));
+        std::vector<double> starts(layer->lslices.size(), -1.);
+        if (layer_nr > 0) {
+            const Layer *lower = layer_rested_on(*layer);
+            if (lower != layer->lower_layer)
+                below = std::move(below_gap);
+            for (size_t i = 0; i < layer->lslices.size(); ++i) {
+                if (const int j = rested_on[layer_nr][i]; j >= 0 && below[j] < 0.)
+                    continue;
+                const ExPolygon &island = layer->lslices[i];
+                const auto start_of = [&](const ExPolygons &pieces) {
+                    double start = layer->print_z - layer->height;
+                    const BoundingBox box = get_extents(pieces);
+                    for (size_t j = 0; j < lower->lslices.size() && start >= 0.; ++j)
+                        if (box.overlap(lower->lslices_bboxes[j]) && overlaps(pieces, lower->lslices[j]))
+                            start = std::min(start, below[j]);
+                    return start;
+                };
+                starts[i] = start_of({ island });
+                if (starts[i] >= 0.)
+                    starts[i] = start_of(offset_ex(island, 0.1 * line_width));
+                if (starts[i] < 0.)
+                    continue;
+                const double wide = area(opening_ex({ island }, 0.5 * line_width)) * SCALING_FACTOR * SCALING_FACTOR;
+                const double tall = layer->print_z - starts[i];
+                if ((wide >= 2. && tall > 1.5 * layer->height) || (wide >= 0.25 && tall >= 2.))
+                    return true;
+            }
+        }
+        below_gap = std::exchange(below, std::move(starts));
+    }
+    return false;
+}
+
+static double cantilever_length(const ExPolygons &overhang, const Polygons &anchor)
+{
+    Points anchors;
+    for (const Polygon &poly : anchor)
+        append(anchors, poly.equally_spaced_points(scale_(0.5)));
+    double longest = 0.;
+    for (const ExPolygon &piece : overhang)
+        for (const Point &point : piece.contour.points) {
+            const auto nearest = std::min_element(anchors.begin(), anchors.end(), [&point](const Point &a, const Point &b) {
+                return (a - point).cast<double>().squaredNorm() < (b - point).cast<double>().squaredNorm(); });
+            if (nearest == anchors.end())
+                break;
+            const Vec2d  toward   = (*nearest - point).cast<double>();
+            const double distance = toward.norm();
+            if (distance > longest && std::none_of(anchors.begin(), anchors.end(), [&](const Point &a) {
+                    const Vec2d other = (a - point).cast<double>();
+                    return other.dot(toward) < -0.5 * other.norm() * distance; }))
+                longest = distance;
+        }
+    return longest;
+}
+
 #define SUPPORT_SURFACES_OFFSET_PARAMETERS jtSquare, 0.
 void TreeSupport::detect_overhangs(bool check_support_necessity )
 {
@@ -755,9 +836,8 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                 return false;
             return overlaps(overhangs, dilate1);
         }
-        bool push_back_if_intersects(const ExPolygon& region, int layer_nr, coordf_t offset) {
+        bool push_back_if_intersects(const ExPolygon& region, int layer_nr, coordf_t offset, std::optional<ExPolygons> &dilated) {
             bool is_intersect = false;
-            ExPolygons dilate1;
             BoundingBox bbox;
             do {
                 if (layer_nr < 1) break;
@@ -766,12 +846,13 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                 const ExPolygons &overhangs = it->second;
 
                 this->offset = offset;
-                dilate1 = offset_ex(region, offset);
-                if (dilate1.empty()) break;
-                bbox = get_extents(dilate1);
+                if (!dilated)
+                    dilated = offset_ex(region, offset);
+                if (dilated->empty()) break;
+                bbox = get_extents(*dilated);
                 if (!merged_bbox.overlap(bbox))
                     break;
-                is_intersect = overlaps(overhangs, dilate1);
+                is_intersect = overlaps(overhangs, *dilated);
             } while (0);
             if (is_intersect) {
                 auto it = layer_overhangs.find(layer_nr);
@@ -779,7 +860,7 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                     layer_overhangs.emplace(layer_nr, ExPolygons{region});
                 else
                     layer_overhangs[layer_nr].emplace_back(region);
-                merged_poly = union_ex(merged_poly, dilate1);
+                merged_poly = union_ex(merged_poly, *dilated);
                 min_layer = std::min(min_layer, layer_nr);
                 max_layer = std::max(max_layer, layer_nr);
                 merged_bbox.merge(bbox);
@@ -791,9 +872,10 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
 
     auto find_and_insert_cluster = [](auto &regionClusters, const ExPolygon &region, int layer_nr, coordf_t offset) {
         OverhangCluster *cluster = nullptr;
+        std::optional<ExPolygons> dilated;
         for (int i = 0; i < regionClusters.size(); i++) {
             auto cluster_i = &regionClusters[i];
-            if (cluster_i->push_back_if_intersects(region, layer_nr, offset)) {
+            if (cluster_i->push_back_if_intersects(region, layer_nr, offset, dilated)) {
                 cluster = cluster_i;
                 break;
             }
@@ -808,6 +890,12 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
 
     max_cantilever_dist = 0;
     m_highest_overhang_layer = 0;
+    std::mutex cantilever_mutex;
+    bool       waves = false;
+    for (size_t ri = 0; ri < m_object->num_printing_regions(); ++ri)
+        waves = waves || WaveOverhangs::enabled(m_object->printing_region(ri).config(), *m_object);
+    if (check_support_necessity && !belt_ovh_active && !has_tilt)
+        has_sharp_tails = has_floating_region(*m_object, extrusion_width_scaled);
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, m_object->layer_count()),
         [&](const tbb::blocked_range<size_t>& range) {
@@ -847,11 +935,11 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                     continue;
                 }
 
-                Layer* lower_layer = layer->lower_layer;
+                const Layer* lower_layer = layer_rested_on(*layer);
                 coordf_t lower_layer_offset = layer_nr < enforce_support_layers ? -0.15 * extrusion_width : (float)lower_layer->height / tan(threshold_rad);
                 coordf_t support_offset_scaled = scale_(lower_layer_offset);
                 ExPolygons& curr_polys = layer->lslices_extrudable;
-                ExPolygons& lower_polys = lower_layer->lslices_extrudable;
+                const ExPolygons& lower_polys = lower_layer->lslices_extrudable;
 
                 ExPolygons shifted_lower;
                 if (belt_ovh_active || has_tilt) {
@@ -886,6 +974,21 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                 overhangs_all_layers[layer_nr] = diff_ex(curr_polys, lower_layer_offseted);
 
                 double duration{ std::chrono::duration_cast<second_>(clock_::now() - t0).count() };
+                if (check_support_necessity && !belt_ovh_active && !has_tilt) {
+                    if (duration > 30)
+                        continue;
+                    const ExPolygons held = offset_ex(lower_layer_offseted, scale_(std::max(extrusion_width - lower_layer_offset, 0.) + 0.1));
+                    for (const ExPolygon &poly : overhangs_all_layers[layer_nr]) {
+                        const ExPolygons bare = waves ? diff_ex(poly, layer->wave_overhang_covered_polygons) : ExPolygons{ poly };
+                        const double reach = cantilever_length(opening_ex(bare, 0.5 * extrusion_width_scaled), to_polygons(intersection_ex(poly, held)));
+                        if (reach > scale_(3)) {
+                            std::lock_guard<std::mutex> lock(cantilever_mutex);
+                            max_cantilever_dist = std::max(max_cantilever_dist, reach);
+                            has_cantilever      = true;
+                        }
+                    }
+                    continue;
+                }
                 if (duration > 30 || overhangs_all_layers[layer_nr].size() > 100) {
                     BOOST_LOG_TRIVIAL(info) << "detect_overhangs takes more than 30 secs, skip cantilever and sharp tails detection: layer_nr=" << layer_nr << " duration=" << duration;
                     config_detect_sharp_tails = false;
@@ -914,6 +1017,8 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                 }
 
 
+                if (overhangs_all_layers[layer_nr].empty())
+                    continue;
                 lower_layer_offseted = offset_ex(lower_layer_offseted, scale_(std::max(extrusion_width - lower_layer_offset, 0.) + 0.1));
                 for (ExPolygon& poly : overhangs_all_layers[layer_nr]) {
                     auto cluster_boundary_ex = intersection_ex(poly, lower_layer_offseted);
@@ -954,6 +1059,8 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                 continue;
 
             const ExPolygons& lower_layer_sharptails = lower_layer->sharp_tails;
+            if (lower_layer_sharptails.empty())
+                continue;
             const auto& lower_layer_sharptails_height = lower_layer->sharp_tails_height;
             for (ExPolygon& expoly : layer->lslices_extrudable) {
                 bool  is_sharp_tail = false;
@@ -1030,6 +1137,13 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
             polygons_append(blockers[i], std::move(grounded[i]));
     }
 
+    if (m_object_config->support_skip_small_gaps.value && is_auto(stype)) {
+        std::vector<Polygons> roofs = self_supporting_hole_roofs(*m_object);
+        blockers.resize(std::max(blockers.size(), roofs.size()));
+        for (size_t i = 0; i < roofs.size(); ++i)
+            polygons_append(blockers[i], std::move(roofs[i]));
+    }
+
     if (is_auto(stype) && config_remove_small_overhangs) {
         for (auto& cluster : overhangClusters) {
             cluster.is_sharp_tail = false;
@@ -1084,7 +1198,7 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
         ExPolygons sharp_tail_overhangs;
         if (lower_layer == nullptr)
             sharp_tail_overhangs = layer->sharp_tails;
-        else {
+        else if (!layer->sharp_tails.empty()) {
             ExPolygons lower_layer_expanded = offset_ex(lower_layer->lslices_extrudable, SCALED_RESOLUTION);
             for (size_t i = 0; i < layer->sharp_tails_height.size();i++) {
                 ExPolygons areas = diff_clipped({ layer->sharp_tails[i]}, lower_layer_expanded);
@@ -1130,6 +1244,12 @@ void TreeSupport::detect_overhangs(bool check_support_necessity )
                 layer->cantilevers  = diff_ex(layer->cantilevers,  layer->wave_overhang_covered_polygons);
             }
         }
+
+        if (const double span = support_span(config); span > 0.)
+            if (const Polygons gaps = gaps_between_strips(*layer, span); !gaps.empty()) {
+                layer->loverhangs = diff_ex(layer->loverhangs, gaps);
+                has_strips = true;
+            }
 
 		int nDetected = layer->loverhangs.size();
         if (layer_nr < enforcers.size() && lower_layer) {
@@ -1555,6 +1675,8 @@ void TreeSupport::generate_toolpaths()
                         fill_params.density = interface_density;
                         filler_Roof1stLayer->spacing = interface_flow.spacing();
                         filler_Roof1stLayer->angle = m_support_params.support_interface_angle(area_group.interface_id);
+                        if (m_support_params.cross_part_lines)
+                            filler_Roof1stLayer->angle = angle_across_part_lines(*m_object, ts_layer->print_z, poly, filler_Roof1stLayer->angle);
                         fill_params.dont_sort = true;
                         filler_Roof1stLayer->fixed_angle = (m_object_config->support_interface_pattern == smipRectilinearInterlaced ||
                                                             m_object_config->support_interface_pattern == smipRectilinear);
@@ -1585,6 +1707,8 @@ void TreeSupport::generate_toolpaths()
                             filler_interface.get(), fill_params, interface_role, interface_base_flow);
                     } else if (area_group.type == SupportLayer::RoofType) {
                         bool interface_as_base = area_group.interface_as_base;
+                        if (m_support_params.cross_part_lines)
+                            filler_interface->angle = angle_across_part_lines(*m_object, ts_layer->print_z, poly, filler_interface->angle);
                         fill_params.density       = interface_density;
                         filler_interface->spacing = interface_flow.spacing();
 
@@ -1850,23 +1974,22 @@ Polygons TreeSupport::get_collision_polys(coordf_t radius, size_t layer_nr)
     return Polygons();
 }
 
-ExPolygons avoid_object_remove_extra_small_parts(const ExPolygon &expoly, const ExPolygons& avoid_region) {
-    ExPolygons expolys_out;
-    if(expoly.empty()) return expolys_out;
-    auto clipped_avoid_region=ClipperUtils::clip_clipper_polygons_with_subject_bbox(avoid_region, get_extents(expoly));
-    auto  expolys_avoid = diff_ex(expoly, clipped_avoid_region);
-    int   idx_max_area  = -1;
-    float max_area      = 0;
-    for (int i = 0; i < expolys_avoid.size(); ++i) {
-        auto a = expolys_avoid[i].area();
-        if (a > max_area) {
-            max_area     = a;
-            idx_max_area = i;
-        }
+static ExPolygons clip_branch(const ExPolygon &branch, const Point &center, const ExPolygons &avoid_region)
+{
+    auto clipped = ClipperUtils::clip_clipper_polygons_with_subject_bbox(avoid_region, get_extents(branch));
+    ExPolygons pieces = diff_ex(branch, clipped);
+    if (pieces.size() > 1) {
+        auto distance = [&](const ExPolygon &piece) {
+            return piece.contains(center) ? 0. : (center.projection_onto(piece.contour) - center).cast<double>().squaredNorm();
+        };
+        auto nearest = std::min_element(pieces.begin(), pieces.end(), [&](const ExPolygon &a, const ExPolygon &b) {
+            return distance(a) < distance(b);
+        });
+        if (nearest != pieces.begin())
+            pieces.front() = std::move(*nearest);
+        pieces.resize(1);
     }
-    if (idx_max_area >= 0) expolys_out.emplace_back(std::move(expolys_avoid[idx_max_area]));
-
-    return expolys_out;
+    return pieces;
 }
 
 Polygons TreeSupport::get_trim_support_regions(
@@ -2140,6 +2263,8 @@ void TreeSupport::draw_circles()
                         if (node.type == ePolygon) append(area_poly, area);
                     }
                     else {
+                        if (!node.to_buildplate && is_inside_ex(m_ts_data->m_layer_outlines[obj_layer_nr], node.position))
+                            continue;
                         Polygon circle(branch_circle);
                         double  scale = node.radius / branch_radius;
                         double moveX = node.movement.x() / (scale * branch_radius_scaled);
@@ -2167,7 +2292,7 @@ void TreeSupport::draw_circles()
                             if(!tmp.empty())
                                 circle = tmp[0];
                         }
-                        area = avoid_object_remove_extra_small_parts(ExPolygon(circle), get_collision(node.is_sharp_tail && node.distance_to_top <= 0));
+                        area = clip_branch(ExPolygon(circle), node.position, get_collision(node.is_sharp_tail && node.distance_to_top <= 0));
 
                         if (!area.empty()) has_circle_node = true;
 
@@ -2968,28 +3093,11 @@ void TreeSupport::drop_nodes()
                     return;
                 }
 
-                if (group_index > 0 && is_inside_ex(get_collision(0, obj_layer_nr), node.position))
-                {
-                    std::scoped_lock lock(m_ts_data->m_mutex);
-                    const coordf_t branch_radius_node = get_radius(p_node);
-                    Point to_outside = projection_onto(get_collision(0, obj_layer_nr), node.position);
-                    double dist2_to_outside = vsize2_with_unscale(node.position - to_outside);
-                    if (dist2_to_outside >= branch_radius_node * branch_radius_node)
-                    {
-                        if (support_on_buildplate_only)
-                        {
-                            pass2_out.unsupported_leaf = true;
-                        }
-                        else {
-                            pass2_out.invalidate = true;
-                        }
-                        return;
-                    }
-                    if (p_node->parent && intersection_ln({p_node->position, p_node->parent->position}, layer_contours).empty()==false)
-                    {
-                        pass2_out.invalidate = true;
-                        return;
-                    }
+                if (group_index > 0 && (is_inside_ex(m_ts_data->m_layer_outlines[obj_layer_nr], node.position) ||
+                    (node.parent && is_line_cut_by_contour(node.position, node.parent->position)))) {
+                    pass2_out.unsupported_leaf = support_on_buildplate_only;
+                    pass2_out.invalidate = !support_on_buildplate_only;
+                    return;
                 }
                 Point next_layer_vertex = node.position;
                 Point move_to_neighbor_center;
@@ -3497,6 +3605,11 @@ void TreeSupport::generate_contact_points()
                     overhangs_regular = ExPolygons{overhang_part};
                 }
 
+                if (overhang_type != OverhangType::Enforced) {
+                    ExPolygons clear = diff_clipped(overhangs_regular, relevant_forbidden);
+                    if (!clear.empty())
+                        overhangs_regular = std::move(clear);
+                }
                 for (auto &overhang : overhangs_regular) {
                     bool add_interface = area(overhang) > minimum_roof_area && !is_sharp_tail;
                     BoundingBox overhang_bounds = get_extents(overhang);

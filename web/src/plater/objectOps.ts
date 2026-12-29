@@ -5,6 +5,7 @@ import { undoable } from '../state/history';
 import { centred, instanceBox, instanceMatrix, loadMesh, request, volumeBox, volumeWorld } from './geometry';
 import objectKeys from '../object_options.json';
 import { pickFiles } from '../file-picker';
+import { carryPaint } from './paint';
 
 const replace = (name: string, objects: PlateObject[], selected?: { object: number; instance: number }) =>
   undoable(name, () => setState({ objects, ...(selected ? { selected } : {}) }));
@@ -70,7 +71,7 @@ export async function partsToObjects(id: number) {
   replace('Set as individual objects', s.objects.flatMap((x) => (x.id === id ? [rest, ...objects] : [x])));
 }
 
-function stl(g: THREE.BufferGeometry): Blob {
+export function stl(g: THREE.BufferGeometry): Blob {
   const p = g.attributes.position.array as Float32Array, idx = g.index?.array;
   const n = idx ? idx.length / 3 : p.length / 9;
   const buf = new ArrayBuffer(84 + 50 * n), dv = new DataView(buf);
@@ -83,13 +84,23 @@ function stl(g: THREE.BufferGeometry): Blob {
   return new Blob([buf]);
 }
 
+function shift(from: THREE.BufferGeometry, to: THREE.BufferGeometry): THREE.Matrix4 {
+  const centre = (g: THREE.BufferGeometry) => new THREE.Vector3(...(g.userData.sourceCentre as [number, number, number] ?? [0, 0, 0]));
+  const drawn = centre(to).sub(centre(from)), a = from.attributes.position, b = to.attributes.position;
+  const key = (x: number, y: number, z: number) => [x, y, z].map((v) => Math.round(v * 50)).join();
+  const corners = new Set(Array.from({ length: a.count }, (_, i) => key(a.getX(i), a.getY(i), a.getZ(i))));
+  const shared = (d: THREE.Vector3) => { let n = 0; for (let i = 0; i < b.count; i++) if (corners.has(key(b.getX(i) + d.x, b.getY(i) + d.y, b.getZ(i) + d.z))) n++; return n; };
+  const middle = new THREE.Vector3(), d = shared(drawn) >= shared(middle) ? drawn : middle;
+  return new THREE.Matrix4().makeTranslation(d.x, d.y, d.z);
+}
+
 export function replaceFile(id: number) {
   pickFiles('.stl,.STL,.obj,.OBJ', async (files) => {
     const file = files[0];
     try {
       const geometry = await loadMesh(file, undefined, true);
       const s = getState();
-      replace('Replace with 3D file', s.objects.map((x) => (x.id === id ? { ...x, geometry, source: file, simplification: geometry.userData.simplification, paint: undefined, layerProfile: undefined } : x)));
+      replace('Replace with 3D file', s.objects.map((x) => (x.id === id ? { ...x, geometry, source: file, simplification: geometry.userData.simplification, paint: carryPaint(x, geometry, shift(x.geometry, geometry)), layerProfile: undefined } : x)));
     } catch (e) {
       toast('objectops_failed', { detail: e instanceof Error ? e.message : String(e) });
     }

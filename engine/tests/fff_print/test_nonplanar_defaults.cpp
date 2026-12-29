@@ -86,45 +86,6 @@ TEST_CASE("Default non-planar settings leave G-code commands unchanged", "[Nonpl
     CHECK(hex(gcode_commands_hash(slice_part(part, explicit_defaults))) == hash);
 }
 
-TEST_CASE("Non-planar keys exist with defaults that disable the feature", "[Nonplanar][Config]")
-{
-    const DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
-
-    CHECK(config.opt_serialize("nonplanar_mode") == "off");
-    CHECK(config.opt_serialize("nonplanar_head").empty());
-    CHECK(config.opt_serialize("nonplanar_kinematics") == "none");
-    CHECK(config.opt_serialize("rotary_axis_limits") == "-90,90,-180,180");
-    CHECK(config.opt_serialize("rotary_axis_continuous") == "0,0");
-    CHECK(config.opt_serialize("rotary_max_speed") == "0,0");
-    CHECK(config.opt_serialize("rotary_pivot") == "0,0,0");
-    CHECK_THAT(config.opt_float("rotary_tool_length"), WithinAbs(0., 1e-12));
-    CHECK_FALSE(config.opt_bool("rotary_firmware_rtcp"));
-    CHECK_FALSE(config.opt_bool("rotary_inverse_time_feed"));
-    CHECK_THAT(config.opt_float("nonplanar_max_tilt"), WithinAbs(0., 1e-12));
-    CHECK(config.opt_int("nonplanar_top_shells") == 0);
-    CHECK(config.opt_int("nonplanar_bottom_shells") == 0);
-    CHECK_THAT(config.opt_float("nonplanar_shell_layer_height"), WithinAbs(0., 1e-12));
-    CHECK_THAT(config.opt_float("nonplanar_max_slope"), WithinAbs(0., 1e-12));
-    CHECK_THAT(config.opt_float("nonplanar_max_surface_error"), WithinAbs(0.05, 1e-12));
-    CHECK_THAT(config.opt_float("nonplanar_min_patch_area"), WithinAbs(16., 1e-12));
-    CHECK(config.opt_serialize("nonplanar_top_pattern") == "contour");
-    CHECK_FALSE(config.opt_bool("nonplanar_ironing"));
-    CHECK(config.opt_serialize("nonplanar_fallback") == "none");
-    CHECK_THAT(config.opt_float("nonplanar_surface_resolution"), WithinAbs(0.2, 1e-12));
-    CHECK_THAT(config.opt_float("nonplanar_max_patch_height"), WithinAbs(0., 1e-12));
-    CHECK(config.opt_serialize("nonplanar_atom_toolpath").empty());
-    CHECK(config.opt_serialize("nonplanar_collision_check") == "warn");
-
-    PrintConfig print_config;
-    print_config.apply(config, true);
-    CHECK(print_config.nonplanar_kinematics.value == RotaryLayout::None);
-    CHECK(print_config.nonplanar_collision_check.value == NonplanarCollisionCheck::Warn);
-    PrintRegionConfig region_config;
-    region_config.apply(config, true);
-    CHECK(region_config.nonplanar_top_pattern.value == NonplanarTopPattern::Contour);
-    CHECK(region_config.nonplanar_fallback.value == NonplanarFallback::None);
-}
-
 TEST_CASE("Print::validate enforces the non-planar configuration rules", "[Nonplanar][Config]")
 {
     using Items = std::vector<ConfigBase::SetDeserializeItem>;

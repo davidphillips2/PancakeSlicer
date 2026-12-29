@@ -108,6 +108,7 @@ public:
     const Point& last_point() const override { return this->points.back(); }
     const Point& leftmost_point() const;
     Lines lines() const override;
+    double length() const;
 
     void clear() { MultiPoint::clear(); this->fitting_result.clear(); }
     void reverse();
@@ -285,6 +286,7 @@ public:
     }
 
     virtual Lines3 lines() const;
+    double length() const;
 
     Polyline to_polyline() const;
 

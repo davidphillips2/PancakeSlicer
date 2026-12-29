@@ -9,6 +9,8 @@ interface ReadContext<T> { path: string; value: T | null; error: string | null; 
 type ReadEvent<T> = { type: 'READ' } | { type: 'RETRY' } | { type: 'LOADED'; request: number; value: T } | { type: 'FAILED'; request: number; error: string };
 export type CatalogRead<T> = Machine<ReadState, ReadEvent<T>, ReadContext<T>>;
 
+let loads = 0;
+export const catalogLoads = () => loads;
 const mine = (c: { request: number }, e: { request: number }) => e.request === c.request;
 const late = {} as const;
 function createRead<T>(path: string, decode: (body: unknown) => T): CatalogRead<T> {
@@ -16,7 +18,9 @@ function createRead<T>(path: string, decode: (body: unknown) => T): CatalogRead<
     try {
       const r = await fetch(path, { cache: 'no-cache' });
       if (!r.ok) throw await responseError(r);
-      m.send({ type: 'LOADED', request, value: decode(await r.json()) });
+      const value = decode(await r.json());
+      loads++;
+      m.send({ type: 'LOADED', request, value });
     } catch (e) { m.send({ type: 'FAILED', request, error: e instanceof Error ? e.message : String(e) }); }
   };
   const begin = { target: 'loading', action: (c: ReadContext<T>) => ({ request: c.request + 1, error: null }) } as const;

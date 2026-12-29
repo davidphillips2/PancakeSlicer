@@ -1,15 +1,12 @@
-:where(.orca-parity) .issues { position: relative; display: inline-flex; }
-:where(.orca-parity) .issues-chip { display: inline-flex; align-items: center; gap: var(--s-2); height: var(--h-control); padding: 0 var(--s-2); border: 0;
-  background: none; color: var(--ink); font: var(--t-small); cursor: pointer; white-space: normal; }
-:where(.orca-parity) .issues-chip:hover, :where(.orca-parity) .issues-chip[aria-expanded='true'] { text-decoration: underline; }
-:where(.orca-parity) .issues-pop { position: fixed; z-index: 60; min-width: 380px; padding: var(--s-2) 0; background: var(--bg); color: var(--ink);
-  border: 1px solid var(--line-strong); border-radius: var(--r-section); box-shadow: var(--shadow-pop); }
-:where(.orca-parity) .issue-row { display: flex; align-items: center; gap: var(--s-3); padding: var(--s-1) var(--s-2) var(--s-1) var(--s-4); }
-:where(.orca-parity) .issue-row:hover, :where(.orca-parity) .issue-row:focus-within { background: var(--sunken); }
-:where(.orca-parity) .issue-what { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; border: 0; background: none; padding: var(--s-2) 0; color: inherit; cursor: pointer; text-align: left; }
-:where(.orca-parity) .issue-title { font: var(--t-body); font-weight: 600; }
-:where(.orca-parity) .issue-name { font: var(--t-small); color: var(--ink-2); max-width: 200px; overflow: hidden; overflow-wrap: anywhere; white-space: normal; }
-:where(.orca-parity) .issue-cost { font: var(--t-small); color: var(--ink-2); white-space: normal; }
-:where(.orca-parity) .issue-fix { white-space: normal; border: 1px solid var(--line-strong); }
-:where(.orca-parity) .issue-dismiss { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; background: none; color: var(--ink-3); border-radius: var(--r-1); cursor: pointer; }
-:where(.orca-parity) .issue-dismiss:hover { color: var(--ink); background: var(--bg); }
+:where(.orca-parity) .op-bar { position: relative; flex: none; display: flex; }
+:where(.orca-parity) .issues-chip { position: absolute; right: 44px; top: 50%; transform: translateY(-50%); margin: 0; color: var(--status-warn); font: var(--t-small); white-space: nowrap; }
+:where(.orca-parity) .objects-panel:not([data-open]) .op-head { width: auto; }
+:where(.orca-parity) .objects-panel:not([data-open]) .issues-chip { position: static; transform: none; align-self: center; margin-right: var(--s-4); }
+:where(.orca-parity) .orca-menu.issues-pop { width: min(380px, calc(100vw - 24px)); }
+:where(.orca-parity) .issues-pop ul { margin: 0; padding: 0; list-style: none; }
+:where(.orca-parity) .issue-row { display: flex; align-items: center; gap: var(--s-2); padding: var(--s-1) var(--s-1) var(--s-1) var(--s-3); border-radius: var(--r-1); }
+:where(.orca-parity) .issue-row:hover { background: var(--hover); }
+:where(.orca-parity) .issue-what { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; padding: var(--s-1) 0; border: 0; background: none; color: var(--ink); font: var(--t-body); text-align: left; cursor: pointer; }
+:where(.orca-parity) .issue-name { max-width: 100%; overflow: hidden; color: var(--ink-3); font: var(--t-small); text-overflow: ellipsis; white-space: nowrap; }
+:where(.orca-parity) .issue-fix { flex: none; white-space: nowrap; }
+:where(.orca-parity) .issue-dismiss { flex: none; display: grid; place-items: center; width: 28px; height: 28px; min-width: 0; min-height: 0; padding: 0; color: var(--ink-3); }

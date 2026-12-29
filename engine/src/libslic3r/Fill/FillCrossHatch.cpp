@@ -46,37 +46,29 @@ static Polylines generate_transform_pattern(double inprogress, int direction, co
         height = inwidth;
     }
 
-    Polylines odd_polylines;
     Polyline  odd_poly;
     int       num_of_cycle = width / grid_size + 2;
-    odd_poly.points.reserve(num_of_cycle * one_cycle.size());
+    odd_poly.points.reserve(size_t(num_of_cycle) * one_cycle.size());
 
-    Point translate = Point(0, 0);
-    for (size_t i = 0; i < num_of_cycle; i++) {
-        Polyline odd_points;
-        odd_points = Polyline(one_cycle);
-        odd_points.translate(Point(i * grid_size, 0.0));
-        odd_poly.points.insert(odd_poly.points.end(), odd_points.begin(), odd_points.end());
+    for (size_t i = 0; i < size_t(num_of_cycle); i++) {
+        const Point shift(i * grid_size, 0.0);
+        for (const Point &pt : one_cycle.points)
+            odd_poly.points.emplace_back(pt + shift);
     }
 
     int num_of_lines = height / grid_size + 2;
-    odd_polylines.reserve(num_of_lines * odd_poly.size());
-    for (size_t i = 0; i < num_of_lines; i++) {
+    out_polylines.reserve(size_t(num_of_lines) * 2);
+    for (size_t i = 0; i < size_t(num_of_lines); i++) {
         Polyline poly = odd_poly;
         poly.translate(Point(0.0, grid_size * i));
-        odd_polylines.push_back(poly);
+        out_polylines.emplace_back(std::move(poly));
     }
-    out_polylines.insert(out_polylines.end(), odd_polylines.begin(), odd_polylines.end());
 
-    Polylines even_polylines;
-    even_polylines.reserve(odd_polylines.size());
-    for (size_t i = 0; i < odd_polylines.size(); i++) {
+    for (size_t i = 0; i < size_t(num_of_lines); i++) {
         Polyline even = odd_poly;
         even.translate(Point(-0.5 * grid_size, (i + 0.5) * grid_size));
-        even_polylines.push_back(even);
+        out_polylines.emplace_back(std::move(even));
     }
-
-    out_polylines.insert(out_polylines.end(), even_polylines.begin(), even_polylines.end());
 
     if (direction < 0) {
         for (Polyline &poly : out_polylines) {
@@ -106,7 +98,7 @@ static Polylines generate_repeat_pattern(int direction, coordf_t grid_size, coor
         poly.points.reserve(2);
         poly.append(Point(coordf_t(0), coordf_t(grid_size * i)));
         poly.append(Point(width, coordf_t(grid_size * i)));
-        out_polylines.push_back(poly);
+        out_polylines.emplace_back(std::move(poly));
     }
 
     if (direction < 0) {
@@ -174,7 +166,7 @@ void FillCrossHatch ::_fill_surface_single(
 
     multiline_fill(polylines, params, spacing);
 
-    polylines = intersection_pl(std::move(polylines), to_polygons(expolygon));
+    polylines = intersection_pl(std::move(polylines), expolygon);
 
     if (!polylines.empty()) {
         const double minlength = scale_(0.8 * this->spacing);

@@ -38,5 +38,4 @@ export function showSettings() {
   else if (sidebarHidden()) toggleSidebar(false);
 }
 
-export const useSettingsSheet = () => useSyncExternalStore(subscribe, () => snap !== 'peek');
 export const useSettingsSnap = () => useSyncExternalStore(subscribe, () => snap);

@@ -101,9 +101,96 @@ IslandLocator::IslandLocator(const ExPolygons &islands, coord_t margin) : m_isla
                 m_alone[order[a]] = m_alone[order[b]] = false;
 }
 
-bool IslandLocator::holds(size_t island, const Point &point, bool strict) const
+void IslandLocator::keep(const ExPolygons &islands, bool all)
 {
-    return m_boxes[island].contains(point) && ((m_alone[island] && !strict) || (*m_islands)[island].contains(point));
+    m_islands = nullptr;
+    if (!all && std::find(m_alone.begin(), m_alone.end(), false) == m_alone.end())
+        return;
+    m_kept.resize(islands.size());
+    for (size_t i = 0; i < islands.size(); ++i)
+        if (all || !m_alone[i])
+            m_kept[i] = islands[i];
+}
+
+bool IslandLocator::holds(size_t island, const Point &point, bool strict, IslandRows *rows) const
+{
+    if (!m_boxes[island].contains(point))
+        return false;
+    if (m_alone[island] && !strict)
+        return true;
+    return rows != nullptr ? rows->contains(this->island(island), point) : this->island(island).contains(point);
+}
+
+void IslandRows::index(const ExPolygon &island)
+{
+    m_island = &island;
+    m_edges.clear();
+    const BoundingBox box = get_extents(island);
+    m_bottom = box.min.y();
+    m_top    = box.max.y();
+    size_t count = island.contour.size();
+    for (const Polygon &hole : island.holes)
+        count += hole.size();
+    const size_t rows = std::clamp<size_t>(count / 2, 1, 4096);
+    m_step = (m_top - m_bottom) / coord_t(rows) + 1;
+    m_starts.assign(rows + 1, 0);
+    const auto each_edge = [this, &island](const auto &visit) {
+        for (size_t ring = 0; ring <= island.holes.size(); ++ring) {
+            const Points &points = (ring == 0 ? island.contour : island.holes[ring - 1]).points;
+            if (points.size() < 3)
+                continue;
+            for (size_t i = 0; i < points.size(); ++i) {
+                const Edge edge{ points[i], points[i + 1 == points.size() ? 0 : i + 1], ring };
+                const coord_t low = std::max(std::min(edge.a.y(), edge.b.y()), m_bottom), high = std::min(std::max(edge.a.y(), edge.b.y()), m_top);
+                if (low <= high)
+                    for (size_t row = size_t((low - m_bottom) / m_step); row <= size_t((high - m_bottom) / m_step); ++row)
+                        visit(row, edge);
+            }
+        }
+    };
+    each_edge([this](size_t row, const Edge &) { ++m_starts[row + 1]; });
+    for (size_t row = 0; row < rows; ++row)
+        m_starts[row + 1] += m_starts[row];
+    m_edges.resize(m_starts.back());
+    std::vector<size_t> next(m_starts.begin(), m_starts.end() - 1);
+    each_edge([this, &next](size_t row, const Edge &edge) { m_edges[next[row]++] = edge; });
+}
+
+bool IslandRows::contains(const ExPolygon &island, const Point &point)
+{
+    if (m_island != &island)
+        this->index(island);
+    if (point.y() < m_bottom || point.y() > m_top)
+        return false;
+    const size_t row = size_t((point.y() - m_bottom) / m_step);
+    size_t       at  = m_starts[row];
+    const size_t end = m_starts[row + 1];
+    if (at == end || m_edges[at].ring != 0)
+        return false;
+    while (at < end) {
+        const size_t ring   = m_edges[at].ring;
+        bool         odd    = false;
+        bool         border = false;
+        for (; at < end && m_edges[at].ring == ring; ++at) {
+            const Point &a = m_edges[at].a, &b = m_edges[at].b;
+            if (b.y() == point.y() && (b.x() == point.x() || (a.y() == point.y() && (b.x() > point.x()) == (a.x() < point.x()))))
+                border = true;
+            else if ((a.y() < point.y()) != (b.y() < point.y())) {
+                if (a.x() >= point.x() && b.x() > point.x())
+                    odd = !odd;
+                else if (a.x() >= point.x() || b.x() > point.x()) {
+                    const int64_t d = int64_t(a.x() - point.x()) * int64_t(b.y() - point.y()) - int64_t(b.x() - point.x()) * int64_t(a.y() - point.y());
+                    if (d == 0)
+                        border = true;
+                    else if ((d > 0) == (b.y() > a.y()))
+                        odd = !odd;
+                }
+            }
+        }
+        if (ring == 0 ? !border && !odd : !border && odd)
+            return false;
+    }
+    return true;
 }
 
 std::pair<int, double> IslandLocator::find(const Point &point, bool strict) const
@@ -112,9 +199,9 @@ std::pair<int, double> IslandLocator::find(const Point &point, bool strict) cons
     double distance = std::numeric_limits<double>::max();
     for (size_t i = 0; i < m_boxes.size(); ++i)
         if (m_boxes[i].contains(point)) {
-            if ((m_alone[i] && !strict) || (*m_islands)[i].contains(point))
+            if ((m_alone[i] && !strict) || this->island(i).contains(point))
                 return { int(i), 0. };
-            if (const double d = ((*m_islands)[i].point_projection(point) - point).cast<double>().squaredNorm(); d < distance) {
+            if (const double d = (this->island(i).point_projection(point) - point).cast<double>().squaredNorm(); d < distance) {
                 distance = d;
                 nearest  = int(i);
             }

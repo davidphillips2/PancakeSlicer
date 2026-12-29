@@ -8,7 +8,7 @@
 #include "Exception.hpp"
 #include <string>
 #include "Point.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/Model.hpp"
 
 namespace Slic3r {
@@ -97,6 +97,10 @@ template<>
 arrangement::ArrangePolygon get_arrange_poly(ModelInstance* inst, const DynamicPrintConfig& config);
 
 ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const DynamicPrintConfig& config);
+
+ExPolygons object_outline(const ModelObject &object, const Transform3d &matrix);
+
+void add_outlines(ArrangePolygons &items, const ModelInstancePtrs &instances);
 }
 
 #endif

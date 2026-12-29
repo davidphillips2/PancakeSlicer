@@ -1,8 +1,9 @@
+import { currentUnits, lengthDigits } from '../units';
 import * as THREE from 'three';
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { centreOf, featureAt, fmt, measure, type Feature } from './measure';
+import { centreOf, featureAt, measure, type Feature } from './measure';
 import { measureState, sameFeature, selectFeature, setMeasure } from './measureState';
 
 const srgb = (r: number, g: number, b: number) => new THREE.Color().setRGB(r, g, b, THREE.SRGBColorSpace);
@@ -142,7 +143,7 @@ export class MeasureView {
     this.arrow(from, x, '#ff0000', false, false);
     this.arrow(x, y, '#00ff00', false, false);
     this.arrow(y, to, '#0000ff', false, false);
-    this.arrow(from, to, '#ffffff', true, true, `${fmt(dist)} mm`);
+    this.arrow(from, to, '#ffffff', true, true, `${lengthDigits(dist, 3)} ${currentUnits()}`);
   }
 
   private arrow(a3: THREE.Vector3, b3: THREE.Vector3, colour: string, label: boolean, firstTip: boolean, text = '') {

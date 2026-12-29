@@ -65,6 +65,7 @@
 #include <map>
 #include <utility>
 #include <memory>
+#include <mutex>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -115,17 +116,7 @@ Model& Model::assign_copy(const Model &rhs)
 
     this->plates_custom_gcodes = rhs.plates_custom_gcodes;
     this->curr_plate_index = rhs.curr_plate_index;
-    this->calib_pa_pattern.reset();
-
-    if (rhs.calib_pa_pattern) {
-        this->calib_pa_pattern = std::make_unique<CalibPressureAdvancePattern>(
-            CalibPressureAdvancePattern(*rhs.calib_pa_pattern)
-        );
-    }
-
-    if (rhs.calib_pa_pattern) {
-        this->calib_pa_pattern = std::make_unique<CalibPressureAdvancePattern>(CalibPressureAdvancePattern(*rhs.calib_pa_pattern));
-    }
+    this->calib_pa_pattern = rhs.calib_pa_pattern ? std::make_shared<CalibPressureAdvancePattern>(*rhs.calib_pa_pattern) : nullptr;
 
     this->design_info = rhs.design_info;
     this->model_info = rhs.model_info;
@@ -160,8 +151,7 @@ Model& Model::assign_copy(Model &&rhs)
 
     this->plates_custom_gcodes = std::move(rhs.plates_custom_gcodes);
     this->curr_plate_index = rhs.curr_plate_index;
-    this->calib_pa_pattern.reset();
-    this->calib_pa_pattern.swap(rhs.calib_pa_pattern);
+    this->calib_pa_pattern = std::move(rhs.calib_pa_pattern);
 
     this->stl_design_id = rhs.stl_design_id;
     this->stl_design_country = rhs.stl_design_country;
@@ -488,7 +478,7 @@ Model Model::read_from_archive(const std::string& input_file, DynamicPrintConfig
             result = load_3mf(input_file.c_str(), *config, *config_substitutions, &model, true);
             out_file_type = En3mfType::From_Prusa;
         } else {
-            result = load_bbs_3mf(input_file.c_str(), config, config_substitutions, &model, plate_data, project_presets, &is_bbl_3mf, &is_orca_3mf, file_version, proFn, options, project);
+            result = load_bbs_3mf(input_file.c_str(), config, config_substitutions, &model, plate_data, project_presets, &is_bbl_3mf, &is_orca_3mf, file_version, proFn, options, project, 0, prusa_file_parser.take_model_text());
         }
     }
     else if (boost::algorithm::iends_with(input_file, ".zip.amf"))
@@ -1275,6 +1265,16 @@ ModelVolume *ModelObject::add_volume(const TriangleMesh &mesh, bool modify_to_ce
         v->center_geometry_after_creation();
         this->invalidate_bounding_box();
     }
+    Slic3r::save_object_mesh(*this);
+    return v;
+}
+
+ModelVolume *ModelObject::add_volume(std::shared_ptr<const TriangleMesh> mesh)
+{
+    ModelVolume* v = new ModelVolume(this, mesh);
+    this->volumes.push_back(v);
+    v->center_geometry_after_creation();
+    this->invalidate_bounding_box();
     Slic3r::save_object_mesh(*this);
     return v;
 }
@@ -2462,7 +2462,8 @@ std::vector<int> ModelVolume::get_extruders() const
         std::vector<indexed_triangle_set> its_per_type;
         mmuseg_extruders.clear();
         mmuseg_ts = mmu_segmentation_facets.timestamp();
-        mmu_segmentation_facets.get_facets(*this, its_per_type);
+        if (!mmu_segmentation_facets.empty())
+            mmu_segmentation_facets.get_facets(*this, its_per_type);
         for (int idx = 1; idx < its_per_type.size(); idx++) {
             indexed_triangle_set& its = its_per_type[idx];
             if (its.indices.empty())
@@ -2518,6 +2519,28 @@ void ModelVolume::update_extruder_count_when_delete_filament(size_t extruder_cou
     }
 }
 
+struct ModelVolume::ConvexHull
+{
+    std::once_flag once;
+    std::vector<Vec3f> vertices;
+    std::optional<Vec3f> translation;
+    std::shared_ptr<const TriangleMesh> mesh;
+
+    const std::shared_ptr<const TriangleMesh>& get()
+    {
+        std::call_once(once, [this] {
+            if (mesh)
+                return;
+            auto hull = std::make_shared<TriangleMesh>(its_convex_hull(vertices));
+            if (translation)
+                hull->translate(*translation);
+            mesh = std::move(hull);
+            std::vector<Vec3f>().swap(vertices);
+        });
+        return mesh;
+    }
+};
+
 void ModelVolume::center_geometry_after_creation(bool update_source_offset)
 {
     Vec3d shift = this->mesh().bounding_box().center();
@@ -2527,8 +2550,13 @@ void ModelVolume::center_geometry_after_creation(bool update_source_offset)
             const_cast<TriangleMesh*>(m_mesh.get())->translate(-(float)shift(0), -(float)shift(1), -(float)shift(2));
             const_cast<TriangleMesh*>(m_mesh.get())->set_init_shift(shift);
         }
-        if (m_convex_hull)
-			const_cast<TriangleMesh*>(m_convex_hull.get())->translate(-(float)shift(0), -(float)shift(1), -(float)shift(2));
+        if (m_convex_hull) {
+            const Vec3f delta = -shift.cast<float>();
+            if (!m_convex_hull->mesh && !m_convex_hull->translation)
+                m_convex_hull->translation = delta;
+            else
+                const_cast<TriangleMesh&>(get_convex_hull()).translate(delta);
+        }
         translate(shift);
     }
 
@@ -2538,13 +2566,32 @@ void ModelVolume::center_geometry_after_creation(bool update_source_offset)
 
 void ModelVolume::calculate_convex_hull()
 {
-    m_convex_hull = std::make_shared<TriangleMesh>(this->mesh().convex_hull_3d());
-    assert(m_convex_hull.get());
+    set_convex_hull(std::make_shared<TriangleMesh>(this->mesh().convex_hull_3d()));
+}
+
+void ModelVolume::defer_convex_hull()
+{
+    auto hull = std::make_shared<ConvexHull>();
+    hull->vertices = mesh().its.vertices;
+    m_convex_hull = std::move(hull);
+}
+
+void ModelVolume::set_convex_hull(std::shared_ptr<const TriangleMesh> hull)
+{
+    m_convex_hull = hull ? std::make_shared<ConvexHull>() : nullptr;
+    if (m_convex_hull)
+        m_convex_hull->mesh = std::move(hull);
+}
+
+const std::shared_ptr<const TriangleMesh>& ModelVolume::get_convex_hull_shared_ptr() const
+{
+    static const std::shared_ptr<const TriangleMesh> empty;
+    return m_convex_hull ? m_convex_hull->get() : empty;
 }
 
 void  ModelVolume::calculate_convex_hull_2d(const Geometry::Transformation &transformation) const
 {
-    const indexed_triangle_set &its = m_convex_hull->its;
+    const indexed_triangle_set &its = get_convex_hull().its;
 	if (its.vertices.empty())
         return;
 
@@ -2608,7 +2655,7 @@ int ModelVolume::get_repaired_errors_count() const
 
 const TriangleMesh& ModelVolume::get_convex_hull() const
 {
-    return *m_convex_hull.get();
+    return *get_convex_hull_shared_ptr();
 }
 
 ModelVolumeType ModelVolume::type_from_string(const std::string &s)
@@ -2785,10 +2832,10 @@ void ModelVolume::mirror(Axis axis)
 void ModelVolume::scale_geometry_after_creation(const Vec3f& versor)
 {
 	const_cast<TriangleMesh*>(m_mesh.get())->scale(versor);
-    if (m_convex_hull->empty())
+    if (get_convex_hull().empty())
         this->calculate_convex_hull();
     else
-        const_cast<TriangleMesh*>(m_convex_hull.get())->scale(versor);
+        const_cast<TriangleMesh&>(get_convex_hull()).scale(versor);
 }
 
 void ModelVolume::transform_this_mesh(const Transform3d &mesh_trafo, bool fix_left_handed)
@@ -2798,7 +2845,7 @@ void ModelVolume::transform_this_mesh(const Transform3d &mesh_trafo, bool fix_le
 	this->set_mesh(std::move(mesh));
     TriangleMesh convex_hull = this->get_convex_hull();
     convex_hull.transform(mesh_trafo, fix_left_handed);
-    m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));
+    set_convex_hull(std::make_shared<TriangleMesh>(std::move(convex_hull)));
     this->set_new_unique_id();
 }
 
@@ -2809,7 +2856,7 @@ void ModelVolume::transform_this_mesh(const Matrix3d &matrix, bool fix_left_hand
 	this->set_mesh(std::move(mesh));
     TriangleMesh convex_hull = this->get_convex_hull();
     convex_hull.transform(matrix, fix_left_handed);
-    m_convex_hull = std::make_shared<TriangleMesh>(std::move(convex_hull));
+    set_convex_hull(std::make_shared<TriangleMesh>(std::move(convex_hull)));
     this->set_new_unique_id();
 }
 
@@ -2904,18 +2951,9 @@ void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConf
 
 void Model::setBedPolygon(const DynamicPrintConfig& config, const PrintConfig& print_config) {
     printSpeedMap.bed_poly.points = get_bed_shape(config);
-    Pointfs excluse_area_points = print_config.bed_exclude_area.values;
-    Polygons exclude_polys;
-    Polygon exclude_poly;
-    for (int i = 0; i < excluse_area_points.size(); i++) {
-        auto pt = excluse_area_points[i];
-        exclude_poly.points.emplace_back(scale_(pt.x()), scale_(pt.y()));
-        if (i % 4 == 3) {
-            exclude_polys.push_back(exclude_poly);
-            exclude_poly.points.clear();
-        }
-    }
-    printSpeedMap.bed_poly = diff({ printSpeedMap.bed_poly }, exclude_polys)[0];
+    const Polygons free = diff({ printSpeedMap.bed_poly }, get_bed_excluded_area(print_config));
+    if (const auto largest = std::max_element(free.begin(), free.end(), [](const Polygon &a, const Polygon &b) { return a.area() < b.area(); }); largest != free.end())
+        printSpeedMap.bed_poly = *largest;
 }
 
 void Model::setExtruderParams(const DynamicPrintConfig& config, int extruders_count) {

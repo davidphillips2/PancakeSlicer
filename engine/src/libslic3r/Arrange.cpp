@@ -1,4 +1,5 @@
 #include "Arrange.hpp"
+#include "ArrangeGrid.hpp"
 #include "ExPolygon.hpp"
 #include "Point.hpp"
 #include "Print.hpp"
@@ -1104,6 +1105,17 @@ template<class Fn> auto call_with_bed(const Points &bed, Fn &&fn)
     }
 }
 
+static Polygon bed_outline(const BoundingBox &bed) { return bed.polygon(); }
+static Polygon bed_outline(const Polygon &bed) { return bed; }
+static Polygon bed_outline(const InfiniteBed &) { return {}; }
+static Polygon bed_outline(const CircleBed &bed)
+{
+    Points pts;
+    for (int i = 0; i < 180; ++i)
+        pts.emplace_back(coord_t(bed.center().x() + bed.radius() * std::cos(i * PI / 90.)), coord_t(bed.center().y() + bed.radius() * std::sin(i * PI / 90.)));
+    return Polygon(std::move(pts));
+}
+
 template<>
 void arrange(ArrangePolygons &      items,
              const ArrangePolygons &excludes,
@@ -1121,6 +1133,10 @@ void arrange(ArrangePolygons &      arrangables,
              const BedT &           bed,
              const ArrangeParams &  params)
 {
+    if (!params.is_belt && !params.is_seq_print && params.nonprefered_regions.empty())
+        if (const Polygon outline = bed_outline(bed); outline.size() >= 3 && grid_arrange(arrangables, excludes, outline, std::is_same_v<BedT, BoundingBox>, params))
+            return;
+
     std::vector<Item> items, fixeditems;
     items.reserve(arrangables.size());
 

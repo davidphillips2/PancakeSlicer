@@ -39,8 +39,10 @@ type libraryError struct {
 	Code     string `json:"code"`
 	Recovery string `json:"recovery"`
 	Revision uint64 `json:"revision,omitempty"`
+
+	Suggestions []string `json:"suggestions,omitempty"`
 }
 
 func libraryFailure(w http.ResponseWriter, status int, code, message, recovery string, revision uint64) {
-	writeJSON(w, status, libraryError{message, code, recovery, revision})
+	writeJSON(w, status, libraryError{Message: message, Code: code, Recovery: recovery, Revision: revision})
 }

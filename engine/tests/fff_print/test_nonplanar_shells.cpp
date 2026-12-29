@@ -11,7 +11,7 @@
 #include "libslic3r/Nonplanar/ConformalShells.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/Print.hpp"
-#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/DynamicPrintConfig.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Utils.hpp"
 
@@ -385,29 +385,4 @@ TEST_CASE("Curved top shells follow the saddle", "[Nonplanar][ConformalShells]")
         }
     }
     CHECK(checked > 10);
-}
-
-TEST_CASE("Benchy patch extraction time", "[.][Nonplanar][ConformalShells][Benchmark]")
-{
-    const char *path = std::getenv("NONPLANAR_BENCHY");
-    if (path == nullptr)
-        SKIP("NONPLANAR_BENCHY is not set");
-    BundledHeads heads;
-    Print        print;
-    Model        model;
-    TriangleMesh benchy;
-    REQUIRE(benchy.ReadSTLFile(path));
-    const char *head = std::getenv("NONPLANAR_HEAD");
-    init_print({ std::move(benchy) }, print, model, mk4_config(3, head != nullptr ? head : "prusa-mk4-nextruder"));
-    const std::string gcode  = Test::gcode(print);
-    size_t            blocks = 0;
-    for (size_t pos = gcode.find(";_NONPLANAR_BEGIN"); pos != std::string::npos; pos = gcode.find(";_NONPLANAR_BEGIN", pos + 1))
-        ++blocks;
-    CHECK(blocks == 3 * print.objects().front()->conformal().patches.size());
-    PrintObject &object = *const_cast<PrintObject *>(print.objects().front());
-    tbb::global_control threads(tbb::global_control::max_allowed_parallelism, 8);
-    const auto      t0     = std::chrono::steady_clock::now();
-    ConformalResult result = build_conformal_shells(object);
-    WARN("Benchy, 8 threads: " << result.patches.size() << " patches, " << footprint_area(result) << " mm^2, patch extraction and shells "
-                               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s");
 }

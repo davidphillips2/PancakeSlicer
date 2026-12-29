@@ -7,6 +7,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <type_traits>
 #include <iterator>
 #include <ostream>
@@ -61,8 +63,30 @@ using Vec2d   = Eigen::Matrix<double,   2, 1, Eigen::DontAlign>;
 using Vec3d   = Eigen::Matrix<double,   3, 1, Eigen::DontAlign>;
 using Vec4d   = Eigen::Matrix<double,   4, 1, Eigen::DontAlign>;
 
+#ifdef __linux__
+template<typename BaseType>
+struct PointsAllocator
+{
+    using value_type = BaseType;
+
+    PointsAllocator() = default;
+    template<typename Other> PointsAllocator(const PointsAllocator<Other> &) noexcept {}
+    BaseType *allocate(size_t count)
+    {
+        static_assert(alignof(BaseType) <= alignof(std::max_align_t));
+        if (count <= size_t(-1) / sizeof(BaseType))
+            if (void *data = std::malloc(count * sizeof(BaseType)))
+                return static_cast<BaseType *>(data);
+        throw std::bad_alloc();
+    }
+    void deallocate(BaseType *data, size_t) noexcept { std::free(data); }
+    template<typename Other> bool operator==(const PointsAllocator<Other> &) const noexcept { return true; }
+    template<typename Other> bool operator!=(const PointsAllocator<Other> &) const noexcept { return false; }
+};
+#else
 template<typename BaseType>
 using PointsAllocator = tbb::scalable_allocator<BaseType>;
+#endif
 using Points         = std::vector<Point, PointsAllocator<Point>>;
 using PointPtrs      = std::vector<Point*>;
 using PointConstPtrs = std::vector<const Point*>;

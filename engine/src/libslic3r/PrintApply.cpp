@@ -39,6 +39,7 @@
 #include "ObjectID.hpp"
 #include "PlaceholderParser.hpp"
 #include "TriangleMesh.hpp"
+#include "asm/MeshAsm.hpp"
 
 namespace Slic3r {
 
@@ -584,9 +585,12 @@ static PrintObjectRegions::BoundingBox transformed_its_bbox2d(const indexed_tria
     assert(! its.indices.empty());
 
     PrintObjectRegions::BoundingBox bbox(m * its.vertices[its.indices.front()(0)]);
-    for (const stl_triangle_vertex_indices &tri : its.indices)
-        for (int i = 0; i < 3; ++ i)
-            bbox.extend(m * its.vertices[tri(i)]);
+    if (Vec3f min, max; mesh_asm::transformed_bounds(its, m, min, max))
+        bbox = PrintObjectRegions::BoundingBox(min, max);
+    else
+        for (const stl_triangle_vertex_indices &tri : its.indices)
+            for (int i = 0; i < 3; ++ i)
+                bbox.extend(m * its.vertices[tri(i)]);
     bbox.min() -= Vec3f(offset, offset, float(EPSILON));
     bbox.max() += Vec3f(offset, offset, float(EPSILON));
     return bbox;

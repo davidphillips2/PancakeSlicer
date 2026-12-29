@@ -53,7 +53,7 @@
 
 using namespace nlohmann;
 
-#include "PrintConfig.hpp"
+#include "DynamicPrintConfig.hpp"
 
 namespace Slic3r {
 

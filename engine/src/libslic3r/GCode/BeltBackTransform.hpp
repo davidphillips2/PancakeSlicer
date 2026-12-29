@@ -3,7 +3,7 @@
 
 #include "../libslic3r.h"
 #include "../Point.hpp"
-#include "../PrintConfig.hpp"
+#include "../DynamicPrintConfig.hpp"
 
 namespace Slic3r {
 

@@ -7,11 +7,13 @@
 #include <CGAL/enum.h>
 #include <CGAL/Kernel/global_functions_2.h>
 #include <boost/next_prior.hpp>
+#include <boost/container/small_vector.hpp>
 #include <CGAL/Exact_predicates_exact_constructions_kernel.h>
 #include <CGAL/Arr_segment_traits_2.h>
 #include <CGAL/Surface_sweep_2_algorithms.h>
 #include <boost/variant/get.hpp>
 #include <iterator>
+#include <limits>
 #include <vector>
 #include <cassert>
 
@@ -137,6 +139,22 @@ inline Linef make_linef(const VD::edge_type &edge)
     return {Vec2d(v0->x(), v0->y()), Vec2d(v1->x(), v1->y())};
 }
 
+constexpr double turn_tolerance = 4e-15;
+
+inline CGAL::Orientation known_turn(double turn, double magnitude)
+{
+    const double limit = turn_tolerance * magnitude;
+    return turn > limit ? CGAL::Orientation::LEFT_TURN : turn < -limit ? CGAL::Orientation::RIGHT_TURN : CGAL::Orientation::COLLINEAR;
+}
+
+inline CGAL::Orientation turn_of(const CGAL_Point &a, const CGAL_Point &b, const CGAL_Point &c)
+{
+    const double left = (b.x() - a.x()) * (c.y() - a.y()), right = (b.y() - a.y()) * (c.x() - a.x());
+    if (const CGAL::Orientation known = known_turn(left - right, std::abs(left) + std::abs(right)); known != CGAL::Orientation::COLLINEAR)
+        return known;
+    return CGAL::orientation(a, b, c);
+}
+
 [[maybe_unused]] inline bool is_equal(const VD::vertex_type &vertex_first, const VD::vertex_type &vertex_second) { return vertex_first.x() == vertex_second.x() && vertex_first.y() == vertex_second.y(); }
 
 bool VoronoiUtilsCgal::is_voronoi_diagram_planar_intersection(const VD &voronoi_diagram)
@@ -195,13 +213,40 @@ get_parabolic_segment(const VD::edge_type &edge, const SegmentIterator segment_b
 
     const Point       focus_pt   = VoronoiUtils::get_source_point(*(left_cell->contains_point() ? left_cell : right_cell), segment_begin, segment_end);
     const Segment    &directrix  = VoronoiUtils::get_source_segment(*(left_cell->contains_point() ? right_cell : left_cell), segment_begin, segment_end);
-    CGAL::Orientation focus_side = CGAL::opposite(CGAL::orientation(to_cgal_point(edge.vertex0()), to_cgal_point(edge.vertex1()), to_cgal_point(focus_pt)));
+    CGAL::Orientation focus_side = CGAL::opposite(turn_of(to_cgal_point(edge.vertex0()), to_cgal_point(edge.vertex1()), to_cgal_point(focus_pt)));
 
     assert(focus_side == CGAL::Orientation::LEFT_TURN || focus_side == CGAL::Orientation::RIGHT_TURN);
 
     const Point directrix_from = boost::polygon::segment_traits<Segment>::get(directrix, boost::polygon::LOW);
     const Point directrix_to   = boost::polygon::segment_traits<Segment>::get(directrix, boost::polygon::HIGH);
     return {focus_pt, Line(directrix_from, directrix_to), make_linef(edge), focus_side};
+}
+
+struct BoundedVector
+{
+    Vec2d value;
+    Vec2d magnitude;
+};
+
+inline BoundedVector parabola_tangent(const ParabolicSegment &parabola)
+{
+    constexpr int64_t limit     = int64_t(1) << 31;
+    const Vec2i64     directrix = (parabola.directrix.b - parabola.directrix.a).cast<int64_t>(), to_focus = (parabola.focus - parabola.directrix.a).cast<int64_t>();
+    if (std::max(directrix.cwiseAbs().maxCoeff(), to_focus.cwiseAbs().maxCoeff()) >= limit) {
+        const double unbounded = std::numeric_limits<double>::infinity();
+        return { Vec2d::Zero(), { unbounded, unbounded } };
+    }
+    const double height    = double(directrix.x() * to_focus.y() - directrix.y() * to_focus.x());
+    const Vec2d  direction = directrix.cast<double>(), from_focus = parabola.segment.a - parabola.focus.cast<double>();
+    const double along     = direction.dot(from_focus), most_along = direction.cwiseAbs().dot(from_focus.cwiseAbs());
+    const Vec2d  tangent   = height * direction + along * Vec2d(-direction.y(), direction.x());
+    const Vec2d  magnitude = std::abs(height) * direction.cwiseAbs() + most_along * Vec2d(std::abs(direction.y()), std::abs(direction.x()));
+    return { parabola.is_focus_on_left == CGAL::Orientation::LEFT_TURN ? Vec2d(-tangent) : tangent, magnitude };
+}
+
+inline CGAL::Orientation known_turn(const BoundedVector &a, const BoundedVector &b)
+{
+    return known_turn(a.value.x() * b.value.y() - a.value.y() * b.value.x(), a.magnitude.x() * b.magnitude.y() + a.magnitude.y() * b.magnitude.x());
 }
 
 template<typename SegmentIterator>
@@ -214,10 +259,12 @@ orientation_of_two_edges(const VD::edge_type &edge_a, const VD::edge_type &edge_
     assert(is_equal(*edge_a.vertex0(), *edge_b.vertex0()));
     CGAL::Orientation orientation;
     if (edge_a.is_linear() && edge_b.is_linear()) {
-        orientation = CGAL::orientation(to_cgal_point(edge_a.vertex0()), to_cgal_point(edge_a.vertex1()), to_cgal_point(edge_b.vertex1()));
+        orientation = turn_of(to_cgal_point(edge_a.vertex0()), to_cgal_point(edge_a.vertex1()), to_cgal_point(edge_b.vertex1()));
     } else if (edge_a.is_curved() && edge_b.is_curved()) {
         const ParabolicSegment parabolic_a = get_parabolic_segment(edge_a, segment_begin, segment_end);
         const ParabolicSegment parabolic_b = get_parabolic_segment(edge_b, segment_begin, segment_end);
+        if (const CGAL::Orientation known = known_turn(parabola_tangent(parabolic_a), parabola_tangent(parabolic_b)); known != CGAL::Orientation::COLLINEAR)
+            return known;
         orientation = ParabolicTangentToParabolicTangentOrientation{}(to_cgal_point(parabolic_a.segment.a),
                                                                       to_cgal_point(parabolic_a.focus),
                                                                       to_cgal_point(parabolic_a.directrix.a),
@@ -234,11 +281,14 @@ orientation_of_two_edges(const VD::edge_type &edge_a, const VD::edge_type &edge_
         const VD::edge_type   &linear_edge    = edge_a.is_curved() ? edge_b : edge_a;
         const VD::edge_type   &parabolic_edge = edge_a.is_curved() ? edge_a : edge_b;
         const ParabolicSegment parabolic      = get_parabolic_segment(parabolic_edge, segment_begin, segment_end);
-        orientation = ParabolicTangentToSegmentOrientation{}(to_cgal_point(parabolic.segment.a), to_cgal_point(linear_edge.vertex1()),
-                                                             to_cgal_point(parabolic.focus),
-                                                             to_cgal_point(parabolic.directrix.a),
-                                                             to_cgal_point(parabolic.directrix.b),
-                                                             parabolic.is_focus_on_left);
+        const Vec2d            along(linear_edge.vertex1()->x() - parabolic.segment.a.x(), linear_edge.vertex1()->y() - parabolic.segment.a.y());
+        orientation = known_turn(parabola_tangent(parabolic), { along, along.cwiseAbs() });
+        if (orientation == CGAL::Orientation::COLLINEAR)
+            orientation = ParabolicTangentToSegmentOrientation{}(to_cgal_point(parabolic.segment.a), to_cgal_point(linear_edge.vertex1()),
+                                                                 to_cgal_point(parabolic.focus),
+                                                                 to_cgal_point(parabolic.directrix.a),
+                                                                 to_cgal_point(parabolic.directrix.b),
+                                                                 parabolic.is_focus_on_left);
 
         if (edge_b.is_curved())
             orientation = CGAL::opposite(orientation);
@@ -247,33 +297,62 @@ orientation_of_two_edges(const VD::edge_type &edge_a, const VD::edge_type &edge_
     return orientation;
 }
 
-template<typename SegmentIterator>
-static typename boost::polygon::enable_if<
-    typename boost::polygon::gtl_if<typename boost::polygon::is_segment_concept<
-        typename boost::polygon::geometry_concept<typename std::iterator_traits<SegmentIterator>::value_type>::type>::type>::type,
-    bool>::type
-check_if_three_edges_are_ccw(const VD::edge_type  &edge_first,
-                             const VD::edge_type  &edge_second,
-                             const VD::edge_type  &edge_third,
-                             const SegmentIterator segment_begin,
-                             const SegmentIterator segment_end)
+template<typename SegmentIterator> class EdgeFan
 {
-    assert(is_equal(*edge_first.vertex0(), *edge_second.vertex0()) && is_equal(*edge_second.vertex0(), *edge_third.vertex0()));
+public:
+    EdgeFan(const SegmentIterator segment_begin, const SegmentIterator segment_end) : m_segment_begin(segment_begin), m_segment_end(segment_end) {}
 
-    CGAL::Orientation orientation = orientation_of_two_edges(edge_first, edge_second, segment_begin, segment_end);
-    if (orientation == CGAL::Orientation::COLLINEAR) {
-        return orientation_of_two_edges(edge_first, edge_third, segment_begin, segment_end) == CGAL::Orientation::RIGHT_TURN;
-    } else if (orientation == CGAL::Orientation::LEFT_TURN) {
-        CGAL::Orientation orientation1 = orientation_of_two_edges(edge_first, edge_third, segment_begin, segment_end);
-        CGAL::Orientation orientation2 = orientation_of_two_edges(edge_second, edge_third, segment_begin, segment_end);
-        return (orientation1 != CGAL::Orientation::LEFT_TURN || orientation2 != CGAL::Orientation::RIGHT_TURN);
-    } else {
-        assert(orientation == CGAL::Orientation::RIGHT_TURN);
-        CGAL::Orientation orientation1 = orientation_of_two_edges(edge_first, edge_third, segment_begin, segment_end);
-        CGAL::Orientation orientation2 = orientation_of_two_edges(edge_second, edge_third, segment_begin, segment_end);
-        return (orientation1 == CGAL::Orientation::RIGHT_TURN || orientation2 == CGAL::Orientation::LEFT_TURN);
+    void clear() { m_spokes.clear(); }
+    size_t size() const { return m_spokes.size(); }
+
+    void add(const VD::edge_type &edge) { m_spokes.push_back({ &edge, {} }); }
+
+    void find_tangents()
+    {
+        for (Spoke &spoke : m_spokes)
+            if (const VD::edge_type &edge = *spoke.edge; edge.is_curved())
+                spoke.tangent = parabola_tangent(get_parabolic_segment(edge, m_segment_begin, m_segment_end));
+            else {
+                const Vec2d along(edge.vertex1()->x() - edge.vertex0()->x(), edge.vertex1()->y() - edge.vertex0()->y());
+                spoke.tangent = { along, along.cwiseAbs() };
+            }
     }
-}
+
+    bool are_ccw(size_t first, size_t second, size_t third) const
+    {
+        using CGAL::Orientation;
+        const Orientation unknown = Orientation::COLLINEAR;
+        Orientation       a = this->estimate(first, second), b = this->estimate(first, third), c = this->estimate(second, third);
+        if (a == unknown) {
+            if (b == Orientation::RIGHT_TURN)
+                return true;
+            a = this->exact(first, second);
+            if (a == Orientation::COLLINEAR)
+                return (b == unknown ? this->exact(first, third) : b) == Orientation::RIGHT_TURN;
+        }
+        if (a == Orientation::LEFT_TURN) {
+            if (b == Orientation::RIGHT_TURN || c == Orientation::LEFT_TURN)
+                return true;
+            return (b == unknown ? this->exact(first, third) : b) != Orientation::LEFT_TURN || (c == unknown ? this->exact(second, third) : c) != Orientation::RIGHT_TURN;
+        }
+        if (b == Orientation::RIGHT_TURN || c == Orientation::LEFT_TURN)
+            return true;
+        return (b == unknown ? this->exact(first, third) : b) == Orientation::RIGHT_TURN || (c == unknown ? this->exact(second, third) : c) == Orientation::LEFT_TURN;
+    }
+
+private:
+    struct Spoke
+    {
+        const VD::edge_type *edge;
+        BoundedVector        tangent;
+    };
+
+    CGAL::Orientation estimate(size_t a, size_t b) const { return known_turn(m_spokes[a].tangent, m_spokes[b].tangent); }
+    CGAL::Orientation exact(size_t a, size_t b) const { return orientation_of_two_edges(*m_spokes[a].edge, *m_spokes[b].edge, m_segment_begin, m_segment_end); }
+
+    const SegmentIterator                     m_segment_begin, m_segment_end;
+    boost::container::small_vector<Spoke, 8> m_spokes;
+};
 
 template<typename SegmentIterator>
 typename boost::polygon::enable_if<
@@ -284,27 +363,25 @@ VoronoiUtilsCgal::is_voronoi_diagram_planar_angle(const VD             &voronoi_
                                                   const SegmentIterator segment_begin,
                                                   const SegmentIterator segment_end)
 {
+    EdgeFan<SegmentIterator> fan(segment_begin, segment_end);
     for (const VD::vertex_type &vertex : voronoi_diagram.vertices()) {
-        std::vector<const VD::edge_type *> edges;
-        const VD::edge_type               *edge = vertex.incident_edge();
-
+        if (!VoronoiUtils::is_finite(vertex))
+            continue;
+        fan.clear();
+        const VD::edge_type *edge = vertex.incident_edge();
         do {
-            if (edge->is_finite() && edge->vertex0() != nullptr && edge->vertex1() != nullptr && VoronoiUtils::is_finite(*edge->vertex0()) && VoronoiUtils::is_finite(*edge->vertex1()))
-                edges.emplace_back(edge);
-
+            if (edge->is_finite() && VoronoiUtils::is_finite(*edge->vertex1()))
+                fan.add(*edge);
             edge = edge->rot_next();
         } while (edge != vertex.incident_edge());
 
-        if (edges.size() > 2) {
-            for (auto edge_it = edges.begin() ; edge_it != edges.end(); ++edge_it) {
-                const VD::edge_type *prev_edge = edge_it == edges.begin() ? edges.back() : *std::prev(edge_it);
-                const VD::edge_type *curr_edge = *edge_it;
-                const VD::edge_type *next_edge = std::next(edge_it) == edges.end() ? edges.front() : *std::next(edge_it);
-
-                if (!check_if_three_edges_are_ccw(*prev_edge, *curr_edge, *next_edge, segment_begin, segment_end))
-                    return false;
-            }
-        }
+        const size_t count = fan.size();
+        if (count <= 2)
+            continue;
+        fan.find_tangents();
+        for (size_t i = 0; i < count; ++i)
+            if (!fan.are_ccw(i == 0 ? count - 1 : i - 1, i, i + 1 == count ? 0 : i + 1))
+                return false;
     }
 
     return true;

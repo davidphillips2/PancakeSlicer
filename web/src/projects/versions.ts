@@ -46,6 +46,8 @@ const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 const saved = new Map<string, Doc>();
 let override: { id: string; change: VersionChange[] } | null = null;
 export const savedVersionBase = (id: string, doc: Doc) => { saved.set(id, doc); };
+export const forgetVersionBase = (id: string) => { saved.delete(id); };
+export const savedDocument = (id: string) => saved.get(id);
 export function changeForSave(id: string, doc: Doc, revision: number): VersionChange[] {
   if (override?.id === id) { const { change } = override; override = null; return change; }
   const base = saved.get(id);
@@ -75,7 +77,7 @@ export const toggleHistory = () => (state.open ? closeHistory() : openHistory())
 
 async function showSlice(id: string, v: ProjectVersion, request: number) {
   try {
-    const status = await post<JobStatus & { id: string }>(`${path(id)}/${v.id}/open-slice`, {});
+    const status = await openKeptSlice(id, v.id);
     const job: JobView = { id: status.id, state: 'done', pct: 100, stage: 'done', status, plateSignature: plateSignature(getState()), warnings: [] };
     versionView.send({ type: 'SLICE', request, job });
   } catch (e) {
@@ -133,7 +135,7 @@ async function sealCurrent(signature: string): Promise<{ id: string; revision: n
 }
 let sealing: { signature: string; done: ReturnType<typeof sealCurrent> } | null = null;
 const finishedJob = (job: JobView = getState().job) =>
-  job.state === 'done' && job.id && !job.stale && !job.calib && job.plateSignature && job.plateSignature === plateSignature(getState()) ? job : null;
+  job.state === 'done' && job.id && !job.stale && !job.calib && job.plateSignature ? job : null;
 async function attachSlice(job: JobView | null) {
   if (!job?.id || !job.plateSignature || state.viewing) return;
   const seal = sealing?.signature === job.plateSignature ? await sealing.done.catch(() => null) : null;
@@ -143,11 +145,15 @@ async function attachSlice(job: JobView | null) {
   if (state.open && state.projectId === target.id) void refreshHistory(target.id);
 }
 
-let tracking = false;
+let tracking = false, attached: string | undefined;
+export const sliceAttached = (job: string) => { attached = job; };
+export async function openKeptSlice(id: string, version: number): Promise<JobStatus & { id: string }> {
+  return post(`${path(id)}/${version}/open-slice`, {});
+}
 export function startVersionTracking() {
   if (tracking) return;
   tracking = true;
-  let started: string | undefined, attached: string | undefined;
+  let started: string | undefined;
   subscribeStore(() => {
     const job = getState().job;
     if (state.viewing || job.calib || !job.plateSignature) return;

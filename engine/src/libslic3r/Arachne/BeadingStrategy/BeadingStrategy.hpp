@@ -4,6 +4,7 @@
 #ifndef BEADING_STRATEGY_H
 #define BEADING_STRATEGY_H
 
+#include <boost/container/small_vector.hpp>
 #include <math.h>
 #include <memory>
 #include <string>
@@ -22,9 +23,11 @@ class BeadingStrategy
 public:
     struct Beading
     {
+        using Values = boost::container::small_vector<coord_t, 10>;
+
         coord_t total_thickness;
-        std::vector<coord_t> bead_widths;
-        std::vector<coord_t> toolpath_locations;
+        Values bead_widths;
+        Values toolpath_locations;
         coord_t left_over;
     };
 
@@ -46,7 +49,7 @@ public:
 
     virtual float getTransitionAnchorPos(coord_t lower_bead_count) const;
 
-    virtual std::vector<coord_t> getNonlinearThicknesses(coord_t lower_bead_count) const;
+    virtual std::vector<coord_t> getNonlinearThicknesses() const;
 
     virtual std::string toString() const;
 

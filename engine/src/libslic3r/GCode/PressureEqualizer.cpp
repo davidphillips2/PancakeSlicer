@@ -312,7 +312,7 @@ bool PressureEqualizer::process_line(const char *line, const char *line_end, GCo
                 if (diff < 0) {
                     buf.type = GCODELINETYPE_RETRACT;
                     m_retracted = true;
-                } else if (! changed[0] && ! changed[1] && ! changed[2]) {
+                } else if (! changed[0] && ! changed[1]) {
                     buf.type = GCODELINETYPE_UNRETRACT;
                     m_retracted = false;
                 } else {

@@ -2,6 +2,7 @@
 #include "Exception.hpp"
 #include "PrintBase.hpp"
 
+#include <algorithm>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/lexical_cast.hpp>
@@ -38,6 +39,12 @@ void PrintTryCancel::operator()()
 
 size_t PrintStateBase::g_last_timestamp = 0;
 
+static std::string single_line(std::string text)
+{
+    std::replace_if(text.begin(), text.end(), [](unsigned char c) { return c < 0x20 || c == 0x7f; }, ' ');
+    return text;
+}
+
 void PrintBase::update_object_placeholders(DynamicConfig &config, const std::string &default_ext) const
 {
     std::string input_file;
@@ -55,12 +62,12 @@ void PrintBase::update_object_placeholders(DynamicConfig &config, const std::str
 		if (printable) {
             ++ num_objects;
 	        if (num_objects == 1)
-	            first_object_name = model_object->name;
+	            first_object_name = single_line(model_object->name);
 			v_scale.push_back("x:" + boost::lexical_cast<std::string>(printable->get_scaling_factor(X) * 100) +
 				"% y:" + boost::lexical_cast<std::string>(printable->get_scaling_factor(Y) * 100) +
 				"% z:" + boost::lexical_cast<std::string>(printable->get_scaling_factor(Z) * 100) + "%");
 	        if (input_file.empty())
-	            input_file = model_object->name.empty() ? model_object->input_file : model_object->name;
+	            input_file = single_line(model_object->name.empty() ? model_object->input_file : model_object->name);
 	    }
     }
 
@@ -87,8 +94,8 @@ std::string PrintBase::output_filename(const std::string &format, const std::str
     PlaceholderParser::update_user_name(cfg);
     this->update_object_placeholders(cfg, default_ext);
     if (! filename_base.empty()) {
-		cfg.set_key_value("input_filename", new ConfigOptionString(filename_base + default_ext));
-		cfg.set_key_value("input_filename_base", new ConfigOptionString(filename_base));
+		cfg.set_key_value("input_filename", new ConfigOptionString(single_line(filename_base) + default_ext));
+		cfg.set_key_value("input_filename_base", new ConfigOptionString(single_line(filename_base)));
     }
     try {
 		boost::filesystem::path filename = format.empty() ?

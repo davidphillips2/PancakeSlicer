@@ -1,4 +1,4 @@
-import { MoveType } from './format';
+import { MoveType, type RangeStat } from './format';
 import type { PreviewData } from './data';
 
 export type RGB = [number, number, number];
@@ -14,7 +14,7 @@ export const ROLE_COLORS: RGB[] = [
   [102, 92, 199],
   [255, 140, 105],
   [77, 128, 186],
-  [77, 128, 186],
+  [128, 180, 226],
   [255, 255, 255],
   [0, 135, 110],
   [0, 59, 110],
@@ -38,6 +38,8 @@ export const OPTION_COLORS = {
   customGCode: [226, 210, 67] as RGB,
 };
 
+export const DUMMY_COLOR: RGB = [64, 64, 64];
+
 export function optionColor(type: number): RGB {
   switch (type) {
     case MoveType.Travel: return OPTION_COLORS.travel;
@@ -53,12 +55,15 @@ export function optionColor(type: number): RGB {
   }
 }
 
-export const DUMMY_COLOR: RGB = [64, 64, 64];
-
 export const RANGE_PALETTE: RGB[] = [
   [11, 44, 122], [19, 89, 133], [28, 136, 145], [4, 214, 15], [170, 242, 0], [252, 249, 3],
   [245, 206, 10], [227, 136, 32], [209, 104, 48], [194, 82, 60], [148, 38, 22],
 ];
+
+const PAL_R = new Float32Array(RANGE_PALETTE.map((c) => c[0]));
+const PAL_G = new Float32Array(RANGE_PALETTE.map((c) => c[1]));
+const PAL_B = new Float32Array(RANGE_PALETTE.map((c) => c[2]));
+const MAX_PAL = RANGE_PALETTE.length - 1;
 
 export const NONPLANAR_PLANAR_COLOR: RGB = [140, 140, 140];
 const NONPLANAR_PALETTE: RGB[] = [[230, 159, 0], [86, 180, 233], [0, 158, 115], [240, 228, 66], [0, 114, 178], [213, 94, 0], [204, 121, 167]];
@@ -67,10 +72,25 @@ export function nonplanarIndexColor(index: number): RGB {
   return index < 0 ? [230, 230, 230] : NONPLANAR_PALETTE[index % NONPLANAR_PALETTE.length];
 }
 
+const packRGB = (col: RGB) => (col[0] | (col[1] << 8) | (col[2] << 16) | 0xff000000) >>> 0;
+
+const DUMMY_PACKED = packRGB(DUMMY_COLOR);
+const TRAVEL_PACKED = packRGB(OPTION_COLORS.travel);
+const NONPLANAR_PLANAR_PACKED = packRGB(NONPLANAR_PLANAR_COLOR);
+const ROLE_PACKED = new Uint32Array(256).fill(DUMMY_PACKED);
+for (let i = 0; i < ROLE_COLORS.length; ++i) ROLE_PACKED[i] = packRGB(ROLE_COLORS[i]);
+const OPTION_PACKED = new Uint32Array(16).fill(DUMMY_PACKED);
+for (let t = 0; t < 16; ++t) OPTION_PACKED[t] = packRGB(optionColor(t));
+const NONPLANAR_PACKED = new Uint32Array(NONPLANAR_PALETTE.map(packRGB));
+const NONPLANAR_NEG_PACKED = packRGB([230, 230, 230]);
+
 export class ColorRange {
   min = Infinity;
   max = -Infinity;
   count = 0;
+  private lut: Uint32Array | null = null;
+  private lutMin = NaN;
+  private lutMax = NaN;
   constructor(public log = false) {}
   update(v: number) {
     v = Math.fround(v);
@@ -78,10 +98,22 @@ export class ColorRange {
     if (v < this.min) this.min = v;
     if (v > this.max) this.max = v;
   }
+  mergeStat(s: RangeStat) {
+    if (!(s.max >= s.min)) return;
+    if (!(this.max >= this.min)) {
+      this.min = s.min;
+      this.max = s.max;
+      this.count = s.count;
+      return;
+    }
+    const extra = (s.min !== this.min && s.min !== this.max ? 1 : 0) + (s.max !== this.min && s.max !== this.max && s.max !== s.min ? 1 : 0);
+    this.count = Math.max(this.count, s.count, this.count + extra);
+    if (s.min < this.min) this.min = s.min;
+    if (s.max > this.max) this.max = s.max;
+  }
   private step() {
-    const n = RANGE_PALETTE.length - 1;
-    if (this.log) return this.min !== 0 ? Math.log(this.max / this.min) / n : 0;
-    return (this.max - this.min) / n;
+    if (this.log) return this.min !== 0 ? Math.log(this.max / this.min) / MAX_PAL : 0;
+    return (this.max - this.min) / MAX_PAL;
   }
   colorAt(value: number): RGB {
     const p = this.packedAt(value);
@@ -89,18 +121,40 @@ export class ColorRange {
   }
   packedAt(value: number): number {
     const f = Math.fround;
-    const v = f(Math.min(Math.max(value, this.min), this.max));
+    const min = this.min, max = this.max;
+    let v = value < min ? min : value > max ? max : value;
+    v = f(v);
     const step = f(this.step());
     let t = 0;
-    if (step > 0) t = this.log ? (this.min !== 0 ? f(f(Math.log(f(v / this.min))) / step) : 0) : f(f(v - this.min) / step);
-    const maxIdx = RANGE_PALETTE.length - 1;
-    const lo = Math.min(Math.max(Math.trunc(t), 0), maxIdx);
-    const hi = Math.min(lo + 1, maxIdx);
-    const u = f(Math.min(Math.max(f(t - lo), 0), 1));
-    const a = RANGE_PALETTE[lo], b = RANGE_PALETTE[hi];
+    if (step > 0) t = this.log ? (min !== 0 ? f(f(Math.log(f(v / min))) / step) : 0) : f(f(v - min) / step);
+    let lo = Math.trunc(t);
+    if (lo < 0) lo = 0; else if (lo > MAX_PAL) lo = MAX_PAL;
+    const hi = lo < MAX_PAL ? lo + 1 : MAX_PAL;
+    let u = f(t - lo);
+    if (u < 0) u = 0; else if (u > 1) u = 1;
     const w = f(1 - u);
-    const ch = (k: number) => Math.trunc(f(f(w * a[k]) + f(u * b[k])));
-    return ch(0) | (ch(1) << 8) | (ch(2) << 16) | 0xff000000;
+    const r = Math.trunc(f(f(w * PAL_R[lo]) + f(u * PAL_R[hi])));
+    const g = Math.trunc(f(f(w * PAL_G[lo]) + f(u * PAL_G[hi])));
+    const b = Math.trunc(f(f(w * PAL_B[lo]) + f(u * PAL_B[hi])));
+    return (r | (g << 8) | (b << 16) | 0xff000000) >>> 0;
+  }
+  getLut(): { lut: Uint32Array; min: number; invSpan: number } {
+    const N = 2048;
+    const min = this.min, max = this.max;
+    if (!this.lut || this.lutMin !== min || this.lutMax !== max) {
+      const lut = (this.lut = new Uint32Array(N));
+      const span = max - min;
+      if (!(span > 0) || !Number.isFinite(span)) {
+        lut.fill(this.packedAt(min));
+      } else {
+        const scale = span / (N - 1);
+        for (let i = 0; i < N; ++i) lut[i] = this.packedAt(min + i * scale);
+      }
+      this.lutMin = min;
+      this.lutMax = max;
+    }
+    const span = max - min;
+    return { lut: this.lut, min, invSpan: span > 0 && Number.isFinite(span) ? (N - 1) / span : 0 };
   }
   values(): number[] {
     if (!(this.max >= this.min)) return [];
@@ -112,17 +166,17 @@ export class ColorRange {
 }
 
 export function roundToBin(value: number): number {
-  const scale = [100, 1000, 10000, 100000, 1000000];
-  const threshold = [0.095, 0.0095, 0.00095, 0.000095, 0.0000095];
-  let i = 0;
-  while (value < threshold[i] && i < 4) ++i;
-  return Math.floor(value * scale[i] + 0.5) / scale[i];
+  if (value >= 0.095) return Math.floor(value * 100 + 0.5) / 100;
+  if (value >= 0.0095) return Math.floor(value * 1000 + 0.5) / 1000;
+  if (value >= 0.00095) return Math.floor(value * 10000 + 0.5) / 10000;
+  if (value >= 0.000095) return Math.floor(value * 100000 + 0.5) / 100000;
+  return Math.floor(value * 1000000 + 0.5) / 1000000;
 }
 
 export type ViewType =
   | 'feature' | 'filament' | 'speed' | 'height' | 'width' | 'flow' | 'layer_time' | 'layer_time_log'
   | 'fan' | 'temperature' | 'acceleration' | 'jerk' | 'pressure_advance' | 'nonplanar'
-  | 'actual_speed' | 'actual_flow' | 'clearance';
+  | 'actual_speed' | 'actual_flow' | 'clearance' | 'visible_lines' | 'physics';
 
 export const EXTENDED_VIEWS = new Set<ViewType>(['actual_speed', 'actual_flow', 'clearance']);
 
@@ -144,10 +198,21 @@ export const VIEW_TYPES: { key: ViewType; label: string }[] = [
   { key: 'fan', label: 'Fan speed' },
   { key: 'temperature', label: 'Temperature' },
   { key: 'pressure_advance', label: 'Pressure advance' },
+  { key: 'visible_lines', label: 'Visible lines' },
+  { key: 'physics', label: 'Physics sim' },
+];
+
+export const LINE_CHANGES: { label: string; upTo: number; color: RGB }[] = [
+  { label: '0–10', upTo: 0.1, color: RANGE_PALETTE[0] },
+  { label: '10–30', upTo: 0.3, color: RANGE_PALETTE[2] },
+  { label: '30–60', upTo: 0.6, color: RANGE_PALETTE[5] },
+  { label: '60–100', upTo: 1, color: RANGE_PALETTE[7] },
+  { label: '100+', upTo: Infinity, color: RANGE_PALETTE[10] },
 ];
 
 export type NonplanarColor = 'shell' | 'band' | 'patch' | 'bead_height' | 'slope' | 'curved';
 export const CURVED_COLOR: RGB = [22, 179, 160];
+const CURVED_PACKED = packRGB(CURVED_COLOR);
 export const NONPLANAR_COLORS: { key: NonplanarColor; label: string }[] = [
   { key: 'shell', label: 'Shell' },
   { key: 'band', label: 'Band' },
@@ -199,65 +264,88 @@ export interface Ranges {
   slope: ColorRange;
 }
 
-interface CachedRanges { ranges: Ranges; loaded: number; slope: Float32Array | null; vis: Visibility }
-const rangeCache = new WeakMap<PreviewData, Map<number, CachedRanges>>();
-
-export function updateCachedRanges(d: PreviewData) {
-  for (const entry of rangeCache.get(d)?.values() ?? []) computeRanges(d, entry.vis);
-}
-
 export function computeRanges(d: PreviewData, vis: Visibility): Ranges {
-  const key = Number(vis.travel) | Number(vis.wipe) << 1 | Number(vis.hiddenRoles.has(18)) << 2;
-  let cache = rangeCache.get(d);
-  if (!cache) rangeCache.set(d, cache = new Map());
-  let entry = cache.get(key);
-  if (entry && (entry.loaded > d.loaded || entry.slope !== d.slope)) entry = undefined;
-  const r: Ranges = entry?.ranges ?? {
+  const b = d.rangeBuckets;
+  const custom = !vis.hiddenRoles.has(18);
+  const r: Ranges = {
     height: new ColorRange(), width: new ColorRange(), speed: new ColorRange(), actualSpeed: new ColorRange(), actualFlow: new ColorRange(), fan: new ColorRange(),
     temperature: new ColorRange(), flow: new ColorRange(), acceleration: new ColorRange(), jerk: new ColorRange(), pa: new ColorRange(),
     layerTime: new ColorRange(), layerTimeLog: new ColorRange(true), shell: new ColorRange(),
     beadHeight: new ColorRange(), slope: new ColorRange(),
   };
-  const s = d.states!;
-  const custom = !vis.hiddenRoles.has(18);
-  const ext = d.actual.length > 0;
-  for (let i = Math.max(1, entry?.loaded ?? 1); i < d.loaded; ++i) {
-    const t = d.type[i] & 0x7f;
-    const st = d.state[i];
-    if (t === MoveType.Extrude) {
-      r.height.update(roundToBin(d.height[i]));
-      if (d.role[i] !== 18 || custom) {
-        r.width.update(roundToBin(d.width[i]));
-        r.flow.update(roundToBin(d.mm3[i] * d.feed[i]));
-        if (ext) r.actualFlow.update(roundToBin(d.mm3[i] * d.actual[i]));
-      }
-      r.fan.update(roundToBin(s.fan[st]));
-      r.temperature.update(roundToBin(s.temp[st]));
-      if (s.shell[st] !== 0xff) {
-        r.shell.update(s.shell[st]);
-        r.beadHeight.update(roundToBin(d.height[i]));
-        if (d.slope) r.slope.update(Math.round(d.slope[i]));
-      }
-      if (s.pa[st] >= 0) r.pa.update(s.pa[st]);
-    }
-    if ((t === MoveType.Travel && vis.travel) || (t === MoveType.Wipe && vis.wipe) || t === MoveType.Extrude) {
-      r.speed.update(d.feed[i]);
-      if (ext) r.actualSpeed.update(d.actual[i]);
-      r.acceleration.update(s.accel[st]);
-      r.jerk.update(s.jerk[st]);
+  r.height.mergeStat(b.height);
+  r.width.mergeStat(b.widthMain);
+  r.flow.mergeStat(b.flowMain);
+  r.actualFlow.mergeStat(b.actualFlowMain);
+  if (custom) {
+    r.width.mergeStat(b.widthCustom);
+    r.flow.mergeStat(b.flowCustom);
+    r.actualFlow.mergeStat(b.actualFlowCustom);
+  }
+  r.fan.mergeStat(b.fan);
+  r.temperature.mergeStat(b.temperature);
+  r.shell.mergeStat(b.shell);
+  r.beadHeight.mergeStat(b.beadHeight);
+  r.pa.mergeStat(b.pa);
+  r.speed.mergeStat(b.speedExt);
+  r.actualSpeed.mergeStat(b.actualSpeedExt);
+  r.acceleration.mergeStat(b.accelExt);
+  r.jerk.mergeStat(b.jerkExt);
+  if (vis.travel) {
+    r.speed.mergeStat(b.speedTravel);
+    r.actualSpeed.mergeStat(b.actualSpeedTravel);
+    r.acceleration.mergeStat(b.accelTravel);
+    r.jerk.mergeStat(b.jerkTravel);
+  }
+  if (vis.wipe) {
+    r.speed.mergeStat(b.speedWipe);
+    r.actualSpeed.mergeStat(b.actualSpeedWipe);
+    r.acceleration.mergeStat(b.accelWipe);
+    r.jerk.mergeStat(b.jerkWipe);
+  }
+  if (d.slope && d.states) {
+    const st = d.states, sl = d.slope, ty = d.type, sa = d.state;
+    for (let i = 1; i < d.loaded; ++i) {
+      if ((ty[i] & 0x7f) === MoveType.Extrude && st.shell[sa[i]] !== 0xff) r.slope.update(Math.round(sl[i]));
     }
   }
-  r.layerTime = new ColorRange();
-  r.layerTimeLog = new ColorRange(true);
   for (const lt of d.layerTimes) {
     r.layerTime.update(lt);
     r.layerTimeLog.update(lt);
   }
-  cache.set(key, { ranges: r, loaded: d.loaded, slope: d.slope, vis: { ...vis, hiddenRoles: new Set(vis.hiddenRoles) } });
   return r;
 }
 
+export interface PhysicsColors {
+  key: string;
+  values: Float32Array;
+  lo: number;
+  hi: number;
+  map: 'turbo' | 'inferno';
+  travel: boolean;
+}
+
+const TURBO: RGB[] = [[48, 18, 59], [70, 107, 227], [41, 187, 236], [49, 241, 152], [164, 252, 60], [237, 208, 58], [251, 128, 34], [213, 49, 6], [122, 4, 3]];
+const INFERNO: RGB[] = [[0, 0, 4], [40, 11, 84], [101, 21, 110], [159, 42, 99], [212, 72, 66], [245, 125, 21], [250, 193, 39], [252, 255, 164]];
+const lut = (stops: RGB[]) => {
+  const out = new Uint32Array(256);
+  for (let i = 0; i < 256; ++i) {
+    const t = (i / 255) * (stops.length - 1), k = Math.min(stops.length - 2, Math.floor(t)), u = t - k;
+    const c = [0, 1, 2].map((j) => Math.round(stops[k][j] * (1 - u) + stops[k + 1][j] * u));
+    out[i] = c[0] | (c[1] << 8) | (c[2] << 16) | 0xff000000;
+  }
+  return out;
+};
+export const PHYSICS_LUT = { turbo: lut(TURBO), inferno: lut(INFERNO) };
+export const physicsColor = (map: 'turbo' | 'inferno', t: number): RGB => {
+  const p = PHYSICS_LUT[map][Math.max(0, Math.min(255, Math.round(t * 255)))];
+  return [p & 255, (p >> 8) & 255, (p >> 16) & 255];
+};
+export const PHYSICS_IDLE: RGB = [150, 150, 150];
+const PHYSICS_IDLE_PACKED = packRGB(PHYSICS_IDLE);
+
 export interface ColorContext {
+  physics?: PhysicsColors;
   view: ViewType;
   nonplanar: NonplanarColor;
   ranges: Ranges;
@@ -268,12 +356,13 @@ export interface ColorContext {
 
 export function colorKey(c: ColorContext): string | null {
   const r = c.ranges;
-  if (c.view === 'layer_time' || c.view === 'layer_time_log' || c.view === 'filament' || (c.view === 'nonplanar' && c.nonplanar === 'slope')) return null;
+  if (c.view === 'layer_time' || c.view === 'layer_time_log' || c.view === 'filament' || c.view === 'visible_lines' || (c.view === 'nonplanar' && c.nonplanar === 'slope')) return null;
+  if (c.view === 'feature') return 'feature';
   const range: ColorRange | undefined = c.view === 'nonplanar'
     ? (c.nonplanar === 'bead_height' ? r.beadHeight : r.shell)
     : ({ height: r.height, width: r.width, speed: r.speed, actual_speed: r.actualSpeed, actual_flow: r.actualFlow, acceleration: r.acceleration,
       jerk: r.jerk, fan: r.fan, temperature: r.temperature, pressure_advance: r.pa, flow: r.flow } as Partial<Record<ViewType, ColorRange>>)[c.view];
-  return JSON.stringify([c.view, c.nonplanar, range?.min, range?.max, c.clearance]);
+  return JSON.stringify([c.view, c.nonplanar, range?.min, range?.max, c.clearance, c.view === 'physics' ? c.physics?.key ?? null : null]);
 }
 
 export function clearanceColor(clearance: number, margin: number, floor: number): RGB {
@@ -296,8 +385,6 @@ export function hexToRgb(h: string | undefined): RGB {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
-const packRGB = (col: RGB) => col[0] | (col[1] << 8) | (col[2] << 16) | 0xff000000;
-
 export function mergeRanges(a: Ranges, b: Ranges): Ranges {
   const out = {} as Record<keyof Ranges, ColorRange>;
   for (const k of Object.keys(a) as (keyof Ranges)[]) {
@@ -310,70 +397,241 @@ export function mergeRanges(a: Ranges, b: Ranges): Ranges {
   return out;
 }
 
-export function colorVertices(d: PreviewData, c: ColorContext, out: Uint8Array, from: number, to: number) {
+export function colorVertices(d: PreviewData, c: ColorContext, out: Uint8Array, from: number, to: number, outOffset = from) {
   const s = d.states!;
   const { ranges: r, view } = c;
   const words = new Uint32Array(out.buffer, out.byteOffset, out.length >> 2);
-  const put = (i: number, col: RGB) => { words[i] = packRGB(col); };
-  const memo = new Map<number, number>();
-  const ranged = (range: ColorRange, v: number) => {
-    let p = memo.get(v);
-    if (p === undefined) {
-      p = range.packedAt(v);
-      if (memo.size < 65536) memo.set(v, p);
+  const ty = d.type, roleArr = d.role, stArr = d.state;
+  const base = outOffset - from;
+
+  if (view === 'feature') {
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      words[base + i] = t === MoveType.Extrude ? ROLE_PACKED[roleArr[i]] : OPTION_PACKED[t];
     }
-    return p;
-  };
-  const npColor = (i: number, st: number): number => {
-    switch (c.nonplanar) {
-      case 'band': return packRGB(nonplanarIndexColor(s.band[st]));
-      case 'patch': return packRGB(nonplanarIndexColor(s.patch[st]));
-      case 'bead_height': return ranged(r.beadHeight, d.height[i]);
-      case 'slope': return ranged(r.slope, d.slope ? d.slope[i] : 0);
-      case 'curved': return packRGB(CURVED_COLOR);
-      default: return ranged(r.shell, s.shell[st]);
-    }
-  };
-  for (let i = from; i < to; ++i) {
-    const t = d.type[i] & 0x7f;
-    const st = d.state[i];
-    if (t === MoveType.Noop) { put(i, DUMMY_COLOR); continue; }
-    const extr = t === MoveType.Extrude;
-    const travel = t === MoveType.Travel;
-    if (view === 'clearance' && (extr || travel || t === MoveType.Wipe)) {
-      const sc = c.clearance ?? { margin: 0.3, floor: 1 };
-      put(i, clearanceColor(d.clearance.length ? d.clearance[i] : NaN, sc.margin, sc.floor));
-      continue;
-    }
-    if (view === 'nonplanar' && extr) { words[i] = s.shell[st] === 0xff ? packRGB(NONPLANAR_PLANAR_COLOR) : npColor(i, st); continue; }
-    if ((t === MoveType.Wipe && view !== 'speed' && view !== 'actual_speed' && view !== 'acceleration' && view !== 'jerk') || (t >= MoveType.Retract && t <= MoveType.CustomGCode)) {
-      put(i, optionColor(t));
-      continue;
-    }
-    let col: number;
-    switch (view) {
-      case 'feature': col = packRGB(travel ? optionColor(t) : ROLE_COLORS[d.role[i]] ?? DUMMY_COLOR); break;
-      case 'height': col = travel ? packRGB(optionColor(t)) : ranged(r.height, d.height[i]); break;
-      case 'width': col = travel ? packRGB(optionColor(t)) : ranged(r.width, d.width[i]); break;
-      case 'speed': col = ranged(r.speed, d.feed[i]); break;
-      case 'actual_speed': col = ranged(r.actualSpeed, d.actual.length ? d.actual[i] : 0); break;
-      case 'actual_flow': col = travel ? packRGB(optionColor(t)) : ranged(r.actualFlow, d.actual.length ? d.mm3[i] * d.actual[i] : 0); break;
-      case 'acceleration': col = ranged(r.acceleration, s.accel[st]); break;
-      case 'jerk': col = ranged(r.jerk, s.jerk[st]); break;
-      case 'fan': col = travel ? packRGB(optionColor(t)) : ranged(r.fan, s.fan[st]); break;
-      case 'temperature': col = travel ? packRGB(optionColor(t)) : ranged(r.temperature, s.temp[st]); break;
-      case 'pressure_advance': col = travel ? packRGB(optionColor(t)) : ranged(r.pa, s.pa[st]); break;
-      case 'flow': col = travel ? packRGB(optionColor(t)) : ranged(r.flow, d.mm3[i] * d.feed[i]); break;
-      case 'layer_time': col = travel ? packRGB(optionColor(t)) : ranged(r.layerTime, d.layerTimes[d.layer[i]] ?? 0); break;
-      case 'layer_time_log': col = travel ? packRGB(optionColor(t)) : ranged(r.layerTimeLog, d.layerTimes[d.layer[i]] ?? 0); break;
-      case 'nonplanar': col = packRGB(optionColor(t)); break;
-      case 'filament': {
-        const pal = c.colorPrintColors.length ? c.colorPrintColors : c.extruderColors;
-        col = packRGB(d.colorPrintOptionLayers.has(d.layer[i]) ? DUMMY_COLOR : pal[d.cp[i] % Math.max(1, pal.length)] ?? DUMMY_COLOR);
-        break;
-      }
-      default: col = packRGB(DUMMY_COLOR);
-    }
-    words[i] = col;
+    return;
   }
+
+  if (view === 'physics') {
+    const ph = c.physics;
+    if (!ph) {
+      for (let i = from; i < to; ++i) {
+        const t = ty[i] & 0x7f;
+        words[base + i] = t === MoveType.Noop ? DUMMY_PACKED : (t === MoveType.Travel || t === MoveType.Wipe || (t >= MoveType.Retract && t <= MoveType.CustomGCode)) ? OPTION_PACKED[t] : PHYSICS_IDLE_PACKED;
+      }
+      return;
+    }
+    const vals = ph.values, lo = ph.lo, span = ph.hi - lo, inv = span > 0 ? 255 / span : 0;
+    const lut = PHYSICS_LUT[ph.map], travelMode = ph.travel;
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      if (t === MoveType.Noop) { words[base + i] = DUMMY_PACKED; continue; }
+      const extr = t === MoveType.Extrude, travel = t === MoveType.Travel;
+      if (!(extr || (travel && travelMode)) || (extr && travelMode)) {
+        words[base + i] = travel || t === MoveType.Wipe || (t >= MoveType.Retract && t <= MoveType.CustomGCode) ? OPTION_PACKED[t] : PHYSICS_IDLE_PACKED;
+        continue;
+      }
+      if (travel && !(vals[i] > 0.02)) { words[base + i] = TRAVEL_PACKED; continue; }
+      const u = inv > 0 ? (vals[i] - lo) * inv : 0;
+      words[base + i] = lut[u <= 0 ? 0 : u >= 255 ? 255 : u | 0];
+    }
+    return;
+  }
+
+  if (view === 'speed' || view === 'actual_speed') {
+    const arr = view === 'speed' ? d.feed : d.actual;
+    const has = arr.length > 0;
+    const { lut, min, invSpan } = (view === 'speed' ? r.speed : r.actualSpeed).getLut();
+    const maxI = lut.length - 1;
+    const def = lut[0];
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      if (t >= MoveType.Travel) {
+        if (!has || invSpan === 0) { words[base + i] = def; continue; }
+        let idx = ((arr[i] - min) * invSpan + 0.5) | 0;
+        if (idx < 0) idx = 0; else if (idx > maxI) idx = maxI;
+        words[base + i] = lut[idx];
+      } else words[base + i] = OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  if (view === 'height' || view === 'width') {
+    const arr = view === 'height' ? d.height : d.width;
+    const { lut, min, invSpan } = (view === 'height' ? r.height : r.width).getLut();
+    const maxI = lut.length - 1;
+    const def = lut[0];
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      if (t === MoveType.Extrude) {
+        if (invSpan === 0) { words[base + i] = def; continue; }
+        let idx = ((arr[i] - min) * invSpan + 0.5) | 0;
+        if (idx < 0) idx = 0; else if (idx > maxI) idx = maxI;
+        words[base + i] = lut[idx];
+      } else words[base + i] = OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  if (view === 'flow' || view === 'actual_flow') {
+    const mm3 = d.mm3, spd = view === 'flow' ? d.feed : d.actual;
+    const has = spd.length > 0;
+    const { lut, min, invSpan } = (view === 'flow' ? r.flow : r.actualFlow).getLut();
+    const maxI = lut.length - 1;
+    const def = lut[0];
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      if (t === MoveType.Extrude) {
+        if (!has || invSpan === 0) { words[base + i] = def; continue; }
+        let idx = ((mm3[i] * spd[i] - min) * invSpan + 0.5) | 0;
+        if (idx < 0) idx = 0; else if (idx > maxI) idx = maxI;
+        words[base + i] = lut[idx];
+      } else words[base + i] = OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  if (view === 'acceleration' || view === 'jerk' || view === 'fan' || view === 'temperature' || view === 'pressure_advance') {
+    const allMove = view === 'acceleration' || view === 'jerk';
+    const src = view === 'acceleration' ? s.accel : view === 'jerk' ? s.jerk : view === 'fan' ? s.fan : view === 'temperature' ? s.temp : s.pa;
+    const range = view === 'acceleration' ? r.acceleration : view === 'jerk' ? r.jerk : view === 'fan' ? r.fan : view === 'temperature' ? r.temperature : r.pa;
+    const stateColors = new Uint32Array(src.length);
+    for (let k = 0; k < src.length; ++k) stateColors[k] = range.packedAt(src[k]);
+    if (allMove) {
+      for (let i = from; i < to; ++i) {
+        const t = ty[i] & 0x7f;
+        words[base + i] = t >= MoveType.Travel ? stateColors[stArr[i]] : OPTION_PACKED[t];
+      }
+    } else {
+      for (let i = from; i < to; ++i) {
+        const t = ty[i] & 0x7f;
+        words[base + i] = t === MoveType.Extrude ? stateColors[stArr[i]] : OPTION_PACKED[t];
+      }
+    }
+    return;
+  }
+
+  if (view === 'layer_time' || view === 'layer_time_log') {
+    const range = view === 'layer_time' ? r.layerTime : r.layerTimeLog;
+    const layers = d.layers, nLayers = layers.length, nLay = d.layerTimes.length;
+    const layColors = new Uint32Array(Math.max(1, nLay));
+    for (let k = 0; k < nLay; ++k) layColors[k] = range.packedAt(d.layerTimes[k] ?? 0);
+    const def = range.packedAt(0);
+    let lay = d.layerAt(from);
+    let layEnd = lay + 1 < nLayers ? layers[lay + 1].first : Infinity;
+    let layCol = lay < nLay ? layColors[lay] : def;
+    for (let i = from; i < to; ++i) {
+      if (i >= layEnd) {
+        while (lay + 1 < nLayers && i >= layers[lay + 1].first) ++lay;
+        layEnd = lay + 1 < nLayers ? layers[lay + 1].first : Infinity;
+        layCol = lay < nLay ? layColors[lay] : def;
+      }
+      const t = ty[i] & 0x7f;
+      words[base + i] = t === MoveType.Extrude ? layCol : OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  if (view === 'filament') {
+    const palSrc = c.colorPrintColors.length ? c.colorPrintColors : c.extruderColors;
+    const pal = new Uint32Array(Math.max(1, palSrc.length));
+    for (let k = 0; k < palSrc.length; ++k) pal[k] = packRGB(palSrc[k]);
+    if (!palSrc.length) pal[0] = DUMMY_PACKED;
+    const cpArr = d.cp, hasCp = cpArr.length > 0, cpOpt = d.colorPrintOptionLayers;
+    const hasOpt = cpOpt.size > 0, palLen = pal.length;
+    const layers = d.layers, nLayers = layers.length;
+    let lay = hasOpt ? d.layerAt(from) : 0;
+    let layEnd = hasOpt && lay + 1 < nLayers ? layers[lay + 1].first : Infinity;
+    let optLay = hasOpt && cpOpt.has(lay);
+    for (let i = from; i < to; ++i) {
+      if (i >= layEnd) {
+        while (lay + 1 < nLayers && i >= layers[lay + 1].first) ++lay;
+        layEnd = lay + 1 < nLayers ? layers[lay + 1].first : Infinity;
+        optLay = cpOpt.has(lay);
+      }
+      const t = ty[i] & 0x7f;
+      if (t === MoveType.Extrude || t === MoveType.Travel) {
+        words[base + i] = optLay ? DUMMY_PACKED : pal[hasCp ? cpArr[i] % palLen : 0];
+      } else words[base + i] = OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  if (view === 'clearance') {
+    const sc = c.clearance ?? { margin: 0.3, floor: 1 };
+    const clr = d.clearance, has = clr.length > 0;
+    const nanPacked = packRGB([128, 128, 128]);
+    const redPacked = packRGB([220, 55, 45]);
+    const greenPacked = packRGB([35, 175, 100]);
+    const floor = Math.max(sc.floor, 0.001);
+    const margin = Math.min(Math.max(sc.margin, 0.001), floor);
+    const invM = 1 / margin, invF = 1 / Math.max(floor - margin, 1e-6);
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      if (t >= MoveType.Travel) {
+        if (!has) { words[base + i] = nanPacked; continue; }
+        const v = clr[i];
+        if (Number.isNaN(v)) words[base + i] = nanPacked;
+        else if (v <= 0) words[base + i] = redPacked;
+        else if (v >= floor) words[base + i] = greenPacked;
+        else if (v < margin) {
+          const u = Math.fround(v * invM);
+          words[base + i] = (Math.trunc(220 + u * 25) | (Math.trunc(55 + u * 125) << 8) | (45 << 16) | 0xff000000) >>> 0;
+        } else {
+          const u = Math.fround((v - margin) * invF);
+          words[base + i] = (Math.trunc(245 - u * 210) | (Math.trunc(180 - u * 5) << 8) | (Math.trunc(45 + u * 55) << 16) | 0xff000000) >>> 0;
+        }
+      } else words[base + i] = OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  if (view === 'visible_lines') {
+    const change = d.visibleLines?.change;
+    const lineColors = LINE_CHANGES.map((b) => packRGB(b.color));
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      if (t !== MoveType.Extrude) { words[base + i] = OPTION_PACKED[t]; continue; }
+      const v = change ? change[i] : NaN;
+      const k = Number.isNaN(v) ? -1 : LINE_CHANGES.findIndex((b) => v < b.upTo);
+      words[base + i] = k < 0 ? NONPLANAR_PLANAR_PACKED : lineColors[k];
+    }
+    return;
+  }
+
+  if (view === 'nonplanar') {
+    const np = c.nonplanar;
+    if (np === 'bead_height' || np === 'slope') {
+      const src = np === 'bead_height' ? d.height : d.slope;
+      const { lut, min, invSpan } = (np === 'bead_height' ? r.beadHeight : r.slope).getLut();
+      const maxI = lut.length - 1, def = lut[0];
+      for (let i = from; i < to; ++i) {
+        const t = ty[i] & 0x7f;
+        if (t === MoveType.Extrude) {
+          if (s.shell[stArr[i]] === 0xff) { words[base + i] = NONPLANAR_PLANAR_PACKED; continue; }
+          if (!src || invSpan === 0) { words[base + i] = def; continue; }
+          let idx = ((src[i] - min) * invSpan + 0.5) | 0;
+          if (idx < 0) idx = 0; else if (idx > maxI) idx = maxI;
+          words[base + i] = lut[idx];
+        } else words[base + i] = t === MoveType.Travel ? TRAVEL_PACKED : OPTION_PACKED[t];
+      }
+      return;
+    }
+    const nSt = s.shell.length;
+    const stCol = new Uint32Array(nSt);
+    for (let k = 0; k < nSt; ++k) {
+      if (s.shell[k] === 0xff) stCol[k] = NONPLANAR_PLANAR_PACKED;
+      else if (np === 'curved') stCol[k] = CURVED_PACKED;
+      else if (np === 'band') stCol[k] = s.band[k] < 0 ? NONPLANAR_NEG_PACKED : NONPLANAR_PACKED[s.band[k] % NONPLANAR_HUES];
+      else if (np === 'patch') stCol[k] = s.patch[k] < 0 ? NONPLANAR_NEG_PACKED : NONPLANAR_PACKED[s.patch[k] % NONPLANAR_HUES];
+      else stCol[k] = r.shell.packedAt(s.shell[k]);
+    }
+    for (let i = from; i < to; ++i) {
+      const t = ty[i] & 0x7f;
+      words[base + i] = t === MoveType.Extrude ? stCol[stArr[i]] : OPTION_PACKED[t];
+    }
+    return;
+  }
+
+  for (let i = from; i < to; ++i) words[base + i] = DUMMY_PACKED;
 }

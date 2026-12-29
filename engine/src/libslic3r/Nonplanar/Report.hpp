@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@ namespace Slic3r::Nonplanar {
 
 class HeightField;
 struct PatchDiagnostics;
+struct StressAlignmentStats;
 
 struct ReportPatch
 {
@@ -82,6 +84,7 @@ struct ReportObject
     std::string planar_limit, planar_reason;
     size_t      morph_hit_moves = 0;
     double      cap_requested = 0.;
+    std::shared_ptr<const StressAlignmentStats> stress;
 
     double curved_share() const {
         if (mode == "nonplanar_top") return curved_tops.area_fraction;

@@ -32,6 +32,7 @@ export interface ProjectItem {
   partTris?: number[];
   // The primary mesh of this build item appears first in the items array.
   part?: { parent: number; type: VolumeType; seamMode?: SeamMode };
+  partName?: string;
 }
 
 export type ArchivePaint = Partial<Record<'support' | 'seam' | 'fuzzy' | 'color', Record<string, string>>>;
@@ -314,7 +315,7 @@ export async function readProject(file: File, objectsOnly = false): Promise<{ it
     const parent = items.length;
     const primary = parts[main];
     const extruder = primary.settings?.extruder ?? item.extruder;
-    items.push({ ...item, extruder, parts: parts.length, paint: primary.leaf.object.paint });
+    items.push({ ...item, extruder, parts: parts.length, paint: primary.leaf.object.paint, partName: primary.settings?.name });
     itemMeshes.push([primary.leaf]);
     for (const [k, { leaf, settings }] of parts.entries()) {
       if (k === main) continue;

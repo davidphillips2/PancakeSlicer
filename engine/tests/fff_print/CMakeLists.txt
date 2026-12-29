@@ -1,6 +1,11 @@
 add_executable(nonplanar_slice_tool nonplanar_slice_tool.cpp)
+target_compile_definitions(nonplanar_slice_tool PRIVATE CEREAL_RAPIDJSON_NAMESPACE=pancake_catalog_json)
 target_link_libraries(nonplanar_slice_tool test_common libslic3r)
 set_property(TARGET nonplanar_slice_tool PROPERTY FOLDER "tests")
+if (PANCAKE_JEMALLOC)
+    target_sources(nonplanar_slice_tool PRIVATE jemalloc.c)
+    target_link_libraries(nonplanar_slice_tool jemalloc)
+endif ()
 
 if (NOT BUILD_TESTS)
     orcaslicer_copy_test_dlls()
@@ -24,7 +29,6 @@ add_executable(${_TEST_NAME}_tests
 	test_gcodewriter.cpp
 	test_imex_mode_gcode.cpp
 	test_imex_slice_offset.cpp
-	test_model.cpp
 	test_multifilament.cpp
 	test_perimeters.cpp
 	test_precise_seam.cpp
@@ -40,9 +44,7 @@ add_executable(${_TEST_NAME}_tests
 	test_nonplanar_clearance.cpp
 	test_seam_placer.cpp
 	test_skirt_brim.cpp
-	test_slicing_pipeline_hook.cpp
 	test_support_material.cpp
-	test_texture_displacement.cpp
 	test_tree_support.cpp
 	test_trianglemesh.cpp
 	test_wipe.cpp
@@ -55,9 +57,11 @@ orcaslicer_copy_test_dlls()
 
 orcaslicer_discover_tests(${_TEST_NAME}_tests)
 
-add_executable(ns2_teacher ns2_teacher.cpp)
-target_link_libraries(ns2_teacher libslic3r)
-set_property(TARGET ns2_teacher PROPERTY FOLDER "tests")
+if (PANCAKE_ENABLE_RESEARCH_OPTIMIZERS)
+    add_executable(ns2_teacher ns2_teacher.cpp)
+    target_link_libraries(ns2_teacher libslic3r)
+    set_property(TARGET ns2_teacher PROPERTY FOLDER "tests")
+endif ()
 add_executable(parity_slice_tool parity_slice_tool.cpp)
 target_link_libraries(parity_slice_tool test_common libslic3r)
 set_property(TARGET parity_slice_tool PROPERTY FOLDER "tests")

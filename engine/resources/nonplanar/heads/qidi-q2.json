@@ -1,0 +1,23 @@
+{
+  "schema": "orca.head_envelope.v1",
+  "id": "qidi-q2",
+  "name": "QIDI Q2 stock toolhead",
+  "provenance": "QIDI Q2 stock toolhead. Contributed by szmidtpiotr in issue #35 (https://github.com/szmidtpiotr/qidi-q2-pancakeslicer, CC0). Caliper measurements of a stock Q2 (approximate) plus hotend dimensions from qidi-community/q2-cad. Measured: lower shroud 5-6 mm above the tip (CAD 4.4), 25-26 mm left/right (CAD 26.8), 16 mm front (CAD 17), 70 mm rear (CAD 69.8); X rail and belts 47 mm above the tip; silicone sock 3.8 mm above the tip (CAD 2.9). Shroud lowered to 3.5 mm and widened, and gantry lowered to 42 mm, for safety. Used without a collision on three test prints with the stock head (two domes and a 10 degree wave); the 15 and 23 degree waves were printed with the lower shroud and front cover removed. Measured with the 0.4 mm nozzle only; the 0.2, 0.6 and 0.8 mm profiles use the same model, untested. Nozzle-tip frame +X right, +Y rear, +Z up, mm. Not calibrated.",
+  "calibrated": false,
+  "nozzle": {
+    "tip_flat_radius": 0.75,
+    "allowance_radius": 3.0,
+    "allowance_height": 1.0
+  },
+  "margin": 0.3,
+  "lateral_margin": 0.3,
+  "boxes": [
+    {"name": "nozzle_0", "min": [-0.75, -0.75, 0], "max": [0.75, 0.75, 0.5], "nozzle": true},
+    {"name": "nozzle_1", "min": [-1.1, -1.1, 0.5], "max": [1.1, 1.1, 1], "nozzle": true},
+    {"name": "nozzle_2", "min": [-1.8, -1.8, 1], "max": [1.8, 1.8, 1.5], "nozzle": true},
+    {"name": "nozzle_3", "min": [-2.8, -2.8, 1.5], "max": [2.8, 2.8, 60], "nozzle": true},
+    {"name": "hotend", "min": [-8.5, -8.5, 2.0], "max": [8.5, 8.5, 60]},
+    {"name": "lower_shroud", "min": [-28.5, -19, 3.5], "max": [28.5, 74, 120]},
+    {"name": "x_gantry", "min": [0, -19, 42.0], "max": [0, 74, 120], "infinite_x": true}
+  ]
+}

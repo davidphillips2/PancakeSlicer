@@ -1,7 +1,8 @@
 package main
 
 import (
-	"archive/zip"
+	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -9,8 +10,8 @@ import (
 	"strings"
 )
 
-func savedProjectMethods(path string) (map[string]any, []map[string]any, error) {
-	archive, err := zip.OpenReader(path)
+func savedProjectMethods(ctx context.Context, path string) (map[string]any, []map[string]any, error) {
+	archive, err := openProject(ctx, path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -38,12 +39,14 @@ func savedProjectMethods(path string) (map[string]any, []map[string]any, error) 
 			return nil, nil, fmt.Errorf("project method metadata exceeds 32 MiB")
 		}
 		if name == "metadata/project_settings.config" {
-			var config map[string]any
+			var config map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &config); err != nil {
 				return nil, nil, err
 			}
 			for _, key := range []string{"nonplanar_mode", "nonplanar_wave"} {
-				if value, ok := config[key]; ok {
+				if raw, ok := config[key]; ok {
+					var value any
+					json.Unmarshal(raw, &value)
 					if text, ok := value.(string); ok {
 						value = migratedMethod(text)
 					}
@@ -52,7 +55,7 @@ func savedProjectMethods(path string) (map[string]any, []map[string]any, error) 
 			}
 			continue
 		}
-		decoder := xml.NewDecoder(strings.NewReader(string(raw)))
+		decoder := archive.decoder(bytes.NewReader(raw))
 		for {
 			token, err := decoder.Token()
 			if err == io.EOF {

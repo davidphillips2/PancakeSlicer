@@ -1,9 +1,11 @@
 :where(.orca-parity) .process-preset-picker { flex: 1; min-width: 0; }
-:where(.orca-parity) .surface-notice, :where(.orca-parity) .surface-why { margin: 4px 8px; color: var(--ink-2); font: var(--t-small); }
-:where(.orca-parity) .surface-segments { display: flex; min-width: 0; }
-:where(.orca-parity) .surface-segments > button { padding: 0 8px; }
-:where(.orca-parity) .surface-result { padding: 8px; color: var(--ink); font: var(--t-small); }
-:where(.orca-parity) .surface-result-item + .surface-result-item { margin-top: 8px; }
-:where(.orca-parity) .surface-result-title { font-weight: 600; overflow-wrap: anywhere; }
-:where(.orca-parity) .surface-result-reason { margin: 4px 0 0; color: var(--ink-2); overflow-wrap: anywhere; }
-:where(.orca-parity) .surface-result-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+:where(.orca-parity) .surface-why { margin: 4px 8px; color: var(--ink-2); font: var(--t-small); }
+:where(.orca-parity) .stress-file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--t-body); }
+:where(.orca-parity) .stress-summary { font: var(--t-body); font-variant-numeric: tabular-nums; white-space: nowrap; }
+:where(.orca-parity) .stress-problem { margin: 0; padding: var(--s-2) var(--space-section, var(--s-5)) var(--s-2) var(--row-inset, var(--space-section, var(--s-5))); color: var(--danger); }
+:where(.orca-parity) .loads-row .opt-field > .btn { flex: none; width: auto; min-width: 0; padding: 0 var(--s-3); }
+:where(.orca-parity) .heat-scale { display: flex; align-items: center; gap: var(--s-2); }
+:where(.orca-parity) .heat-bar { flex: 1; min-width: 40px; height: 8px; }
+:where(.orca-parity) .wall-scale { display: flex; gap: var(--s-4); }
+:where(.orca-parity) .wall-scale > span { display: inline-flex; align-items: center; gap: var(--s-1); }
+:where(.orca-parity) .wall-scale i { width: 10px; height: 10px; }

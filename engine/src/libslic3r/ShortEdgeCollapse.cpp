@@ -4,6 +4,9 @@
 #include "libslic3r/NormalUtils.hpp"
 
 #include <cstddef>
+#include <cstdint>
+#include <numeric>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <random>
@@ -12,24 +15,25 @@
 
 namespace Slic3r {
 
-void its_short_edge_collpase(indexed_triangle_set &mesh, size_t target_triangle_count) {
-    std::vector<size_t> vertices_index_mapping(mesh.vertices.size());
-    for (size_t idx = 0; idx < vertices_index_mapping.size(); ++idx) {
-        vertices_index_mapping[idx] = idx;
-    }
-    std::vector<size_t> flatten_queue;
-    auto get_final_index = [&vertices_index_mapping, &flatten_queue](const size_t &orig_index) {
-        flatten_queue.clear();
-        size_t idx = orig_index;
-        while (vertices_index_mapping[idx] != idx) {
-            flatten_queue.push_back(idx);
-            idx = vertices_index_mapping[idx];
-        }
-        for (size_t i : flatten_queue) {
-            vertices_index_mapping[i] = idx;
-        }
-        return idx;
+static inline void prefetch(const void *address)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(address);
+#else
+    (void) address;
+#endif
+}
 
+void its_short_edge_collpase(indexed_triangle_set &mesh, size_t target_triangle_count) {
+    std::vector<uint32_t> vertices_index_mapping(mesh.vertices.size());
+    std::iota(vertices_index_mapping.begin(), vertices_index_mapping.end(), 0u);
+    auto get_final_index = [&vertices_index_mapping](uint32_t orig_index) {
+        uint32_t idx = orig_index;
+        while (vertices_index_mapping[idx] != idx)
+            idx = vertices_index_mapping[idx];
+        while (vertices_index_mapping[orig_index] != idx)
+            orig_index = std::exchange(vertices_index_mapping[orig_index], idx);
+        return idx;
     };
 
     std::vector<bool> face_removal_flags(mesh.indices.size(), false);
@@ -75,11 +79,10 @@ void its_short_edge_collpase(indexed_triangle_set &mesh, size_t target_triangle_
     };
 
     std::mt19937_64 generator { 27644437 };
-    std::vector<size_t> face_indices(mesh.indices.size());
-    for (size_t idx = 0; idx < face_indices.size(); ++idx) {
-        face_indices[idx] = idx;
-    }
-    std::vector<size_t> tmp_face_indices(mesh.indices.size());
+    std::vector<uint32_t> face_indices(mesh.indices.size());
+    std::iota(face_indices.begin(), face_indices.end(), 0u);
+    std::vector<uint32_t> tmp_face_indices;
+    tmp_face_indices.reserve(mesh.indices.size());
 
     float decimation_ratio = 1.0f;
     float edge_len = 0.2f;
@@ -91,7 +94,17 @@ void its_short_edge_collpase(indexed_triangle_set &mesh, size_t target_triangle_
         std::shuffle(face_indices.begin(), face_indices.end(), generator);
         
         int allowed_face_removals = int(face_indices.size()) - int(target_triangle_count);
-        for (const size_t &face_idx : face_indices) {
+        for (size_t position = 0; position < face_indices.size(); ++position) {
+            if (position + 32 < face_indices.size())
+                prefetch(&mesh.indices[face_indices[position + 32]]);
+            if (position + 16 < face_indices.size()) {
+                const Vec3i32 &ahead = mesh.indices[face_indices[position + 16]];
+                for (int i = 0; i < 3; ++i) {
+                    prefetch(&vertices_index_mapping[ahead[i]]);
+                    prefetch(&mesh.vertices[ahead[i]]);
+                }
+            }
+            const size_t face_idx = face_indices[position];
             if (face_removal_flags[face_idx]) {
                 continue;
             }

@@ -29,6 +29,7 @@ import (
 type JobRequest struct {
 	IgnoredSettings        []string         `json:"ignored_settings,omitempty"`
 	AutoOrient             bool             `json:"auto_orient,omitempty"`
+	LowMemory              bool             `json:"low_memory,omitempty"`
 	Library                *resolve.Request `json:"library,omitempty"`
 	Submission             *submittedConfig `json:"submission,omitempty"`
 	SourcePlates           []projectPlate   `json:"source_plates,omitempty"`
@@ -59,6 +60,9 @@ type JobRequest struct {
 	TextSurface            []string         `json:"text_surface,omitempty"`
 	ExportFormat           string           `json:"export_format,omitempty"`
 	DracoBits              int              `json:"draco_bits,omitempty"`
+	StepLinearDeflection   float64          `json:"step_linear_deflection,omitempty"`
+	StepAngleDeflection    float64          `json:"step_angle_deflection,omitempty"`
+	StepSplitCompound      bool             `json:"step_split_compound,omitempty"`
 	Printer                string           `json:"printer"`
 	Process                string           `json:"process"`
 	Filaments              []string         `json:"filaments"`
@@ -71,6 +75,7 @@ type JobRequest struct {
 	ProjectSettings        [][2]string      `json:"project_settings,omitempty"`
 	ForcePlanar            bool             `json:"force_planar,omitempty"`
 	Floating               bool             `json:"floating,omitempty"`
+	Stiffness              bool             `json:"stiffness,omitempty"`
 	Calib                  string           `json:"calib,omitempty"`
 	CalibParams            string           `json:"calib_params,omitempty"`
 	CalibHead              string           `json:"calib_head,omitempty"`
@@ -79,6 +84,8 @@ type JobRequest struct {
 	Session                string           `json:"session,omitempty"`
 	SliceGroup             string           `json:"slice_group,omitempty"`
 	PreviewBudget          float64          `json:"preview_budget,omitempty"`
+	Live                   bool             `json:"live,omitempty"`
+	Focus                  *float64         `json:"focus,omitempty"`
 }
 
 type Event struct {
@@ -110,6 +117,7 @@ type Job struct {
 	IdempotencyKey string
 	RetryOf        string
 	Created        time.Time
+	background     bool
 
 	nextEvent      int
 	queuePosition  int
@@ -122,7 +130,18 @@ type Job struct {
 	clearanceOnce sync.Once
 	clearance     clearanceVerdict
 
+	objectsOnce sync.Once
+	objects     []PrintObject
+
+	printMu sync.Mutex
+	print   *printRecord
+
+	inputs  map[string]string
+	movesMu sync.Mutex
+
 	mu            sync.Mutex
+	frame         *liveFrame
+	frameSeq      uint64
 	transitions   []JobTransition
 	transitionSeq uint64
 	state         JobState
@@ -143,6 +162,8 @@ type Job struct {
 	progress      *float64
 	send          *Transfer
 	resultReady   bool
+	claimed       bool
+	watchers      int
 }
 
 type JobView struct {
@@ -160,7 +181,7 @@ type JobView struct {
 	Request        JobRequest      `json:"request"`
 	DownloadURL    string          `json:"download_url,omitempty"`
 	EventsURL      string          `json:"events_url"`
-	Slice          json.RawMessage `json:"record,omitempty"`
+	Slice          json.RawMessage `json:"record,omitempty" doc:"The engine's full record. stiffness is in it when the slice asked for it"`
 	Filename       string          `json:"filename,omitempty"`
 	RetryOf        string          `json:"retry_of,omitempty"`
 	QueuePosition  int             `json:"queue_position"`
@@ -318,6 +339,10 @@ func (j *Job) writeSettings() error {
 func keyArgs(j *Job, args []string) []string {
 	out := make([]string, 0, len(args)+2*len(j.Request.Overrides))
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--stage-cache-max-mb" {
+			i++
+			continue
+		}
 		if args[i] == "--set-file" && i+1 < len(args) {
 			for _, kv := range j.Request.Overrides {
 				out = append(out, "--set", kv[0]+"="+kv[1])
@@ -343,6 +368,15 @@ func (j *Job) PiecePath(side string) string {
 }
 
 func (j *Job) MovesPath() string { return filepath.Join(j.Dir, "moves.bin") }
+
+func (j *Job) plainMoves() error {
+	j.movesMu.Lock()
+	defer j.movesMu.Unlock()
+	if _, err := os.Stat(j.MovesPath()); err == nil {
+		return nil
+	}
+	return stripExtendedMoves(j.ExtendedMovesPath(), j.MovesPath())
+}
 
 func (j *Job) ExplodedDir() string { return filepath.Join(j.Dir, "exploded") }
 
@@ -399,6 +433,7 @@ type JobManager struct {
 	pending       []*queuedJob
 	active        int
 	stages        *stageHistory
+	warm          liveEngines
 	wg            sync.WaitGroup
 	mu            sync.Mutex
 	jobs          map[string]*Job
@@ -406,6 +441,7 @@ type JobManager struct {
 	idempotency   map[string]*idempotencyEntry
 	stop          chan struct{}
 	reaped        chan struct{}
+	retuned       chan struct{}
 	closing       bool
 	uploads       map[string]*Job
 	buckets       map[string]tokenBucket
@@ -431,7 +467,7 @@ func NewJobManager(cfg Config) (*JobManager, error) {
 	if cfg.NativeHealth == nil {
 		cfg.NativeHealth = newEngineHealth(cfg)
 	}
-	m := &JobManager{cfg: cfg, jobs: map[string]*Job{}, expired: map[string]time.Time{}, idempotency: map[string]*idempotencyEntry{}, stop: make(chan struct{}), reaped: make(chan struct{}), uploads: map[string]*Job{}, buckets: map[string]tokenBucket{}, stages: &stageHistory{durations: map[string]float64{}}}
+	m := &JobManager{cfg: cfg, jobs: map[string]*Job{}, expired: map[string]time.Time{}, idempotency: map[string]*idempotencyEntry{}, stop: make(chan struct{}), reaped: make(chan struct{}), retuned: make(chan struct{}, 1), uploads: map[string]*Job{}, buckets: map[string]tokenBucket{}, stages: &stageHistory{durations: map[string]float64{}}}
 	if err := m.restoreJobs(); err != nil {
 		return nil, err
 	}
@@ -439,20 +475,32 @@ func NewJobManager(cfg Config) (*JobManager, error) {
 	m.dispatchLocked()
 	m.mu.Unlock()
 	go m.reap()
-	if jobResultWarm != nil {
-		go jobResultWarm(m)
-	}
+	go warmJobResults(m)
+	cfg.Live.onChange(m.retune)
 	return m, nil
 }
 
-func (m *JobManager) NewJob(client string) (*Job, error) {
+func (m *JobManager) retune(before, after *Config) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.newJobLocked(client)
+	m.dispatchLocked()
+	m.mu.Unlock()
+	if before.ResultCacheMB != after.ResultCacheMB {
+		m.resizeResults(after.ResultCacheMB)
+	}
+	select {
+	case m.retuned <- struct{}{}:
+	default:
+	}
 }
 
-func (m *JobManager) newJobLocked(client string) (*Job, error) {
-	if err := m.admitLocked(client); err != nil {
+func (m *JobManager) NewJob(client string, background bool) (*Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.newJobLocked(client, background)
+}
+
+func (m *JobManager) newJobLocked(client string, background bool) (*Job, error) {
+	if err := m.admitLocked(client, background); err != nil {
 		return nil, err
 	}
 
@@ -467,7 +515,7 @@ func (m *JobManager) newJobLocked(client string) (*Job, error) {
 			return nil, errors.Join(err, os.RemoveAll(dir))
 		}
 	}
-	j := &Job{ID: id, Client: client, Dir: dir, Created: time.Now(), state: StateIdle, changed: make(chan struct{}), stageHistory: m.stages, stageDurations: map[string]float64{}}
+	j := &Job{ID: id, Client: client, Dir: dir, Created: time.Now(), background: background, state: StateIdle, changed: make(chan struct{}), stageHistory: m.stages, stageDurations: map[string]float64{}}
 	m.uploads[id] = j
 	return j, nil
 }
@@ -501,7 +549,7 @@ func (m *JobManager) Start(j *Job) error {
 	if m.cfg.Metrics {
 		m.submitted++
 	}
-	var superseded []*Job
+	superseded := m.retireSpeculativeLocked(j)
 	if g := j.Request.SliceGroup; g != "" && !batchJob(j) {
 		for _, o := range m.jobs {
 			if o != j && o.Request.SliceGroup == g && o.Request.Session == j.Request.Session && !batchJob(o) {
@@ -512,6 +560,7 @@ func (m *JobManager) Start(j *Job) error {
 		}
 	}
 	m.dispatchLocked()
+	m.expectWatcher(j)
 	if len(superseded) > 0 {
 		go func() {
 			for _, o := range superseded {
@@ -632,60 +681,75 @@ func (m *JobManager) Shutdown() {
 	m.mu.Unlock()
 	<-m.reaped
 	m.wg.Wait()
+	m.closeLive()
 }
 
 func (m *JobManager) Cleanup() {}
 
 func (m *JobManager) reap() {
 	defer close(m.reaped)
-	interval := time.Minute
-	if m.cfg.DiskQuota > 0 {
-		interval = 5 * time.Second
+	interval := func() time.Duration {
+		if m.cfg.live().DiskQuota > 0 {
+			return 5 * time.Second
+		}
+		return time.Minute
 	}
-	t := time.NewTicker(interval)
+	t := time.NewTicker(interval())
 	defer t.Stop()
 	for {
 		select {
 		case <-m.stop:
 			return
+		case <-m.retuned:
+			t.Reset(interval())
+			m.expire(time.Now())
 		case now := <-t.C:
-			m.mu.Lock()
-			if err := m.quotaLocked(); err != nil {
-				logError("job quota: %v", err)
-			}
-			for client, bucket := range m.buckets {
-				if now.Sub(bucket.at).Seconds()*m.cfg.SubmitRate >= float64(m.cfg.SubmitBurst) {
-					delete(m.buckets, client)
-				}
-			}
-			m.mu.Unlock()
-			var old []*Job
-			m.mu.Lock()
-			for id, retainUntil := range m.expired {
-				if !now.Before(retainUntil) {
-					delete(m.expired, id)
-				}
-			}
-			for _, j := range m.jobs {
-				j.mu.Lock()
-				if m.cfg.JobTTL > 0 && j.state.Finished() && now.Sub(j.finished) > m.cfg.JobTTL {
-					old = append(old, j)
-				}
-				j.mu.Unlock()
-			}
-			m.mu.Unlock()
-			for _, j := range old {
-				m.mu.Lock()
-				if m.jobs[j.ID] == j {
-					if err := m.removeLocked(j); err != nil {
-						logError("expire job %s: %v", j.ID, err)
-					} else {
-						m.expired[j.ID] = now.Add(max(m.cfg.JobTTL, time.Hour))
-					}
-				}
-				m.mu.Unlock()
+			m.expire(now)
+		}
+	}
+}
+
+func (m *JobManager) expire(now time.Time) {
+	baseTTL := m.cfg.live().JobTTL
+	m.mu.Lock()
+	if err := m.quotaLocked(); err != nil {
+		logError("job quota: %v", err)
+	}
+	for client, bucket := range m.buckets {
+		if now.Sub(bucket.at).Seconds()*m.cfg.SubmitRate >= float64(m.cfg.SubmitBurst) {
+			delete(m.buckets, client)
+		}
+	}
+	m.mu.Unlock()
+	var old []*Job
+	m.mu.Lock()
+	for id, retainUntil := range m.expired {
+		if !now.Before(retainUntil) {
+			delete(m.expired, id)
+		}
+	}
+	for _, j := range m.jobs {
+		j.mu.Lock()
+		ttl := baseTTL
+		if j.speculativeLocked() && (ttl == 0 || ttl > speculativeTTL) {
+			ttl = speculativeTTL
+		}
+		if ttl > 0 && j.state.Finished() && now.Sub(j.finished) > ttl {
+			old = append(old, j)
+		}
+		j.mu.Unlock()
+	}
+	m.mu.Unlock()
+	for _, j := range old {
+		m.mu.Lock()
+		if m.jobs[j.ID] == j {
+			if err := m.removeLocked(j); err != nil {
+				logError("expire job %s: %v", j.ID, err)
+			} else {
+				m.expired[j.ID] = now.Add(max(baseTTL, time.Hour))
 			}
 		}
+		m.mu.Unlock()
 	}
 }
 
@@ -742,6 +806,18 @@ func (m *JobManager) toolArgs(j *Job) []string {
 		"--process", r.Process,
 	}
 	args = append(args, stageCacheArgs(m)...)
+	if (r.LowMemory || m.cfg.live().LowMemory) && engineOffers(m.cfg.Tool, "--low-memory") {
+		args = append(args, "--low-memory")
+	}
+	if r.StepLinearDeflection > 0 {
+		args = append(args, "--step-linear-deflection", strconv.FormatFloat(r.StepLinearDeflection, 'f', -1, 64))
+	}
+	if r.StepAngleDeflection > 0 {
+		args = append(args, "--step-angle-deflection", strconv.FormatFloat(r.StepAngleDeflection, 'f', -1, 64))
+	}
+	if r.StepSplitCompound {
+		args = append(args, "--step-split-compound")
+	}
 	if r.AutoOrient {
 		args = append(args, "--auto-orient")
 	}
@@ -762,7 +838,11 @@ func (m *JobManager) toolArgs(j *Job) []string {
 		return append(args, flag, filepath.Join(in, r.Files[0]))
 	}
 	if r.Cut != "" {
-		args = append(args, "--cut-only", r.Cut, "--cut-keep", r.CutKeep, "-o", j.OutputPath("stl"))
+		output := "stl"
+		if r.Output == "3mf" {
+			output = "3mf"
+		}
+		args = append(args, "--cut-only", r.Cut, "--cut-keep", r.CutKeep, "-o", j.OutputPath(output))
 		if r.CutPlaceLower {
 			args = append(args, "--cut-place-lower")
 		}
@@ -790,8 +870,12 @@ func (m *JobManager) toolArgs(j *Job) []string {
 	if r.WipeTower {
 		return append(args, "--wipe-tower-only", j.OutputPath("json"), "--plate", filepath.Join(in, "plate.json"))
 	}
-	if r.Output == "plan-tops" {
-		args = append(args, "--plan-tops", j.OutputPath("json"))
+	if r.Output == "plan-tops" || r.Output == "stress-preview" || r.Output == "strength-orient" {
+		flag := "--" + r.Output
+		if r.Output == "strength-orient" {
+			flag = "--orient-for-strength"
+		}
+		args = append(args, flag, j.OutputPath("json"))
 		if r.Plate {
 			return append(args, "--plate", filepath.Join(in, "plate.json"))
 		}
@@ -810,6 +894,9 @@ func (m *JobManager) toolArgs(j *Job) []string {
 	} else {
 		args = append(args, "--json", j.OutputPath("json"), "-o", j.OutputPath("gcode"))
 		args = append(args, "--surface-grid")
+		if r.Calib == "" && engineOffers(m.cfg.Tool, "--preflight-json") {
+			args = append(args, "--preflight-json", j.OutputPath("preflight.json"))
+		}
 	}
 	if r.Output == "gcode.3mf" {
 		args = append(args, "--gcode-3mf", j.OutputPath("gcode.3mf"))
@@ -822,6 +909,9 @@ func (m *JobManager) toolArgs(j *Job) []string {
 	}
 	if r.Floating {
 		args = append(args, "--floating")
+	}
+	if r.Stiffness {
+		args = append(args, "--stiffness")
 	}
 	if r.AllowMixedTemperatures {
 		args = append(args, "--allow-mixed-temperatures")
@@ -872,8 +962,9 @@ func (m *JobManager) run(ctx context.Context, j *Job) {
 
 func (m *JobManager) execute(ctx context.Context, j *Job) {
 	cancel := func() {}
-	if m.cfg.JobTimeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, m.cfg.JobTimeout)
+	live := m.cfg.live()
+	if live.JobTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, live.JobTimeout)
 	}
 	defer cancel()
 	if j.Request.SupportFins {
@@ -892,7 +983,7 @@ func (m *JobManager) execute(ctx context.Context, j *Job) {
 	args := m.toolArgs(j)
 	j.log("server", "nonplanar_slice_tool "+quoteArgs(args))
 	j.log("server", fmt.Sprintf("argv_chars %d", len(m.cfg.Tool)+1+len(quoteArgs(args))))
-	if jobResultGet != nil && jobResultGet(m, j, args) {
+	if restoreJobResult(m, j, args) {
 		return
 	}
 	if overlayOutput(j.Request.Output) && m.previewCached(j, args) {
@@ -908,104 +999,94 @@ func (m *JobManager) execute(ctx context.Context, j *Job) {
 		j.failWith("slice_setup_failed", "cannot copy the user heads: "+err.Error())
 		return
 	}
-	cmd, commandErr := lineBufferedCommand(ctx, m.cfg.Tool, args)
-	if commandErr != nil {
-		j.failWith("slice_setup_failed", sanitizeToolError(commandErr))
-		return
-	}
-	cmd.Dir = j.Dir
-	cmd.Env = engineEnv(filepath.Join(j.Dir, "tmp"))
-	if err := limitJobMemory(cmd); err != nil {
-		j.failWith("slice_setup_failed", err.Error())
-		return
-	}
-	configureJobProcess(cmd)
-	cmd.WaitDelay = 5 * time.Second
-	stdout, stderr := newSpool(), newSpool()
-	defer stdout.Close()
-	defer stderr.Close()
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if !j.setState(StateSlicing, "") {
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		switch {
-		case errors.Is(ctx.Err(), context.Canceled):
-			j.setState(StateCancelled, "cancelled before the slicer started")
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			j.failWith("slice_timeout", "slicing exceeded the time limit")
-		default:
-			j.failWith("slice_setup_failed", "cannot start the slicer: "+sanitizeToolError(err))
-		}
-		return
-	}
 	var rotation []float64
 	var scores []map[string]any
 	var pieces []map[string]any
 	var meshRecord []byte
 	var lastErr lastLines
-	var readers, published sync.WaitGroup
+	var published sync.WaitGroup
 	var previewStarted bool
-	readers.Add(2)
-	go func() {
-		defer readers.Done()
-		scanLines(stdout, func(l string) {
-			j.log("stdout", l)
-			if l == "progress json 100" && !previewStarted && previewableRequest(j.Request) {
-				previewStarted = true
-				published.Add(1)
-				go func() {
-					defer published.Done()
-					m.publishResult(j)
-				}()
+	onOutput := func(l string) {
+		j.log("stdout", l)
+		if l == "progress json 100" && !previewStarted && previewableRequest(j.Request) {
+			previewStarted = true
+			published.Add(1)
+			go func() {
+				defer published.Done()
+				m.publishResult(j)
+			}()
+		}
+		if j.Request.MeshOp != "" && strings.HasPrefix(l, "{") && json.Valid([]byte(l)) {
+			meshRecord = []byte(l)
+		}
+		if j.Request.OrientScores {
+			if score := orientScoreLine(l); score != nil {
+				scores = append(scores, score)
 			}
-			if j.Request.MeshOp != "" && strings.HasPrefix(l, "{") && json.Valid([]byte(l)) {
-				meshRecord = []byte(l)
-			}
-			if j.Request.OrientScores {
-				if score := orientScoreLine(l); score != nil {
-					scores = append(scores, score)
-				}
-			}
-			if j.Request.Orient && strings.HasPrefix(l, "auto_orient_rotation ") {
-				fields := strings.Fields(l)[1:]
-				if len(fields) == 9 {
-					values := make([]float64, 9)
-					for i, field := range fields {
-						value, err := strconv.ParseFloat(field, 64)
-						if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
-							return
-						}
-						values[i] = value
+		}
+		if j.Request.Orient && strings.HasPrefix(l, "auto_orient_rotation ") {
+			fields := strings.Fields(l)[1:]
+			if len(fields) == 9 {
+				values := make([]float64, 9)
+				for i, field := range fields {
+					value, err := strconv.ParseFloat(field, 64)
+					if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+						return
 					}
-					rotation = values
+					values[i] = value
+				}
+				rotation = values
+			}
+		}
+		if f := strings.Fields(l); j.Request.Cut != "" && len(f) == 8 && f[0] == "cut_piece" && f[2] == "triangles" && f[4] == "open_edges" && f[6] == "volume_mm3" {
+			triangles, e1 := strconv.Atoi(f[3])
+			open, e2 := strconv.Atoi(f[5])
+			volume, e3 := strconv.ParseFloat(f[7], 64)
+			if e1 == nil && e2 == nil && e3 == nil && validPiece(f[1]) && !math.IsNaN(volume) && !math.IsInf(volume, 0) {
+				pieces = append(pieces, map[string]any{"side": f[1], "triangles": triangles, "open_edges": open, "volume_mm3": volume})
+			}
+		} else if j.Request.Cut != "" && len(f) == 14 && f[0] == "cut_frame" {
+			frame := make([]float64, 12)
+			for i := range frame {
+				value, err := strconv.ParseFloat(f[i+2], 64)
+				if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+					return
+				}
+				frame[i] = value
+			}
+			for _, p := range pieces {
+				if p["side"] == f[1] {
+					p["frame"] = frame
 				}
 			}
-			if f := strings.Fields(l); j.Request.Cut != "" && len(f) == 8 && f[0] == "cut_piece" && f[2] == "triangles" && f[4] == "open_edges" && f[6] == "volume_mm3" {
-				triangles, e1 := strconv.Atoi(f[3])
-				open, e2 := strconv.Atoi(f[5])
-				volume, e3 := strconv.ParseFloat(f[7], 64)
-				if e1 == nil && e2 == nil && e3 == nil && validPiece(f[1]) && !math.IsNaN(volume) && !math.IsInf(volume, 0) {
-					pieces = append(pieces, map[string]any{"side": f[1], "triangles": triangles, "open_edges": open, "volume_mm3": volume})
-				}
+		}
+	}
+	onError := func(l string) { lastErr.add(l); j.log("stderr", l) }
+	if !j.setState(StateSlicing, "") {
+		return
+	}
+	code, served := 0, false
+	var waitErr error
+	if m.liveJob(j) {
+		code, served = m.runLive(ctx, j, args, func(stream, l string) {
+			if stream == "stdout" {
+				onOutput(l)
+			} else {
+				onError(l)
 			}
 		})
-	}()
-	go func() {
-		defer readers.Done()
-		scanLines(stderr, func(l string) { lastErr.add(l); j.log("stderr", l) })
-	}()
-	waitErr := cmd.Wait()
-	if cmd.Cancel != nil {
-		cmd.Cancel()
+		if served && code != 0 {
+			waitErr = fmt.Errorf("exit status %d", code)
+		}
 	}
-	stdout.Close()
-	stderr.Close()
-	readers.Wait()
+	if !served {
+		lastErr = lastLines{}
+		if code, waitErr = m.runEngine(ctx, j, args, onOutput, onError); code == engineNotStarted {
+			return
+		}
+	}
 	published.Wait()
 
-	code := cmd.ProcessState.ExitCode()
 	j.mu.Lock()
 	j.exitCode = &code
 	j.mu.Unlock()
@@ -1033,7 +1114,11 @@ func (m *JobManager) execute(ctx context.Context, j *Job) {
 	if j.Request.Cut != "" {
 		raw, recordErr = json.Marshal(map[string]any{"pieces": pieces})
 		for _, p := range pieces {
-			if _, err := os.Stat(j.PiecePath(p["side"].(string))); err != nil {
+			path := j.PiecePath(p["side"].(string))
+			if j.Request.Output == "3mf" {
+				path = j.OutputPath("3mf")
+			}
+			if _, err := os.Stat(path); err != nil {
 				recordErr = errors.New("missing cut piece " + p["side"].(string))
 			}
 		}
@@ -1058,7 +1143,7 @@ func (m *JobManager) execute(ctx context.Context, j *Job) {
 	case errors.Is(ctx.Err(), context.Canceled):
 		j.setState(StateCancelled, "cancelled")
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		j.failWith("slice_timeout", fmt.Sprintf("slicing exceeded the %s time limit", m.cfg.JobTimeout))
+		j.failWith("slice_timeout", fmt.Sprintf("slicing exceeded the %s time limit", live.JobTimeout))
 	case waitErr != nil:
 		j.failWith(lastErr.code(waitErr), lastErr.message(waitErr))
 	case recordErr != nil:
@@ -1093,23 +1178,70 @@ func (m *JobManager) execute(ctx context.Context, j *Job) {
 		if !j.setState(StateStoring, "") {
 			return
 		}
-		j.mu.Lock()
-		stripped := j.resultReady
-		j.mu.Unlock()
-		if _, err := os.Stat(j.ExtendedMovesPath()); err == nil && !stripped {
-			if err := stripExtendedMoves(j.ExtendedMovesPath(), j.MovesPath()); err != nil {
-				j.failWith("slice_output_unreadable", "the preview stream could not be written: "+sanitizeToolError(err))
-				return
+		if previewableRequest(j.Request) {
+			if err := packFile(j.OutputPath("gcode")); err != nil {
+				log.Printf("job %s G-code left uncompressed: %v", j.ID, err)
 			}
 		}
-		if jobResultPut != nil && ctx.Err() == nil {
-			jobResultPut(m, j, args, raw)
+		if ctx.Err() == nil {
+			storeJobResult(m, j, args, raw)
 		}
 		j.setState(StateDone, "")
 	}
 }
 
-func overlayOutput(output string) bool { return output == "patch-preview" || output == "plan-tops" }
+const engineNotStarted = -1000
+
+func (m *JobManager) runEngine(ctx context.Context, j *Job, args []string, onOutput, onError func(string)) (int, error) {
+	cmd, commandErr := lineBufferedCommand(ctx, m.cfg.Tool, args)
+	if commandErr != nil {
+		j.failWith("slice_setup_failed", sanitizeToolError(commandErr))
+		return engineNotStarted, commandErr
+	}
+	cmd.Dir = j.Dir
+	cmd.Env = engineEnv(filepath.Join(j.Dir, "tmp"))
+	if err := m.cfg.limitJobMemory(cmd); err != nil {
+		j.failWith("slice_setup_failed", err.Error())
+		return engineNotStarted, err
+	}
+	configureJobProcess(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	stdout, stderr := newSpool(), newSpool()
+	defer stdout.Close()
+	defer stderr.Close()
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := withThreads(m.cfg.live().SliceThreads, cmd.Start); err != nil {
+		switch {
+		case errors.Is(ctx.Err(), context.Canceled):
+			j.setState(StateCancelled, "cancelled before the slicer started")
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			j.failWith("slice_timeout", "slicing exceeded the time limit")
+		default:
+			j.failWith("slice_setup_failed", "cannot start the slicer: "+sanitizeToolError(err))
+		}
+		return engineNotStarted, err
+	}
+	if j.speculative() {
+		lowerPriority(cmd)
+	}
+	var readers sync.WaitGroup
+	readers.Add(2)
+	go func() { defer readers.Done(); scanLines(stdout, onOutput) }()
+	go func() { defer readers.Done(); scanLines(stderr, onError) }()
+	waitErr := cmd.Wait()
+	if cmd.Cancel != nil {
+		cmd.Cancel()
+	}
+	stdout.Close()
+	stderr.Close()
+	readers.Wait()
+	return cmd.ProcessState.ExitCode(), waitErr
+}
+
+func overlayOutput(output string) bool {
+	return output == "patch-preview" || output == "plan-tops" || output == "stress-preview" || output == "strength-orient"
+}
 
 func previewableRequest(r JobRequest) bool {
 	return (r.Output == "gcode" || r.Output == "gcode.3mf") && !r.Orient && !r.OrientScores && !r.Explode && r.Cut == "" &&
@@ -1121,7 +1253,7 @@ func (m *JobManager) publishResult(j *Job) {
 	if err != nil || !json.Valid(raw) {
 		return
 	}
-	if stripExtendedMoves(j.ExtendedMovesPath(), j.MovesPath()) != nil {
+	if _, err := os.Stat(j.ExtendedMovesPath()); err != nil {
 		return
 	}
 	raw = bindNativeRecord(raw, m.cfg, j)
@@ -1381,11 +1513,14 @@ func (m *JobManager) Retry(parent *Job, client string) (*Job, error) {
 			return nil, &admissionError{410, "Oops, the original job inputs are gone! Reimport the original project before slicing again (your saved outputs are still here).", 0}
 		}
 	}
-	j, err := m.newJobLocked(client)
+	j, err := m.newJobLocked(client, false)
 	if err != nil {
 		return nil, err
 	}
 	j.Request, j.RetryOf, j.Owner = parent.Request, parent.ID, parent.Owner
+	if parent.background {
+		j.Request.Priority = ""
+	}
 	entries, err := os.ReadDir(filepath.Join(parent.Dir, "input"))
 	if err == nil {
 		for _, e := range entries {

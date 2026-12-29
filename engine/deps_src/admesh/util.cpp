@@ -29,8 +29,41 @@
 
 #include "stl.h"
 
+#include <utility>
+#include <vector>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
+
+static bool neighbors_match(const stl_file *stl, uint32_t facet, int &backwards_edges)
+{
+	bool match = true;
+	for (int j = 0; j < 3; ++ j) {
+		const int neighbor = stl->neighbors_start[facet].neighbor[j];
+		if (neighbor == -1)
+			continue;
+		const int         vnot      = stl->neighbors_start[facet].which_vertex_not[j];
+		const bool        backwards = vnot >= 3;
+		const stl_vertex &p1        = stl->facet_start[neighbor].vertex[(vnot + (backwards ? 1 : 2)) % 3];
+		const stl_vertex &p2        = stl->facet_start[neighbor].vertex[(vnot + (backwards ? 2 : 1)) % 3];
+		backwards_edges += backwards;
+		match &= stl->facet_start[facet].vertex[j] == p1 && stl->facet_start[facet].vertex[(j + 1) % 3] == p2;
+	}
+	return match;
+}
+
 void stl_verify_neighbors(stl_file *stl)
 {
+	const std::pair<bool, int> checked = tbb::parallel_reduce(tbb::blocked_range<uint32_t>(0, stl->stats.number_of_facets, 4096), std::pair<bool, int>(true, 0),
+		[stl](const tbb::blocked_range<uint32_t> &range, std::pair<bool, int> part) {
+			for (uint32_t i = range.begin(); i < range.end(); ++ i)
+				part.first &= neighbors_match(stl, i, part.second);
+			return part;
+		}, [](const std::pair<bool, int> &a, const std::pair<bool, int> &b) { return std::pair<bool, int>(a.first && b.first, a.second + b.second); });
+	if (checked.first) {
+		stl->stats.backwards_edges = checked.second;
+		return;
+	}
 	stl->stats.backwards_edges = 0;
 
 	for (uint32_t i = 0; i < stl->stats.number_of_facets; ++ i) {
@@ -277,13 +310,18 @@ static float get_volume(stl_file *stl)
 {
   	// Choose a point, any point as the reference.
   	stl_vertex p0 = stl->facet_start[0].vertex[0];
+  	std::vector<float> parts(stl->stats.number_of_facets);
+  	tbb::parallel_for(tbb::blocked_range<uint32_t>(0, stl->stats.number_of_facets, 4096), [stl, &p0, &parts](const tbb::blocked_range<uint32_t> &range) {
+  		for (uint32_t i = range.begin(); i < range.end(); ++ i) {
+	    	// Do dot product to get distance from point to plane.
+	    	float height = stl->facet_start[i].normal.dot(stl->facet_start[i].vertex[0] - p0);
+	    	float area   = get_area(&stl->facet_start[i]);
+	    	parts[i] = (area * height) / 3.0f;
+  		}
+  	});
   	float volume = 0.f;
-  	for (uint32_t i = 0; i < stl->stats.number_of_facets; ++ i) {
-    	// Do dot product to get distance from point to plane.
-    	float height = stl->facet_start[i].normal.dot(stl->facet_start[i].vertex[0] - p0);
-    	float area   = get_area(&stl->facet_start[i]);
-    	volume += (area * height) / 3.0f;
-  	}
+  	for (float part : parts)
+    	volume += part;
   	return volume;
 }
 

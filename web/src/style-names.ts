@@ -3,11 +3,11 @@ import { MODE_LABELS } from './nonplanar-mode';
 
 export type StyleId = 'standard' | 'smooth' | 'morph' | 'zaa' | 'multiplanar' | 'field';
 
-export type StyleName = StyleId | 'slant' | 'conformal' | 'custom';
+export type StyleName = StyleId | 'slant' | 'conformal' | 'stress' | 'custom';
 
 export const STYLE_NAMES: Record<StyleName, string> = {
   standard: 'Standard', smooth: MODE_LABELS.nonplanar_top, morph: MODE_LABELS.smooth_morph, zaa: 'Z contour',
-  multiplanar: 'Tilted chunks', field: 'Rotary curved layers', slant: 'Slant', conformal: 'Conformal layers', custom: 'Custom',
+  multiplanar: 'Tilted chunks', field: 'Rotary curved layers', slant: 'Slant', conformal: 'Conformal layers', stress: MODE_LABELS.stress, custom: 'Custom',
 };
 
 const asText = (v: ConfigValue | undefined) => (Array.isArray(v) ? String(v[0] ?? '') : String(v ?? ''));
@@ -23,6 +23,7 @@ export function styleOf(c: Config): StyleName {
   if (mode === 'multiplanar' || mode === 'field') return mode;
   if (mode === 'slant') return 'slant';
   if (mode === 'conformal_layers') return 'conformal';
+  if (mode === 'stress') return 'stress';
   return 'custom';
 }
 

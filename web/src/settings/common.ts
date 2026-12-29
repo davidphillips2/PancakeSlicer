@@ -1,9 +1,7 @@
 import type { PresetType } from '../api/types';
-import { isHidden, modeVisible, OPTIONS, splitKey, TABS, type OptionMode, type TabGroup, type TabPage } from '../options';
-import { effectiveConfig, effectiveMode, type State } from '../state/store';
+import { OPTIONS, splitKey, TABS, type OptionMode } from '../options';
+import { effectiveConfig, type State } from '../state/store';
 import { plateSetup } from '../profiles/plate-setup';
-import { lineMode, tabEnvironment } from '../settings-env';
-import { condition, optionState, settingVisible } from '../visibility';
 import common from '../tabs/common.json';
 
 const TAB = { machine: 'printer', process: 'process', filament: 'filament' } as const;
@@ -65,25 +63,3 @@ export function commonMode(type: PresetType, key: string, s: State, native: Opti
   return commonKeys(type, s).has(splitKey(key)[0]) ? 'simple' : native === 'simple' ? 'advanced' : native;
 }
 
-export function groupCounts(type: PresetType, page: TabPage | string, group: TabGroup | string, s: State,
-  slot = type === 'filament' && s.dialog?.type === 'filament' ? s.dialog.slot : 0): { shown: number; more: number } {
-  const desc = TABS[TAB[type]];
-  const p = typeof page === 'string' ? desc?.pages.find((p) => p.title === page) : page;
-  const g = typeof group === 'string' ? p?.groups.find((g) => g.title === group) : group;
-  if (!desc || !g) return { shown: 0, more: 0 };
-  const env = tabEnvironment(s, type, slot, effectiveMode(s));
-  if (p?.condition && condition(p.condition, env) === false || g.condition && condition(g.condition, env) === false)
-    return { shown: 0, more: 0 };
-  const states = optionState(desc, env), seen = new Set<string>();
-  let shown = 0, more = 0;
-  for (const line of g.lines) for (const k of line.options) {
-    const key = splitKey(k)[0], mode = lineMode(line, k);
-    if (!OPTIONS[key] || !mode || isHidden(key) || seen.has(key)) continue;
-    seen.add(key);
-    const focused = s.settingsFocus?.type === type && s.settingsFocus.key === key;
-    if (!focused && line.options.some((o) => states[splitKey(o)[0]]?.visible === false)) continue;
-    if (settingVisible(type, k, s, mode, false, slot)) shown++;
-    else if (modeVisible(commonMode(type, key, s, mode), 'advanced') && settingVisible(type, k, { ...s, uiMode: 'advanced' }, mode, true, slot)) more++;
-  }
-  return { shown, more };
-}

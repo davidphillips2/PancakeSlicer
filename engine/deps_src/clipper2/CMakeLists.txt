@@ -26,13 +26,17 @@ set(CLIPPER2_INC
 set(CLIPPER2_SRC
   Clipper2Lib/src/clipper.engine.cpp
   Clipper2Lib/src/clipper.offset.cpp
-  Clipper2Lib/src/clipper.rectclip.cpp
-  Clipper2Lib/src/clipper.triangulation.cpp
+  Clipper2Lib/src/clipper.sweep.cpp
   Clipper2Lib/src/clipper2_z.cpp
 )
 
 # 2d version of Clipper2
 add_library(Clipper2 ${CLIPPER2_INC} ${CLIPPER2_SRC})
+
+if (PANCAKE_X86_ASM)
+  target_sources(Clipper2 PRIVATE Clipper2Lib/src/adjust_x.S Clipper2Lib/src/asmclip.S)
+  set_property(SOURCE Clipper2Lib/src/clipper.engine.cpp Clipper2Lib/src/clipper.offset.cpp Clipper2Lib/src/clipper.sweep.cpp APPEND PROPERTY COMPILE_DEFINITIONS PANCAKE_X86_ASM)
+endif ()
 
 target_include_directories(Clipper2
   PUBLIC Clipper2Lib/include
@@ -48,7 +52,7 @@ if (WIN32)
     target_compile_options(Clipper2 PRIVATE /W4)
   endif()
 else()
-  target_compile_options(Clipper2 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_options(Clipper2 PRIVATE -Wall -Wextra -Wpedantic -Werror -ffp-contract=off)
   target_link_libraries(Clipper2 PUBLIC -lm)
   if (CMAKE_COMPILER_IS_GNUCC AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 14.1)
     target_compile_options(Clipper2 PRIVATE -Wno-error=template-id-cdtor)

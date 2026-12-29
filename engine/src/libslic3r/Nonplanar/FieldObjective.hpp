@@ -1,5 +1,6 @@
 #pragma once
 
+#include "libslic3r/Nonplanar/FieldProfile.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/Point.hpp"
 
@@ -129,7 +130,6 @@ struct HeadPair
 double planar_support_time(const ObjectiveGeometry &geom, const ObjectiveMachine &machine);
 double support_time(const ObjectiveGeometry &geom, const ObjectiveMachine &machine);
 
-bool smooth_layers();
 constexpr double LayerChangeMax = 0.15;
 constexpr double LayerChangeAbs = 0.03;
 void cap_layer_change(std::vector<double> &thickness, double dz);

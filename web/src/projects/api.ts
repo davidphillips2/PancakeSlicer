@@ -42,7 +42,7 @@ async function guard<T>(failed: 'project_new_failed' | 'project_open_failed' | '
 }
 
 export const newProject = () => guard('project_new_failed', async () => {const created=await project.newProject();if(created)setState({tab:'prepare'});return created;},false);
-export const openProject = (id: string) => guard('project_open_failed', async () => { await project.openProject(id); setState({ tab: 'prepare' }); }, undefined);
+export const openProject = (id: string) => guard('project_open_failed', () => project.openProject(id), undefined);
 export const renameProject = (id: string, name: string) => guard('project_rename_failed', () => project.renameProject(id, name), undefined);
 export const duplicateProject = (id: string) => guard('project_duplicate_failed', () => project.duplicateProject(id), null);
 export const deleteProject = (id: string) => guard('project_delete_failed', () => project.deleteProject(id), null);

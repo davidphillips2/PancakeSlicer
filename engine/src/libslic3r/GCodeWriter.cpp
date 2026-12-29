@@ -1,4 +1,7 @@
 #include "GCodeWriter.hpp"
+#ifdef PANCAKE_X86_ASM
+#include "asm/Dispatch.hpp"
+#endif
 #include "Config.hpp"
 #include "Exception.hpp"
 #include "Extruder.hpp"
@@ -75,6 +78,7 @@ void GCodeWriter::set_axis_remap(int rx, int ry, int rz)
     m_remap_y = ry;
     m_remap_z = rz;
     m_kinematics->set_axis_remap(rx, ry, rz);
+    m_emits_all_axes = m_kinematics->must_emit_all_axes();
 }
 
 void GCodeWriter::set_build_volume_max(const Vec3d &max)
@@ -89,11 +93,7 @@ void GCodeWriter::set_kinematics(std::unique_ptr<MachineKinematics> kinematics)
     m_kinematics = std::move(kinematics);
     m_kinematics->set_axis_remap(m_remap_x, m_remap_y, m_remap_z);
     m_kinematics->set_build_volume_max(m_build_vol_max);
-}
-
-bool GCodeWriter::has_axis_remap() const
-{
-    return m_kinematics->must_emit_all_axes();
+    m_emits_all_axes = m_kinematics->must_emit_all_axes();
 }
 
 Vec3d GCodeWriter::apply_axis_remap(const Vec3d &pos) const
@@ -744,13 +744,21 @@ std::string GCodeWriter::toolchange_prefix() const
            FLAVOR_IS(gcfSailfish)  ? "M108 T" : "T";
 }
 
-std::string GCodeWriter::toolchange(unsigned int filament_id, int nozzle_id)
+bool GCodeWriter::select_filament(unsigned int filament_id)
 {
     auto filament_extruder_iter = Slic3r::lower_bound_by_predicate(m_filament_extruders.begin(), m_filament_extruders.end(), [filament_id](const Extruder &e) { return e.id() < filament_id; });
-    assert(filament_extruder_iter != m_filament_extruders.end() && filament_extruder_iter->id() == filament_id);
+    if (filament_extruder_iter == m_filament_extruders.end() || filament_extruder_iter->id() != filament_id)
+        return false;
     m_curr_extruder_id = filament_extruder_iter->extruder_id();
     m_curr_filament_extruder[m_curr_extruder_id] = &*filament_extruder_iter;
     m_cached_extruder_idx = get_extruder_index(this->config, filament_id);
+    return true;
+}
+
+std::string GCodeWriter::toolchange(unsigned int filament_id, int nozzle_id)
+{
+    [[maybe_unused]] const bool known = this->select_filament(filament_id);
+    assert(known);
 
     std::ostringstream gcode;
     if (this->multiple_extruders || (this->config.filament_diameter.values.size() > 1 && !is_bbl_printers())) {
@@ -931,6 +939,13 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
         Vec3d target = { dest_point(0) - m_x_offset, dest_point(1) - m_y_offset, dest_point(2) };
         Vec3d delta = target - source;
         Vec2d delta_no_z = { delta(0), delta(1) };
+        const double z_cap = (max_speed_z > 0. && m_z_travel_cap > 0.) ? std::min(max_speed_z, m_z_travel_cap) : std::max(max_speed_z, m_z_travel_cap);
+        auto lift_travel_speed = [&](const Vec3d &move_delta) {
+            double speed = event_travel_speed(travel_speed);
+            if (z_cap > 0. && std::abs(move_delta.z()) > EPSILON)
+                speed = std::min(speed, 0.99 * z_cap * move_delta.norm() / std::abs(move_delta.z()));
+            return speed;
+        };
         if (delta(2) > 0 && delta_no_z.norm() != 0.0f)    {
             if (m_to_lift_type == LiftType::SpiralLift && this->is_current_position_clear()) {
                 double radius = delta(2) / (2 * PI * atan(this->filament()->travel_slope()));
@@ -949,7 +964,7 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
                 Vec3d slope_top_point = Vec3d(temp(0), temp(1), delta(2)) + source;
                 GCodeG1Formatter w0;
                 w0.emit_xyz(has_axis_remap() ? apply_axis_remap(slope_top_point) : slope_top_point);
-                w0.emit_f(event_travel_speed(travel_speed) * 60.0);
+                w0.emit_f(lift_travel_speed(slope_top_point - source) * 60.0);
                 w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
                 slop_move = w0.string();
             }
@@ -960,16 +975,17 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
 
         std::string xy_z_move;
         {
+            const double xy_z_speed = slop_move.empty() ? lift_travel_speed(delta) : event_travel_speed(travel_speed);
             GCodeG1Formatter w0;
             if (has_axis_remap()) {
                 w0.emit_xyz(apply_axis_remap(target));
-                w0.emit_f(event_travel_speed(travel_speed) * 60.0);
+                w0.emit_f(xy_z_speed * 60.0);
                 w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
                 xy_z_move = w0.string();
             }
             else if (this->is_current_position_clear()) {
                 w0.emit_xyz(target);
-                w0.emit_f(event_travel_speed(travel_speed) * 60.0);
+                w0.emit_f(xy_z_speed * 60.0);
                 w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
                 xy_z_move = w0.string();
             }
@@ -1039,6 +1055,7 @@ std::string GCodeWriter::travel_to_z(double z, const std::string &comment, bool 
 
 std::string GCodeWriter::_travel_to_z(double z, const std::string &comment, double max_speed)
 {
+    const double drop = m_pos(2) - z;
     m_pos(2) = z;
 
     double speed = this->config.travel_speed_z.get_at(m_cached_extruder_idx);
@@ -1062,6 +1079,11 @@ std::string GCodeWriter::_travel_to_z(double z, const std::string &comment, doub
         w.emit_xyz(machine);
     } else {
         w.emit_z(z);
+        if (m_prime_on_landing && drop > 0.05)
+            if (const double dE = filament()->unretract(); dE > EPSILON) {
+                speed = std::min(speed, filament()->deretract_speed() * drop / dE);
+                w.emit_e(filament()->E());
+            }
     }
     w.emit_f(speed * 60.0);
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
@@ -1082,6 +1104,10 @@ std::string GCodeWriter::_spiral_travel_to_z(double z, const Vec2d &ij_offset, c
     }
     if (m_limit_next_travel_z && this->max_speed_z() > 0.)
         speed = std::min(speed, this->max_speed_z());
+    if (const double dz = std::abs(z - m_pos(2)); m_z_travel_cap > 0. && dz > EPSILON) {
+        const double path_len = std::hypot(2. * M_PI * ij_offset.norm(), dz);
+        speed = std::min(speed, 0.99 * m_z_travel_cap * path_len / dz);
+    }
 
     if (!this->config.enable_arc_fitting) {
         const double z_start = m_pos(2);
@@ -1160,6 +1186,41 @@ std::string GCodeWriter::extrude_to_xy(const Vec2d &point, double dE, const std:
 
 void GCodeWriter::extrude_to_xy(std::string &out, const Vec2d &point, double dE, const std::string &comment, bool force_no_extrusion)
 {
+    GCodeG1Formatter w;
+    format_extrude_to_xy(w, point, dE, force_no_extrusion);
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    w.append_to(out);
+}
+
+char *GCodeWriter::extrude_to_xy(char *out, const Vec2d &point, double dE, bool force_no_extrusion)
+{
+    GCodeG1Formatter w(out);
+    format_extrude_to_xy(w, point, dE, force_no_extrusion);
+    return w.finish();
+}
+
+#ifdef PANCAKE_X86_ASM
+extern "C" char *pancake_emit_xye(char *, double, double, double);
+static const bool use_xye = avx512_enabled("PANCAKE_DISABLE_XYE_ASM") &&
+                            __builtin_cpu_supports("avx512ifma") && __builtin_cpu_supports("avx512vbmi2");
+#endif
+
+void GCodeG1Formatter::emit_xye(const Vec2d &point, double e)
+{
+#ifdef PANCAKE_X86_ASM
+    if (use_xye) {
+        if (char *end = pancake_emit_xye(ptr_err.ptr, point.x(), point.y(), e)) {
+            ptr_err.ptr = end;
+            return;
+        }
+    }
+#endif
+    emit_xy(point);
+    emit_e(e);
+}
+
+void GCodeWriter::format_extrude_to_xy(GCodeG1Formatter &w, const Vec2d &point, double dE, bool force_no_extrusion)
+{
     m_pos(0) = point(0);
     m_pos(1) = point(1);
     if(std::abs(dE) <= std::numeric_limits<double>::epsilon())
@@ -1170,17 +1231,16 @@ void GCodeWriter::extrude_to_xy(std::string &out, const Vec2d &point, double dE,
 
     Vec2d point_on_plate = { point(0) - m_x_offset, point(1) - m_y_offset };
 
-    GCodeG1Formatter w;
     if (has_axis_remap()) {
         Vec3d machine = apply_axis_remap(Vec3d(point_on_plate.x(), point_on_plate.y(), m_pos.z()));
         w.emit_xyz(machine);
-    } else {
+        if (!force_no_extrusion)
+            w.emit_e(filament()->E());
+    } else if (force_no_extrusion) {
         w.emit_xy(point_on_plate);
+    } else {
+        w.emit_xye(point_on_plate, filament()->E());
     }
-    if (!force_no_extrusion)
-        w.emit_e(filament()->E());
-    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
-    w.append_to(out);
 }
 
 void GCodeWriter::extrude_arc_as_polyline(std::string &out, const Vec2d &point, const Vec2d &center_offset,
@@ -1727,6 +1787,45 @@ std::string GCodeWriter::set_extruder(unsigned int filament_id)
     return this->need_toolchange(filament_id) ? this->toolchange(filament_id, (int) extruder_id) : "";
 }
 
+GCodeWriter::Motion GCodeWriter::motion() const
+{
+    const Extruder *extruder = this->filament();
+    return { m_pos, m_lifted, m_to_lift, m_to_lift_type, m_is_current_pos_clear, m_limit_next_travel_z, m_current_speed, m_last_jerk,
+             m_last_acceleration, m_last_travel_acceleration, m_curr_extruder_id, extruder != nullptr ? extruder->id() : (unsigned int)(-1),
+             extruder != nullptr ? extruder->motion() : Extruder::Motion{ 0., 0., 0. }, m_gcode_label_objects_start, m_gcode_label_objects_end };
+}
+
+void GCodeWriter::set_motion(const Motion &motion)
+{
+    assert(motion.extruder == m_curr_extruder_id && this->filament() != nullptr && this->filament()->id() == motion.filament);
+    m_pos                       = motion.pos;
+    m_lifted                    = motion.lifted;
+    m_to_lift                   = motion.to_lift;
+    m_to_lift_type              = motion.to_lift_type;
+    m_is_current_pos_clear      = motion.position_clear;
+    m_limit_next_travel_z       = motion.limit_next_travel_z;
+    m_current_speed             = motion.speed;
+    m_last_jerk                 = motion.jerk;
+    m_last_acceleration         = motion.acceleration;
+    m_last_travel_acceleration  = motion.travel_acceleration;
+    m_gcode_label_objects_start = motion.object_start;
+    m_gcode_label_objects_end   = motion.object_end;
+    this->filament()->set_motion(motion.extrusion);
+}
+
+void GCodeWriter::copy_from(const GCodeWriter &other)
+{
+    *this        = other;
+    m_own_shared = std::make_shared<Extruder::SharedMotion>();
+    for (Extruder &extruder : m_filament_extruders) {
+        extruder.move_to(&this->config, m_own_shared.get());
+        extruder.log_extrusion(nullptr);
+    }
+    for (Extruder *&extruder : m_curr_filament_extruder)
+        if (extruder != nullptr)
+            extruder = m_filament_extruders.data() + (extruder - other.m_filament_extruders.data());
+}
+
 void GCodeWriter::init_extruder(unsigned int filament_id)
 {
     if (m_curr_extruder_id == -1 && filament_id != -1) {
@@ -1743,53 +1842,46 @@ bool GCodeWriter::need_toolchange(unsigned int filament_id)const
     return filament()==nullptr || filament()->id()!=filament_id;
 }
 
+char *GCodeFormatter::write_large(char *p, uint64_t value) {
+    char  text[24];
+    char *const end = text + sizeof(text);
+    char *first = end;
+    for (; value >= 100; value /= 100) {
+        first -= 2;
+        write_pair(first, uint32_t(value % 100));
+    }
+    p = write_whole(p, value);
+    std::memcpy(p, first, size_t(end - first));
+    return p + (end - first);
+}
+
 void GCodeFormatter::emit_axis(const char axis, const double v, size_t digits) {
     assert(digits <= 9);
-    static constexpr const std::array<int, 10> pow_10{1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
-    *ptr_err.ptr++ = ' '; *ptr_err.ptr++ = axis;
-
-    char *base_ptr = this->ptr_err.ptr;
-    auto  v_int    = int64_t(std::round(v * pow_10[digits]));
-#ifdef __APPLE__
-    boost::spirit::karma::generate(this->ptr_err.ptr, boost::spirit::karma::int_generator<int64_t>(), v_int);
-#else
-    this->ptr_err = std::to_chars(this->ptr_err.ptr, this->buf_end - 1, v_int);
-#endif
-    size_t writen_digits = (this->ptr_err.ptr - base_ptr) - (v_int < 0 ? 1 : 0);
-    if (writen_digits < digits) {
-        size_t remaining_digits = digits - writen_digits;
-        for (char *from_ptr = this->ptr_err.ptr - 1, *to_ptr = from_ptr + remaining_digits; from_ptr >= this->ptr_err.ptr - writen_digits; --to_ptr, --from_ptr)
-            *to_ptr = *from_ptr;
-
-        memset(this->ptr_err.ptr - writen_digits, '0', remaining_digits);
-        this->ptr_err.ptr += remaining_digits;
+    if (digits == XYZF_EXPORT_DIGITS)
+        return this->emit_fixed<1000>(axis, v);
+    if (digits == E_EXPORT_DIGITS)
+        return this->emit_fixed<100000>(axis, v);
+    static constexpr const std::array<uint64_t, 10> scales{1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+    char *p = this->ptr_err.ptr;
+    *p++ = ' ';
+    *p++ = axis;
+    const int64_t rounded = int64_t(std::round(v * double(scales[digits])));
+    if (rounded < 0)
+        *p++ = '-';
+    const uint64_t scaled = rounded < 0 ? uint64_t(0) - uint64_t(rounded) : uint64_t(rounded);
+    const uint64_t whole = scaled / scales[digits];
+    uint32_t       rest  = uint32_t(scaled - whole * scales[digits]);
+    if (whole > 0 || rest == 0)
+        p = write_whole(p, whole);
+    if (rest > 0) {
+        *p++ = '.';
+        for (size_t i = digits; i > 0; --i, rest /= 10)
+            p[i - 1] = char('0' + rest % 10);
+        p += digits;
+        while (p[-1] == '0')
+            --p;
     }
-
-    for (char *to_ptr = this->ptr_err.ptr, *from_ptr = to_ptr - 1; from_ptr >= this->ptr_err.ptr - digits; --to_ptr, --from_ptr)
-        *to_ptr = *from_ptr;
-
-    *(this->ptr_err.ptr - digits) = '.';
-    for (size_t i = 0; i < digits; ++i) {
-        if (*this->ptr_err.ptr != '0')
-            break;
-        this->ptr_err.ptr--;
-    }
-    if (*this->ptr_err.ptr == '.')
-        this->ptr_err.ptr--;
-    if ((this->ptr_err.ptr + 1) == base_ptr || *this->ptr_err.ptr == '-')
-        *(++this->ptr_err.ptr) = '0';
-    this->ptr_err.ptr++;
-
-#if 0
-    {
-        double v1 = atof(std::string(base_ptr, this->ptr_err.ptr).c_str());
-        char buf[2048];
-        sprintf(buf, "%.*lf", int(digits), v);
-        double v2 = atof(buf);
-        assert(std::abs(v1 - v) * pow_10[digits] < 0.50001);
-        assert(std::abs(v2 - v) * pow_10[digits] < 0.50001);
-    }
-#endif
+    this->ptr_err.ptr = p;
 }
 
 }

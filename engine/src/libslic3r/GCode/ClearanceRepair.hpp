@@ -20,6 +20,7 @@ struct ClearanceReport;
 struct ClearanceParams;
 class ClearanceMemo;
 class ToolKinematics;
+enum class NonplanarMode : unsigned char;
 
 namespace Nonplanar {
 
@@ -41,6 +42,7 @@ public:
     bool step_down_morph_direction(const GCodeProcessorResult &result);
     bool step_down_conformal(const GCodeProcessorResult &result);
     bool step_down_slant(const GCodeProcessorResult &result);
+    bool steps_down(GCodeProcessorResult &result) const;
 
     bool restore_planar_remainders();
 
@@ -92,6 +94,7 @@ private:
     int                      m_stale_passes = 0;
     std::vector<Planned>     m_planned;
     std::vector<PrintObject *> m_repick;
+    std::set<PrintObject *>  m_reordered;
     std::map<const PrintObject *, int> m_repicks;
     std::map<const PrintObject *, bool> m_band_tried;
     int                      m_guard_passes = 0;
@@ -100,7 +103,7 @@ private:
 };
 
 bool auto_morph_refused(const ModelObject &object);
-size_t morph_struck_hits(const PrintObject &object);
+size_t morph_struck_hits(const PrintObject &object, NonplanarMode *requested = nullptr);
 bool top_picks_morph();
 int conformal_cap_step(const ModelObject &object);
 void conformal_ladder_slice(const ModelObject &object);

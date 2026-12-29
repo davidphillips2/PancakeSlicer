@@ -55,6 +55,9 @@ public:
     ObjectID     		id() const { return m_id; }
     virtual Timestamp	timestamp() const { return 0; }
 
+    static size_t       last_id() { return s_last_id; }
+    static void         rewind_ids(size_t id) { s_last_id = id; }
+
 protected:
     ObjectBase() : m_id(generate_new_id()) {}
     ObjectBase(int) : m_id(ObjectID(0)) {}
